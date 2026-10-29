@@ -427,6 +427,10 @@ where
                     topic.to_string().eq(&LibP2pConfig::primary_topic()),
                     PrimaryNetworkError::InvalidTopic
                 );
+                #[cfg(feature = "cert-gossip-drop-hook")]
+                if crate::test_hooks::drop_certificate_gossip(cert.epoch(), cert.round(), false) {
+                    return Ok(());
+                }
                 // Memory-tier lookup before any work, never a persistent-tier read. Gossip
                 // delivers each certificate more than once (every node sees ~1.5 re-deliveries
                 // per new certificate in steady state, and 150-300/s once re-forwarding past the
