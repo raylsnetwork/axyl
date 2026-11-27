@@ -2,6 +2,7 @@
 
 #![allow(unused_crate_dependencies)]
 
+mod catchup_reputation;
 mod committee_change;
 
 use rayls_consensus_network::types::{MessageId, NetworkCommand};

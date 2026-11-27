@@ -98,7 +98,7 @@ fn batches(count: usize) -> Vec<Batch> {
 }
 
 /// Spawns the subscriber of the node with `config` on `consensus_bus`, served `batches` by peers.
-fn spawn(
+pub(crate) fn spawn(
     config: &ConsensusConfig<MemDatabase>,
     mode: NodeMode,
     batches: &[Batch],
@@ -141,7 +141,7 @@ fn spawn(
 }
 
 /// Resends `headers` until the subscriber outputs one: a broadcast with no listener is lost.
-async fn send_until_taken(
+pub(crate) async fn send_until_taken(
     consensus_bus: &ConsensusBus,
     outputs: &mut impl RaylsReceiver<ConsensusOutput>,
     headers: Vec<ConsensusHeader>,
@@ -163,7 +163,7 @@ async fn send_until_taken(
 }
 
 /// Stops the subscriber and checks that commit `number` is stored from the `expected` leader.
-async fn assert_stored(
+pub(crate) async fn assert_stored(
     mode: NodeMode,
     config: &ConsensusConfig<MemDatabase>,
     mut task_manager: TaskManager,
