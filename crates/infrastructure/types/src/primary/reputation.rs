@@ -50,10 +50,12 @@ impl ReputationScores {
     /// the previous leader). Bullshark uses it when committing, and a catching-up node uses it to
     /// replace the scores a peer sent, which no signature or digest covers.
     ///
-    /// The scores reset at the first sub dag of every schedule window (and when there is no
-    /// previous sub dag), otherwise the previous scores carry over. Then every authority whose
-    /// certificate in the round after the previous leader references that leader gains one point.
-    /// The last sub dag of a window is marked `final_of_schedule`.
+    /// The scores reset at a sub dag committed exactly at a window's start
+    /// ([`Self::starts_window`]) and when there is no previous sub dag. Otherwise the previous
+    /// scores carry over, also past a window whose first leader was skipped. Then every authority
+    /// whose certificate in the round after the previous leader references that leader gains one
+    /// point. A sub dag at a window's last position ([`Self::ends_window`]) is marked
+    /// `final_of_schedule`.
     pub fn resolve(
         committee: &Committee,
         previous: Option<&CommittedSubDag>,
@@ -61,9 +63,7 @@ impl ReputationScores {
         sub_dag_index: u64,
         num_sub_dags_per_schedule: u32,
     ) -> Self {
-        // sub_dag_index is based on epoch and round, so / 2 counts commit rounds (every other one).
-        let mut reputation_score = if (sub_dag_index / 2)
-            .is_multiple_of(num_sub_dags_per_schedule as u64)
+        let mut reputation_score = if Self::starts_window(sub_dag_index, num_sub_dags_per_schedule)
         {
             Self::new(committee)
         } else if let Some(last) = previous {
@@ -99,9 +99,22 @@ impl ReputationScores {
         }
 
         reputation_score.final_of_schedule =
-            ((sub_dag_index / 2) + 1).is_multiple_of(num_sub_dags_per_schedule as u64);
+            Self::ends_window(sub_dag_index, num_sub_dags_per_schedule);
 
         reputation_score
+    }
+
+    /// True when a sub dag whose leader has nonce `sub_dag_index` is the first of a schedule
+    /// window, where [`Self::resolve`] restarts the scores from zero. The nonce is based on epoch
+    /// and round, so / 2 counts commit rounds (every other one).
+    pub fn starts_window(sub_dag_index: u64, num_sub_dags_per_schedule: u32) -> bool {
+        (sub_dag_index / 2).is_multiple_of(num_sub_dags_per_schedule as u64)
+    }
+
+    /// True when a sub dag whose leader has nonce `sub_dag_index` is the last of a schedule
+    /// window, whose scores [`Self::resolve`] marks `final_of_schedule`.
+    pub fn ends_window(sub_dag_index: u64, num_sub_dags_per_schedule: u32) -> bool {
+        ((sub_dag_index / 2) + 1).is_multiple_of(num_sub_dags_per_schedule as u64)
     }
 
     /// True when the scores hold exactly one entry per member of `committee` and nothing else.

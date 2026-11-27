@@ -84,6 +84,7 @@ async fn test_output_to_header() -> eyre::Result<()> {
     let leader_schedule = LeaderSchedule::from_store(
         committee.clone(),
         consensus_store.clone(),
+        num_sub_dags_per_schedule,
         DEFAULT_BAD_NODES_STAKE_THRESHOLD,
     );
     let bullshark = Bullshark::new(

@@ -8,10 +8,15 @@ use crate::{
     test_utils::make_optimal_certificates,
     ConsensusBus, NodeMode,
 };
-use rayls_infrastructure_storage::{mem_db::MemDatabase, CertificateStore, ConsensusStore};
+use rayls_infrastructure_storage::{
+    mem_db::MemDatabase,
+    tables::{ConsensusBlockNumbersByDigest, ConsensusBlocks},
+    CertificateStore, ConsensusStore,
+};
 use rayls_infrastructure_types::{
-    Certificate, ExecHeader, Hash as _, RaylsReceiver, RaylsSender, ReputationScores, SealedHeader,
-    TaskManager, B256, DEFAULT_BAD_NODES_STAKE_THRESHOLD,
+    Certificate, ConsensusHeader, Database as _, DbTxMut as _, ExecHeader, Hash as _,
+    RaylsReceiver, RaylsSender, ReputationScores, SealedHeader, TaskManager, B256,
+    DEFAULT_BAD_NODES_STAKE_THRESHOLD,
 };
 use rayls_testing_test_utils_committee::CommitteeFixture;
 use std::{collections::BTreeSet, sync::Arc};
@@ -51,6 +56,7 @@ async fn test_consensus_recovery_with_bullshark() {
     let leader_schedule = LeaderSchedule::from_store(
         committee.clone(),
         consensus_store.clone(),
+        num_sub_dags_per_schedule,
         DEFAULT_BAD_NODES_STAKE_THRESHOLD,
     );
     let bullshark = Bullshark::new(
@@ -92,9 +98,13 @@ async fn test_consensus_recovery_with_bullshark() {
     // without any crash.
     let mut committed_output_no_crash: Vec<Certificate> = Vec::new();
     let mut score_no_crash: ReputationScores = ReputationScores::default();
+    let mut round_4_score_no_crash = None;
 
     'main: while let Some(sub_dag) = rx_output.recv().await {
         score_no_crash = sub_dag.reputation_score.clone();
+        if sub_dag.leader.round() == 4 {
+            round_4_score_no_crash = Some(sub_dag.reputation_score.clone());
+        }
         assert_eq!(sub_dag.leader.round(), consensus_index_counter);
         consensus_store.write_subdag_for_test(consensus_index_counter as u64, sub_dag.clone());
         for output in sub_dag.certificates {
@@ -136,6 +146,7 @@ async fn test_consensus_recovery_with_bullshark() {
     let leader_schedule = LeaderSchedule::from_store(
         committee.clone(),
         consensus_store.clone(),
+        num_sub_dags_per_schedule,
         DEFAULT_BAD_NODES_STAKE_THRESHOLD,
     );
     let bullshark = Bullshark::new(
@@ -176,7 +187,27 @@ async fn test_consensus_recovery_with_bullshark() {
 
     'main: while let Some(sub_dag) = rx_output.recv().await {
         assert_eq!(sub_dag.leader.round(), consensus_index_counter);
-        consensus_store.write_subdag_for_test(consensus_index_counter as u64, sub_dag.clone());
+        // Stored as the chain's first row, with scores of the right shape that a peer could have
+        // sent an older build. The restart must recompute them, not carry them into round 4.
+        let mut forged = ReputationScores::new(&committee);
+        for (i, authority) in committee.authorities().iter().enumerate() {
+            forged.add_score(&authority.id(), if i == 0 { 0 } else { 60 });
+        }
+        let mut stored = sub_dag.clone();
+        stored.reputation_score = forged;
+        let genesis_parent = ConsensusHeader::default().digest();
+        let row = ConsensusHeader {
+            parent_hash: genesis_parent,
+            sub_dag: stored,
+            number: 1,
+            extra: B256::ZERO,
+        };
+        consensus_store
+            .with_write_txn(|txn| {
+                txn.insert::<ConsensusBlocks>(&row.number, &row)?;
+                txn.insert::<ConsensusBlockNumbersByDigest>(&row.digest(), &row.number)
+            })
+            .unwrap();
         for output in sub_dag.certificates {
             assert!(output.round() <= 2);
 
@@ -222,9 +253,13 @@ async fn test_consensus_recovery_with_bullshark() {
     // AND capture the committed output
     let mut committed_output_after_crash: Vec<Certificate> = Vec::new();
     let mut score_with_crash: ReputationScores = ReputationScores::default();
+    let mut round_4_score_with_crash = None;
 
     'main: while let Some(sub_dag) = rx_output.recv().await {
         score_with_crash = sub_dag.reputation_score.clone();
+        if sub_dag.leader.round() == 4 {
+            round_4_score_with_crash = Some(sub_dag.reputation_score.clone());
+        }
         assert_eq!(score_with_crash.total_authorities(), 4);
         consensus_store.write_subdag_for_test(consensus_index_counter as u64, sub_dag.clone());
 
@@ -252,7 +287,10 @@ async fn test_consensus_recovery_with_bullshark() {
 
     assert_eq!(committed_output_no_crash, all_output_with_crash);
 
-    // AND ensure that scores are exactly the same
+    // AND ensure that scores are exactly the same. Round 4 carries the scores restored from the
+    // stored round-2 row, which round 6 resets.
+    assert!(round_4_score_no_crash.is_some());
+    assert_eq!(round_4_score_with_crash, round_4_score_no_crash, "round 4 carries restored scores");
     assert_eq!(score_with_crash.scores_per_authority.len(), 4);
     assert_eq!(score_with_crash, score_no_crash);
     assert_eq!(
@@ -299,6 +337,7 @@ async fn single_validator_commits_a_subdag() {
     let leader_schedule = LeaderSchedule::from_store(
         committee.clone(),
         store.clone(),
+        num_sub_dags_per_schedule,
         DEFAULT_BAD_NODES_STAKE_THRESHOLD,
     );
     let bullshark = Bullshark::new(
