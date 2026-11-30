@@ -85,7 +85,7 @@ where
                             author = ?gossip_source,
                             ?topic,
                             ?propagation_source,
-                            "dropping gossip from an unauthorized or unbound publisher"
+                            "dropping gossip from an unlisted or unbound publisher, or oversized"
                         );
                     }
                     GossipAcceptance::Reject => {
@@ -174,19 +174,24 @@ where
     /// fail.
     ///
     /// The rule: an oversize message is rejected (a fault of the message itself, so its author is
-    /// penalized); a publisher that is unlisted, or that neither a binding nor a registered
-    /// validator's record attributes, is ignored, neither forwarded nor penalized. The lists are
-    /// this node's own view, so an unlisted publisher may be an honest validator the node is
-    /// behind on, and gossipsub has already done the frame work that an ignored message costs.
-    /// Nothing else here penalizes a publisher. Accepting a message also forwards it, so a
+    /// penalized), except on the transaction topic. While that topic is open to any publisher an
+    /// honest forwarder sends a transaction too large for the cap on its own, so the size is not
+    /// checked; once the topic has a publisher list no honest node publishes there, so an
+    /// oversize message is ignored. A publisher that is unlisted, or that neither a binding nor a
+    /// registered validator's record attributes, is ignored, neither forwarded nor penalized. The
+    /// lists are this node's own view, so an unlisted publisher may be an honest validator the
+    /// node is behind on, and gossipsub has already done the frame work that an ignored message
+    /// costs. Nothing else here penalizes a publisher. Accepting a message also forwards it, so a
     /// publisher attributed from its record is relayed by nodes it never connected to.
     pub(super) fn verify_gossip(&self, gossip: &GossipMessage) -> GossipAcceptance {
         // verify message size
-        // do not punish if gossip is tx batch
-        if gossip.data.len() > self.config.max_gossip_message_size
-            && gossip.topic.as_str() != GOSSIP_TOPIC_TXN
-        {
-            return GossipAcceptance::Reject;
+        if gossip.data.len() > self.config.max_gossip_message_size {
+            if gossip.topic.as_str() != GOSSIP_TOPIC_TXN {
+                return GossipAcceptance::Reject;
+            }
+            if matches!(self.authorized_publishers.get(GOSSIP_TOPIC_TXN), Some(Some(_))) {
+                return GossipAcceptance::Ignore;
+            }
         }
 
         let GossipMessage { topic, .. } = gossip;

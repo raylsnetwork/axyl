@@ -136,8 +136,8 @@ impl WorkerNetworkHandle {
 
     /// Transaction bytes that fit in one [`Self::publish_txn`] under `max_gossip_message_size`.
     ///
-    /// Peers reject an over-budget message outright, so a publisher subtracts the encoding frame
-    /// itself rather than discover the cap on the receiving side.
+    /// Receivers enforce the cap on every topic except an open transaction topic, so a publisher
+    /// subtracts the encoding frame itself rather than discover the cap on the receiving side.
     pub fn txn_payload_budget(max_gossip_message_size: usize) -> usize {
         max_gossip_message_size.saturating_sub(*TXN_GOSSIP_OVERHEAD)
     }
@@ -155,6 +155,26 @@ impl WorkerNetworkHandle {
         let data = encode(&WorkerGossip::Txn(txn));
         self.handle.publish(GOSSIP_TOPIC_TXN.into(), data).await?;
         Ok(())
+    }
+
+    /// Subscribe to the transaction topic for this epoch.
+    ///
+    /// While transaction gossip is `open` (before sender affinity) any publisher is accepted, as
+    /// an honest forwarder may publish from anywhere. Once it is closed no honest node publishes
+    /// there, so only the committee is listed and an oversized message is ignored whoever sent it.
+    /// The choice is made at epoch start, so a fork that activates mid-epoch closes the topic at
+    /// the next epoch.
+    pub async fn subscribe_txn_topic(
+        &self,
+        open: bool,
+        committee: HashSet<BlsPublicKey>,
+    ) -> NetworkResult<bool> {
+        let topic = LibP2pConfig::worker_txn_topic();
+        if open {
+            self.handle.subscribe(topic).await
+        } else {
+            self.handle.subscribe_with_publishers(topic, committee).await
+        }
     }
 
     /// Report a new batch to a peer.
@@ -721,5 +741,32 @@ mod tests {
             peak <= MAX_CONCURRENT_BATCH_REQUESTS,
             "peak concurrent outbound batch requests {peak} exceeded cap {MAX_CONCURRENT_BATCH_REQUESTS}"
         );
+    }
+
+    /// While transaction gossip is open the transaction topic takes any publisher; once it is
+    /// closed only the committee is listed.
+    #[tokio::test]
+    async fn subscribe_txn_topic_lists_the_committee_once_closed() {
+        let (tx, mut commands) = tokio::sync::mpsc::channel::<NetworkCommand<Req, Res>>(4);
+        let task_manager = TaskManager::default();
+        let handle =
+            WorkerNetworkHandle::new(NetworkHandle::new(tx), task_manager.get_spawner(), 1024);
+        let committee = HashSet::from([BlsPublicKey::default()]);
+
+        for (open, expected) in [(true, None), (false, Some(committee.clone()))] {
+            let subscribe = handle.subscribe_txn_topic(open, committee.clone());
+            let answer = async {
+                let Some(NetworkCommand::Subscribe { topic, publishers, reply }) =
+                    commands.recv().await
+                else {
+                    panic!("expected a subscribe command");
+                };
+                assert_eq!(topic, LibP2pConfig::worker_txn_topic());
+                assert_eq!(publishers, expected, "open={open}");
+                reply.send(Ok(true)).expect("reply sent");
+            };
+            let (subscribed, ()) = tokio::join!(subscribe, answer);
+            assert!(subscribed.expect("subscribed"));
+        }
     }
 }

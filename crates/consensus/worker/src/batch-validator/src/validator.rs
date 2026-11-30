@@ -113,7 +113,8 @@ impl BatchValidation for BatchValidator {
         Ok(())
     }
 
-    /// Admit a gossiped transaction message to the pool when this node owns its committee slot.
+    /// Admit a gossiped transaction message to the pool when this node owns its committee slot,
+    /// and only while transaction gossip is open (before sender affinity).
     ///
     /// The message's first transaction decides the owner slot, so a forwarder must keep one
     /// sender's run in a single message. A node without a pool ignores every message.
@@ -122,6 +123,12 @@ impl BatchValidation for BatchValidator {
         txs_bytes: &[Bytes],
         slots: &CommitteeSlots,
     ) -> Result<(), SubmitBatchError> {
+        // Under sender affinity honest forwarders submit directly, so drop gossiped transactions
+        // before any decode or recovery. A forwarder still behind the fork block re-sends its run
+        // directly once it catches up.
+        if !self.txn_gossip_open() {
+            return Ok(());
+        }
         if let Some(tx_pool) = &self.tx_pool {
             if let Some(tx) = txs_bytes.iter().next() {
                 if tx.len() < 8 {
@@ -135,7 +142,8 @@ impl BatchValidation for BatchValidator {
                 }
                 let owner = self.slot_digest(tx) % slots.size();
                 // Under sender-affinity a down owner's senders fail over to the next live slot on
-                // the ring; pre-fork ownership is exact, with no failover.
+                // the ring; pre-fork ownership is exact, with no failover. Past the gate above, the
+                // sender-affinity arm runs only if the tip crosses the fork between the two reads.
                 let mine = if self.sender_affinity_active() {
                     slots.covers(owner)
                 } else {
@@ -199,6 +207,13 @@ impl BatchValidation for BatchValidator {
         }
 
         Ok(())
+    }
+
+    /// The same fork predicate as the forwarder's `direct_submit`, but each node reads its own
+    /// tip, so a forwarder still behind the fork block may briefly gossip; its transactions are
+    /// dropped here and re-sent directly once it catches up.
+    fn txn_gossip_open(&self) -> bool {
+        !self.sender_affinity_active()
     }
 
     async fn submit_forwarded_txns(&self, tx_bytes: Vec<Bytes>) -> Vec<BlockHash> {
@@ -434,7 +449,7 @@ mod tests {
         U256,
     };
     use serial_test::serial;
-    use std::{path::Path, str::FromStr, sync::Arc};
+    use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
     use tempfile::TempDir;
 
     // Pinned-mapping tests for committee-slot dispatch. If rustc-hash changes
@@ -630,6 +645,104 @@ mod tests {
             validator.submit_batch_if_mine(&txs, &CommitteeSlots::all_live(4, 0)),
             Ok(())
         );
+    }
+
+    /// A funded transfer from the default [`TransactionFactory`] sender, and the slot it maps to.
+    fn owned_transfer(
+        validator: &BatchValidator,
+        committee_size: usize,
+    ) -> (B256, Bytes, CommitteeSlots) {
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let gas_price = validator.reth_env.get_gas_price().unwrap();
+        let tx = TransactionFactory::new().create_eip1559(
+            chain,
+            None,
+            gas_price,
+            Some(Address::ZERO),
+            U256::from(1),
+            Bytes::new(),
+        );
+        let tx_bytes = Bytes::from(tx.encoded_2718());
+        let own_slot = validator.slot_digest(&tx_bytes) % committee_size as u64;
+        (*tx.hash(), tx_bytes, CommitteeSlots::all_live(committee_size, own_slot))
+    }
+
+    /// Before sender affinity transaction gossip is the forwarding path, so a gossiped transaction
+    /// for this node's slot reaches the pool.
+    #[serial]
+    #[tokio::test]
+    async fn submit_batch_if_mine_admits_txn_gossip_before_sender_affinity() {
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let TestTools { validator, .. } = test_tools(tmp_dir.path(), &task_manager).await;
+        let mut pending = validator.tx_pool.as_ref().unwrap().pending_transactions_listener();
+        let (hash, tx_bytes, slots) = owned_transfer(&validator, 4);
+
+        assert_matches!(validator.submit_batch_if_mine(&[tx_bytes], &slots), Ok(()));
+        let admitted = tokio::time::timeout(Duration::from_secs(5), pending.recv()).await;
+        assert_eq!(admitted.expect("gossiped transaction was not admitted"), Some(hash));
+    }
+
+    /// Under sender affinity honest forwarders submit directly, so a gossiped transaction never
+    /// reaches the pool, even for this node's slot. The same transaction submitted directly does.
+    #[serial]
+    #[tokio::test]
+    async fn submit_batch_if_mine_ignores_txn_gossip_under_sender_affinity() {
+        use rayls_execution_evm::RaylsChainSpec;
+        use rayls_infrastructure_types::RaylsNetwork;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        // Local activates SenderAffinityLoadBalancing at block 0.
+        let rayls_chain_spec = Arc::new(
+            RaylsChainSpec::builder(chain.clone())
+                .add_rayls_hardforks_by_type(RaylsNetwork::Local)
+                .build(),
+        );
+        let reth_env = RethEnv::new_for_temp_chain_with_rayls_spec(
+            chain,
+            rayls_chain_spec,
+            tmp_dir.path(),
+            &task_manager,
+            None,
+        )
+        .await
+        .unwrap();
+        let tx_pool = reth_env.init_txn_pool().unwrap();
+        let mut added = tx_pool.pending_transactions_listener();
+        let validator = BatchValidator::new(
+            reth_env,
+            Some(tx_pool.clone()),
+            0,
+            BaseFeeContainer::default(),
+            0,
+            ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+        );
+        let (hash, tx_bytes, slots) = owned_transfer(&validator, 4);
+
+        assert_matches!(
+            validator.submit_batch_if_mine(std::slice::from_ref(&tx_bytes), &slots),
+            Ok(())
+        );
+        // the timeout only bounds the wait for an admission that must not come
+        let _ = tokio::time::timeout(Duration::from_secs(2), added.recv()).await;
+        // INVARIANT: under sender affinity gossip admits nothing.
+        // PRE-FIX: the owner recovers the sender and admits the transaction for its slot.
+        assert!(
+            tx_pool.get(&hash).is_none(),
+            "gossiped transaction was admitted under sender affinity"
+        );
+
+        // the message is not examined at all: before the fork this is InvalidTransactionBytes
+        assert_matches!(
+            validator.submit_batch_if_mine(&[Bytes::from(vec![0u8; 4])], &slots),
+            Ok(())
+        );
+
+        // control: the transaction itself is admissible
+        assert!(validator.submit_forwarded_txns(vec![tx_bytes]).await.is_empty());
+        assert!(tx_pool.get(&hash).is_some(), "directly submitted transaction was not admitted");
     }
 
     /// Return the next valid sealed batch
