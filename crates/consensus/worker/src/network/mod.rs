@@ -27,6 +27,10 @@ use tracing::{debug, trace, warn};
 pub(crate) mod error;
 pub(crate) mod handler;
 pub(crate) mod message;
+#[cfg(feature = "submit-flood-hook")]
+mod submit_flood;
+#[cfg(test)]
+mod submit_txns_tests;
 
 /// Request type of the worker network.
 pub(crate) type Req = WorkerRequest;
@@ -374,6 +378,9 @@ pub struct WorkerNetwork<DB, Events> {
     request_handler: RequestHandler<DB>,
     /// Bounds concurrent inbound submit fan-out onto the shared rayon pool.
     submit_permits: Arc<Semaphore>,
+    /// Committee execution addresses and keys, for the test-only direct-submit flood hook.
+    #[cfg(feature = "submit-flood-hook")]
+    submit_flood_committee: Vec<(rayls_infrastructure_types::Address, BlsPublicKey)>,
 }
 
 impl<DB, Events> WorkerNetwork<DB, Events>
@@ -389,14 +396,34 @@ where
         id: WorkerId,
         validator: Arc<dyn BatchValidation>,
     ) -> Self {
+        #[cfg(feature = "submit-flood-hook")]
+        let submit_flood_committee = consensus_config
+            .committee()
+            .authorities()
+            .iter()
+            .map(|a| (a.execution_address(), *a.protocol_key()))
+            .collect();
         let request_handler =
             RequestHandler::new(id, validator, consensus_config, network_handle.clone());
         let submit_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SUBMIT_TXNS));
-        Self { network_events, network_handle, request_handler, submit_permits }
+        Self {
+            network_events,
+            network_handle,
+            request_handler,
+            submit_permits,
+            #[cfg(feature = "submit-flood-hook")]
+            submit_flood_committee,
+        }
     }
 
     /// Run the network for the epoch.
     pub fn spawn(mut self, epoch_task_spawner: &TaskSpawner) {
+        #[cfg(feature = "submit-flood-hook")]
+        submit_flood::maybe_spawn(
+            &self.network_handle,
+            epoch_task_spawner,
+            std::mem::take(&mut self.submit_flood_committee),
+        );
         epoch_task_spawner.spawn_classified_task(
             "worker network events",
             async move {

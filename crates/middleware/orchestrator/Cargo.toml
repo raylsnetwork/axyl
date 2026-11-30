@@ -63,6 +63,8 @@ dev-single-node-setup = [
     "rayls-middleware-bridge/dev-single-node-setup",
     "rayls-infrastructure-types/dev-single-node-setup",
 ]
+# Forwards the worker's test-only direct-submit flood hook. Off by default.
+submit-flood-hook = ["rayls-consensus-worker/submit-flood-hook"]
 
 [dev-dependencies]
 rand = { workspace = true }

@@ -8040,6 +8040,7 @@ dependencies = [
  "rayls-infrastructure-types",
  "rayls-testing-test-utils",
  "serde",
+ "snap",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
