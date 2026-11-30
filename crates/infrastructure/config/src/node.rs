@@ -18,6 +18,8 @@ pub const BLS_WRAPPED_KEYFILE: &str = "bls.kw";
 pub const PRIMARY_NETWORK_SEED_FILE: &str = "primary.seed";
 /// The filename to use when reading/writing the network key seed used by all workers.
 pub const WORKER_NETWORK_SEED_FILE: &str = "worker.seed";
+/// Default for [`Parameters::consensus_votes_per_signer`].
+pub const DEFAULT_CONSENSUS_VOTES_PER_SIGNER: usize = 8;
 
 /// Configuration for the Rayls Network node.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -197,6 +199,12 @@ pub struct Parameters {
     /// Worker timeout when request vote from peers.
     #[serde(default = "Parameters::default_batch_vote_timeout")]
     pub batch_vote_timeout: Duration,
+    /// How many of its highest-numbered consensus results each signer keeps toward the gossip
+    /// quorum: how far, in headers, one quorum member's gossip can trail another's before the
+    /// quorum for a header stops forming while new headers keep coming. Local to the node, not
+    /// consensus-critical. Values below 1 are treated as 1.
+    #[serde(default = "Parameters::default_consensus_votes_per_signer")]
+    pub consensus_votes_per_signer: usize,
     /// If set the Address that will receive basefees.
     pub basefee_address: Option<Address>,
     /// The admin address for the FeeAggregator contract (controls upgrades, config, emergency).
@@ -264,6 +272,10 @@ impl Parameters {
         Duration::from_secs(10)
     }
 
+    fn default_consensus_votes_per_signer() -> usize {
+        DEFAULT_CONSENSUS_VOTES_PER_SIGNER
+    }
+
     fn default_min_base_fee() -> u64 {
         MIN_RAYLS_PROTOCOL_BASE_FEE
     }
@@ -307,6 +319,7 @@ impl Default for Parameters {
             max_batch_delay: Parameters::default_max_batch_delay(),
             max_concurrent_requests: Parameters::default_max_concurrent_requests(),
             batch_vote_timeout: Parameters::default_batch_vote_timeout(),
+            consensus_votes_per_signer: Parameters::default_consensus_votes_per_signer(),
             basefee_address: None,
             fee_aggregator_admin: None,
             min_base_fee: Parameters::default_min_base_fee(),

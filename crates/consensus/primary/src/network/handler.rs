@@ -41,10 +41,6 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, trace, warn};
 
 const MAX_AUTH_LAST_VOTE_ENTRIES: usize = 1000;
-/// How many of its highest-numbered consensus results each signer keeps in [`ConsensusVotes`]:
-/// how far, in headers, one quorum member's gossip can trail another's before the quorum for a
-/// header stops forming while new headers keep coming.
-const CONSENSUS_VOTES_PER_SIGNER: usize = 8;
 /// How long `committed_round` must stay flat, while verdicts keep saying behind, before demoting
 /// to `CvvInactive`. Any commit advance resets the clock, so a node catching up or mid epoch/mode
 /// transition never trips it; only one stuck for the whole window does.
@@ -106,19 +102,27 @@ impl BehindTracker {
 /// The highest-numbered verified consensus results of each signer, counted toward the f+1 gossip
 /// quorum.
 ///
-/// Each signer keeps only its own [`CONSENSUS_VOTES_PER_SIGNER`] highest-numbered results, by
-/// header number rather than arrival, as gossip can deliver one signer's results out of order and
-/// a late lower one must not push out a higher one still forming its quorum. A member that
-/// signs invented digests pushes out its own older results, never another signer's, so it cannot
-/// wipe the honest partial count for the real header. More than one per signer, so a signer that
-/// has moved on to the next header still counts toward the previous one while that quorum forms.
-/// Holds at most that many results per key it has counted.
-#[derive(Debug, Default)]
+/// Each signer keeps only its own `per_signer` highest-numbered results (the
+/// `consensus_votes_per_signer` parameter): how far, in headers, one quorum member's gossip can
+/// trail another's before the quorum for a header stops forming while new headers keep coming.
+/// They are kept by header number rather than arrival, as gossip can deliver one signer's results
+/// out of order and a late lower one must not push out a higher one still forming its quorum. A
+/// member that signs invented digests pushes out its own older results, never another signer's,
+/// so it cannot wipe the honest partial count for the real header. More than one per signer, so a
+/// signer that has moved on to the next header still counts toward the previous one while that
+/// quorum forms. Holds at most that many results per key it has counted.
+#[derive(Debug)]
 struct ConsensusVotes {
+    per_signer: usize,
     by_signer: HashMap<BlsPublicKey, Vec<(B256, ConsensusResult)>>,
 }
 
 impl ConsensusVotes {
+    /// Keep `per_signer` results per signer, at least one: with none no quorum could form.
+    fn new(per_signer: usize) -> Self {
+        Self { per_signer: per_signer.max(1), by_signer: HashMap::new() }
+    }
+
     /// Record `result`, already verified, with its `digest` under its signer. True only on the
     /// result that brings that digest to `quorum` signers, so later votes for the same header do
     /// not act on it again. That is once each time the count climbs to `quorum`: a signer that
@@ -132,7 +136,7 @@ impl ConsensusVotes {
         if held.iter().any(|(d, _)| *d == digest) {
             return false;
         }
-        if held.len() == CONSENSUS_VOTES_PER_SIGNER {
+        if held.len() == self.per_signer {
             let lowest = held
                 .iter()
                 .enumerate()
@@ -248,6 +252,8 @@ where
         rayls_consensus_state_sync: StateSynchronizer<DB>,
     ) -> Self {
         let committee_size = largest_committee_size(&consensus_config);
+        let consensus_votes =
+            ConsensusVotes::new(consensus_config.parameters().consensus_votes_per_signer);
         if committee_size > MAX_SKIP_ROUND_AUTHORITIES {
             error!(
                 target: "primary::handler",
@@ -274,7 +280,7 @@ where
             rayls_consensus_state_sync,
             requested_parents: Default::default(),
             auth_last_vote: Default::default(),
-            consensus_votes: Default::default(),
+            consensus_votes: Arc::new(Mutex::new(consensus_votes)),
             behind_tracker: Default::default(),
             epoch_votes_seen: Default::default(),
             pending_records: Default::default(),
@@ -1506,11 +1512,10 @@ fn read_or_warn<T>(epoch: Epoch, what: &str, result: eyre::Result<Option<T>>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        anchor_diverges_from_executed, BehindTracker, ConsensusVotes, CONSENSUS_VOTES_PER_SIGNER,
-    };
+    use super::{anchor_diverges_from_executed, BehindTracker, ConsensusVotes};
     use crate::{network::message::ConsensusResult, RecentlyExecutedBlocks};
     use rand::{rngs::StdRng, SeedableRng};
+    use rayls_infrastructure_config::DEFAULT_CONSENSUS_VOTES_PER_SIGNER;
     use rayls_infrastructure_types::{BlockNumHash, BlsKeypair, ExecHeader, SealedHeader, B256};
     use std::time::Duration;
 
@@ -1552,7 +1557,7 @@ mod tests {
         };
         let [first, second, third] = [(); 3].map(result);
         let digest = first.digest();
-        let mut votes = ConsensusVotes::default();
+        let mut votes = ConsensusVotes::new(DEFAULT_CONSENSUS_VOTES_PER_SIGNER);
         assert!(!votes.add(digest, first, 2));
         assert!(!votes.add(digest, first, 2), "a repeat does not count");
         assert!(votes.add(digest, second, 2), "the second signer reaches the quorum");
@@ -1574,8 +1579,8 @@ mod tests {
             };
             votes.add(result.digest(), result, quorum)
         };
-        let top = CONSENSUS_VOTES_PER_SIGNER as u64 + 2;
-        let mut votes = ConsensusVotes::default();
+        let top = DEFAULT_CONSENSUS_VOTES_PER_SIGNER as u64 + 2;
+        let mut votes = ConsensusVotes::new(DEFAULT_CONSENSUS_VOTES_PER_SIGNER);
         // `late` sends the top header first, then 2.. up to a full window, then the one it skipped
         vote(&mut votes, late, top, 2);
         for number in 2..top - 1 {
