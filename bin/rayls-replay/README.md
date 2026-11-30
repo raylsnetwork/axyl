@@ -3,7 +3,8 @@
 Scripted historical replay from a Rayls snapshot into a fresh archive datadir.
 
 `rayls-replay` rebuilds a full (unpruned) execution datadir by re-executing every
-block of a snapshot on a clean reth environment. The snapshot's reth datadir is
+block of a snapshot on a clean reth environment. With `--prune-full` it prunes that
+datadir at the end, for a node that runs with `--full` (see below). The snapshot's reth datadir is
 read as a totally-ordered execution plan; the consensus DB supplies the batch
 payloads. Correctness is gated on a per-block state-root match against the
 snapshot. On completion the rebuilt datadir is ready to boot via
@@ -203,6 +204,7 @@ resume from the unwound tip. Use this to retry a run that diverged partway.
 | `--from-block <N>` | `1` | First block to replay (inclusive). |
 | `--to-block <N>` | snapshot tip | Last block to replay (inclusive). Clamped to the tip. |
 | `--unwind-to <BLOCK>` | off | Unwind the archive to this block and exit. |
+| `--prune-full` | off | Prune the archive once at the end, the way a node with `--full` does. For a datadir a pruned node will start on. |
 | `--verify-every-block` | off | Verify the state root after every block, not just epoch boundaries. |
 | `--progress-interval <N>` | `500` | Emit a progress line every N blocks. |
 | `--storage-v2 <BOOL>` | `true` | Storage layout of the archive that is written: v2 (`static_files` + RocksDB), as nodes run with `--storage.v2`. |
@@ -215,6 +217,35 @@ On success the archive datadir contains the rebuilt EVM `db/` plus the snapshot'
 consensus and config artifacts (`consensus-db/`, `genesis/`, `parameters.yaml`,
 `node-info.yaml`, `node-keys/`, `network-config/`), copied so the datadir is
 self-contained for Observer boot.
+
+### A datadir for a pruned node (`--prune-full`)
+
+A replay writes a full datadir. A node with `--full` (a validator) that starts on it prunes the
+whole chain in one run, right after its first saved block. That run has no limit, and no block
+reaches the disk while it runs. Measured on a laptop: 6 minutes for 15 million blocks and 9
+minutes for 25 million.
+
+With `--prune-full` the replay does that prune itself as its last step. The node then starts
+with nothing left to prune. Do not use the flag for an archive node or an Observer that must
+serve old state: they need the full data.
+
+The prune runs only on a run that reaches the last block. It is one call into reth, so the tool
+only logs `still pruning` every 10 seconds, with no counts.
+
+A stop signal (SIGTERM, ctrl-c) cannot interrupt the prune. The prune finishes first, then the
+tool exits without the artifact copy. Run it again with the same flags to finish. With Docker,
+set a stop timeout longer than the prune (`docker stop -t 1200`): the default of 10 seconds
+ends in a kill in the middle of the prune.
+
+A pruned datadir is final for this tool:
+
+- A second run with nothing left to replay works (checked on a pruned mainnet rebuild).
+- `--unwind-to` is refused. An unwind needs the pruned data.
+- Adding blocks is refused (a newer snapshot, or a higher `--to-block`). The replay would write
+  the senders of the new blocks next to static files that the prune removed.
+
+So replay to the block you want first, and prune on that last run. `--prune-full` cannot be
+combined with `--unwind-to`.
 
 ## Module layout
 
