@@ -24,6 +24,8 @@ eyre = { workspace = true }
 rayls-consensus-network = { workspace = true }
 serde = { workspace = true }
 rand = { workspace = true, optional = true }
+# Only for the test-only `submit-flood-hook` feature: logs the snappy wire size of its requests.
+snap = { workspace = true, optional = true }
 
 [dev-dependencies]
 rayls-batch-validator = { workspace = true, features = ["test-utils"] }
@@ -38,6 +40,9 @@ indexmap = { workspace = true }
 [features]
 default = []
 test-utils = ["dep:rand"]
+# Test-only direct-submit flood hook (module `network::submit_flood`). Off by default; a normal
+# build never contains it. Used only by the live reproduction harness.
+submit-flood-hook = ["dep:snap"]
 # Single-node / local dev chain behavior (quorum without peer acks on sole-member committee).
 dev-single-node-setup = []
 
