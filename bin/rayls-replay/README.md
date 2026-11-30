@@ -3,7 +3,8 @@
 Scripted historical replay from a Rayls snapshot into a fresh archive datadir.
 
 `rayls-replay` rebuilds a full (unpruned) execution datadir by re-executing every
-block of a snapshot on a clean reth environment. The snapshot's reth datadir is
+block of a snapshot on a clean reth environment. With `--prune-full` it prunes that
+datadir at the end, for a node that runs with `--full` (see below). The snapshot's reth datadir is
 read as a totally-ordered execution plan; the consensus DB supplies the batch
 payloads. Correctness is gated on a per-block state-root match against the
 snapshot. On completion the rebuilt datadir is ready to boot via
@@ -225,7 +226,26 @@ reaches the disk while it runs. Measured on a laptop: 6 minutes for 15 million b
 minutes for 25 million.
 
 With `--prune-full` the replay does that prune itself as its last step. The node then starts
-with nothing left to prune. Do not use the flag for an archive node: it needs the full data.
+with nothing left to prune. Do not use the flag for an archive node or an Observer that must
+serve old state: they need the full data.
+
+The prune runs only on a run that reaches the last block. It is one call into reth, so the tool
+only logs `still pruning` every 10 seconds, with no counts.
+
+A stop signal (SIGTERM, ctrl-c) cannot interrupt the prune. The prune finishes first, then the
+tool exits without the artifact copy. Run it again with the same flags to finish. With Docker,
+set a stop timeout longer than the prune (`docker stop -t 1200`): the default of 10 seconds
+ends in a kill in the middle of the prune.
+
+A pruned datadir is final for this tool:
+
+- A second run with nothing left to replay works (checked on a pruned mainnet rebuild).
+- `--unwind-to` is refused. An unwind needs the pruned data.
+- Adding blocks is refused (a newer snapshot, or a higher `--to-block`). The replay would write
+  the senders of the new blocks next to static files that the prune removed.
+
+So replay to the block you want first, and prune on that last run. `--prune-full` cannot be
+combined with `--unwind-to`.
 
 ## Module layout
 

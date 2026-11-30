@@ -587,9 +587,10 @@ impl RethEnv {
     /// (measured: 6 minutes for 15 million blocks), and no block reaches the disk meanwhile.
     /// Running the same prune here, offline, leaves nothing for the node to do.
     ///
-    /// Uses the prune settings of `--full` and reth's pruner with its defaults, the same as the
-    /// node's persistence service. Call it after the last block is flushed to disk. Returns the
-    /// number of pruned entries per segment.
+    /// Uses the prune settings of `--full` and reth's pruner with its defaults (no delete limit,
+    /// no timeout), the same as the node's persistence service. The provider factory gets the
+    /// same prune settings too, as on a node started with `--full`. Call it after the last block
+    /// is flushed to disk. Returns the number of pruned entries per segment.
     #[cfg(feature = "archive-replay")]
     pub fn prune_like_full_node(
         &self,
@@ -601,22 +602,36 @@ impl RethEnv {
             .prune_config(self.node_config.chain.as_ref())
             .ok_or_else(|| eyre::eyre!("--full gives no prune config"))?;
         let tip = self.blockchain_provider.database_provider_ro()?.best_block_number()?;
-        let mut pruner =
-            PrunerBuilder::new(config).build_with_provider_factory(self.provider_factory.clone());
+        // the archive env has no prune settings; a node with `--full` has them on its factory
+        let factory = self.provider_factory.clone().with_prune_modes(config.segments.clone());
+        let mut pruner = PrunerBuilder::new(config).build_with_provider_factory(factory);
 
-        let mut pruned = std::collections::BTreeMap::new();
-        loop {
-            let output = pruner.run(tip)?;
-            for (segment, segment_output) in &output.segments {
-                *pruned.entry(*segment).or_default() += segment_output.pruned;
-            }
-            // the pruner has no limit here, so one run finishes; the loop only guards a change
-            // of that default
-            if output.progress.is_finished() {
-                break;
-            }
-        }
-        Ok(pruned)
+        // the pruner has no limit here, so one run does all the work
+        let output = pruner.run(tip)?;
+        eyre::ensure!(
+            output.progress.is_finished(),
+            "the prune did not finish in one run: {:?}",
+            output.progress
+        );
+        Ok(output.segments.iter().map(|(segment, out)| (*segment, out.pruned)).collect())
+    }
+
+    /// The segments this datadir was pruned in. Empty for a datadir that was never pruned.
+    ///
+    /// For offline tooling: the archive env has no prune settings, so it can neither unwind a
+    /// pruned datadir nor add blocks to it (it would write the senders of new blocks next to
+    /// static files that the prune removed).
+    #[cfg(feature = "archive-replay")]
+    pub fn pruned_segments(&self) -> eyre::Result<Vec<reth_prune::PruneSegment>> {
+        use reth_provider::{DatabaseProviderFactory as _, PruneCheckpointReader as _};
+        Ok(self
+            .provider_factory
+            .database_provider_ro()?
+            .get_prune_checkpoints()?
+            .into_iter()
+            .filter(|(_, checkpoint)| checkpoint.block_number.is_some())
+            .map(|(segment, _)| segment)
+            .collect())
     }
 
     /// Unwind the persisted chain down to `target_block`, reverting MDBX, static
@@ -644,6 +659,15 @@ impl RethEnv {
         if target_block == 0 {
             return Err(eyre::eyre!("refusing to unwind to block 0; clear the datadir instead"));
         }
+        // An unwind needs data that a prune removes (the senders, old change sets). On a pruned
+        // datadir it fails in the middle and leaves the datadir broken, so refuse before any
+        // write.
+        let pruned = self.pruned_segments()?;
+        eyre::ensure!(
+            pruned.is_empty(),
+            "refusing to unwind: this datadir was pruned ({pruned:?}), and an unwind needs the \
+             pruned data. Build the datadir again, and prune it only as the last step."
+        );
         info!(target: "rayls::reth", target_block, current_tip, "unwinding archive chain");
         Self::execute_pipeline_unwind(
             &self.provider_factory,

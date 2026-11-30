@@ -2949,5 +2949,25 @@ async fn offline_prune_leaves_nothing_for_a_second_run() -> eyre::Result<()> {
     // the blocks and the state are untouched
     assert_eq!(chain.reth_env.sealed_header_by_number(4)?.as_ref(), Some(&tip_before));
     assert_eq!(chain.state_at(3)?, (U256::from(3u64), 2), "history of recent blocks is kept");
+
+    // the check of every start finds nothing to unwind on the pruned data: with the settings
+    // of `--full` (a validator that starts on it) and with none (a second replay run)
+    let full = reth_node_core::args::PruningArgs { full: true, ..Default::default() }
+        .prune_config(chain.chain.as_ref())
+        .expect("--full gives a prune config");
+    let factory = chain.reth_env.provider_factory.clone();
+    assert_eq!(factory.clone().with_prune_modes(full.segments).check_consistency()?, (None, None));
+    assert_eq!(factory.check_consistency()?, (None, None));
+
+    // the tool can tell that the datadir was pruned, and refuses an unwind before it changes
+    // anything: an unwind needs the pruned data
+    assert_eq!(chain.reth_env.pruned_segments()?, vec![PruneSegment::SenderRecovery]);
+    let refused = chain
+        .reth_env
+        .unwind_to(2, rayls_middleware_rewards::RewardsCounter::default())
+        .await
+        .expect_err("an unwind of a pruned datadir must be refused");
+    assert!(format!("{refused:#}").contains("was pruned"), "got: {refused:#}");
+    assert_eq!(chain.reth_env.sealed_header_by_number(4)?.as_ref(), Some(&tip_before));
     Ok(())
 }
