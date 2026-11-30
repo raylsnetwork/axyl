@@ -331,10 +331,23 @@ async fn run(cli: Cli) -> eyre::Result<()> {
         let started = std::time::Instant::now();
         info!(target: "rayls_replay::main", "pruning the archive like a node with --full");
         let prune_env = archive_evm.clone();
-        let pruned = tokio::task::spawn_blocking(move || prune_env.prune_like_full_node())
-            .await
-            .wrap_err("prune task")?
-            .wrap_err("prune the archive datadir")?;
+        let mut prune_task = tokio::task::spawn_blocking(move || prune_env.prune_like_full_node());
+        // the prune is one long call into reth that reports nothing while it runs, so say
+        // every 10 seconds that it is still going
+        let mut still_running = tokio::time::interval(std::time::Duration::from_secs(10));
+        still_running.tick().await; // the first tick fires at once
+        let pruned = loop {
+            tokio::select! {
+                result = &mut prune_task => break result,
+                _ = still_running.tick() => info!(
+                    target: "rayls_replay::main",
+                    elapsed_secs = started.elapsed().as_secs(),
+                    "still pruning"
+                ),
+            }
+        }
+        .wrap_err("prune task")?
+        .wrap_err("prune the archive datadir")?;
         info!(
             target: "rayls_replay::main",
             elapsed_secs = started.elapsed().as_secs(),

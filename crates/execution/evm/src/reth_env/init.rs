@@ -591,7 +591,9 @@ impl RethEnv {
     /// node's persistence service. Call it after the last block is flushed to disk. Returns the
     /// number of pruned entries per segment.
     #[cfg(feature = "archive-replay")]
-    pub fn prune_like_full_node(&self) -> eyre::Result<Vec<(String, usize)>> {
+    pub fn prune_like_full_node(
+        &self,
+    ) -> eyre::Result<std::collections::BTreeMap<reth_prune::PruneSegment, usize>> {
         use reth_node_core::args::PruningArgs;
         use reth_prune::PrunerBuilder;
 
@@ -602,15 +604,11 @@ impl RethEnv {
         let mut pruner =
             PrunerBuilder::new(config).build_with_provider_factory(self.provider_factory.clone());
 
-        let mut pruned: Vec<(String, usize)> = Vec::new();
+        let mut pruned = std::collections::BTreeMap::new();
         loop {
             let output = pruner.run(tip)?;
             for (segment, segment_output) in &output.segments {
-                let name = format!("{segment:?}");
-                match pruned.iter_mut().find(|(seen, _)| *seen == name) {
-                    Some((_, count)) => *count += segment_output.pruned,
-                    None => pruned.push((name, segment_output.pruned)),
-                }
+                *pruned.entry(*segment).or_default() += segment_output.pruned;
             }
             // the pruner has no limit here, so one run finishes; the loop only guards a change
             // of that default
