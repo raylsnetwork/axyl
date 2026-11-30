@@ -102,6 +102,14 @@ struct Cli {
     #[arg(long, value_name = "BLOCK")]
     unwind_to: Option<u64>,
 
+    /// Prune the archive datadir once at the end, the way a node with `--full` does. Use it
+    /// for a datadir that a pruned node (a validator) will start on: without it the node
+    /// prunes the whole chain on its first saved block, which takes minutes and holds back the
+    /// saving of blocks. Do not use it for an archive node. The prune runs only on a run that
+    /// reaches the last block, not on a run that is stopped before.
+    #[arg(long, conflicts_with = "unwind_to")]
+    prune_full: bool,
+
     /// Verify state root after every block (slow). Default: epoch boundaries only.
     #[arg(long)]
     verify_every_block: bool,
@@ -254,6 +262,20 @@ async fn run(cli: Cli) -> eyre::Result<()> {
         return Ok(());
     }
 
+    // A pruned archive is final. This env has no prune settings, so it would write the senders
+    // of new blocks next to static files that the prune removed, and the save would fail.
+    let archive_tip = archive_evm.last_block_number().wrap_err("read the archive tip")?;
+    let target = cli.to_block.unwrap_or(u64::MAX).min(snapshot.last_block_number());
+    let already_pruned = archive_evm.pruned_segments().wrap_err("read the prune checkpoints")?;
+    if !already_pruned.is_empty() && archive_tip < target {
+        return Err(eyre!(
+            "{} was pruned ({already_pruned:?}) and is at block {archive_tip}; blocks up to \
+             {target} cannot be added to a pruned datadir. Build it again, and use --prune-full \
+             only on the run that reaches the last block.",
+            cli.archive_out.display()
+        ));
+    }
+
     // snapshot-only setup: the consensus DB is the replay oracle and is unused by
     // the unwind early-return path above, so open it only once we know we're
     // actually replaying (avoids touching a dummy/bad path in that maintenance mode).
@@ -319,8 +341,65 @@ async fn run(cli: Cli) -> eyre::Result<()> {
         return Ok(());
     }
 
+    // a pruned node would do this prune on its first saved block, in one long run
+    if cli.prune_full {
+        let started = std::time::Instant::now();
+        info!(target: "rayls_replay::main", "pruning the archive like a node with --full");
+        let prune_env = archive_evm.clone();
+        let mut prune_task = tokio::task::spawn_blocking(move || prune_env.prune_like_full_node());
+        // the prune is one long call into reth that reports nothing while it runs, so say
+        // every 10 seconds that it is still going
+        let mut still_running = tokio::time::interval(std::time::Duration::from_secs(10));
+        // the first tick fires at once
+        still_running.tick().await;
+        // a stop signal cannot interrupt the prune: say so once, and stop after it
+        let mut stop = shutdown_rx.clone();
+        let mut stop_noted = false;
+        let pruned = loop {
+            tokio::select! {
+                result = &mut prune_task => break result,
+                _ = still_running.tick() => info!(
+                    target: "rayls_replay::main",
+                    elapsed_secs = started.elapsed().as_secs(),
+                    "still pruning"
+                ),
+                // watched once: after the listener is gone `changed` returns at once
+                _ = stop.changed(), if !stop_noted => {
+                    stop_noted = true;
+                    if *stop.borrow() {
+                        warn!(
+                            target: "rayls_replay::main",
+                            "the prune cannot be interrupted; it finishes first, then the run stops"
+                        );
+                    }
+                }
+            }
+        }
+        .wrap_err("prune task")?
+        .wrap_err("prune the archive datadir")?;
+        info!(
+            target: "rayls_replay::main",
+            elapsed_secs = started.elapsed().as_secs(),
+            ?pruned,
+            "archive pruned; a node with --full has nothing left to prune at its start"
+        );
+
+        // a stop signal came during the prune: skip the copy below, like the stop path above
+        if *shutdown_rx.borrow() {
+            info!(
+                target: "rayls_replay::main",
+                last,
+                archive_out = %cli.archive_out.display(),
+                "rayls-replay stopped after the prune; re-run with the same flags to finish"
+            );
+            return Ok(());
+        }
+    }
+
+    let pruned = !archive_evm.pruned_segments().wrap_err("read the prune checkpoints")?.is_empty();
+
     // close the DB envs before the copy so no MDBX handle still maps the files;
-    // all three are unused past the flush above
+    // all three are unused past the flush and the prune above
     drop(snapshot);
     drop(archive_evm);
     drop(consensus_store);
@@ -338,7 +417,9 @@ async fn run(cli: Cli) -> eyre::Result<()> {
         last,
         snapshot_datadir = %cli.snapshot_datadir.display(),
         archive_out = %cli.archive_out.display(),
-        "rayls-replay complete; archive datadir ready for Observer boot"
+        pruned,
+        "rayls-replay complete; a pruned datadir is for a node with --full, a datadir that is \
+         not pruned is for an Observer or archive node"
     );
     Ok(())
 }

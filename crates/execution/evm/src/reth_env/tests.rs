@@ -3130,3 +3130,61 @@ fn reth_1_row_is_also_found_on_an_open_database() -> eyre::Result<()> {
     assert!(text.contains("nothing in it was repaired or unwound"), "got: {text}");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Offline prune for `rayls-replay --prune-full` (#421)
+// ---------------------------------------------------------------------------------------------
+
+/// The offline prune removes what a node with `--full` would remove, a second run finds nothing
+/// left, and the chain is still there after it.
+#[cfg(feature = "archive-replay")]
+#[tokio::test]
+async fn offline_prune_leaves_nothing_for_a_second_run() -> eyre::Result<()> {
+    use reth_prune::PruneSegment;
+
+    let mut chain = HistoryChain::new().await?;
+    // blocks 1 and 3 hold one transaction each
+    for call_contract in [true, false, true, false] {
+        chain.next_block(call_contract).await?;
+    }
+    let tip_before = chain.reth_env.sealed_header_by_number(4)?.expect("block 4");
+
+    let first = chain.reth_env.prune_like_full_node()?;
+    // `--full` keeps no transaction senders: one per transaction is removed
+    assert_eq!(first.get(&PruneSegment::SenderRecovery), Some(&2), "got: {first:?}");
+    // the chain is far shorter than the distance `--full` keeps, so nothing else is removed
+    // (a segment with nothing to do is not in the map at all)
+    for segment in
+        [PruneSegment::Receipts, PruneSegment::AccountHistory, PruneSegment::StorageHistory]
+    {
+        assert_eq!(first.get(&segment).copied().unwrap_or(0), 0, "{segment:?}, got: {first:?}");
+    }
+
+    let second = chain.reth_env.prune_like_full_node()?;
+    assert!(second.values().all(|count| *count == 0), "nothing left to prune, got: {second:?}");
+
+    // the blocks and the state are untouched
+    assert_eq!(chain.reth_env.sealed_header_by_number(4)?.as_ref(), Some(&tip_before));
+    assert_eq!(chain.state_at(3)?, (U256::from(3u64), 2), "history of recent blocks is kept");
+
+    // the check of every start finds nothing to unwind on the pruned data: with the settings
+    // of `--full` (a validator that starts on it) and with none (a second replay run)
+    let full = reth_node_core::args::PruningArgs { full: true, ..Default::default() }
+        .prune_config(chain.chain.as_ref())
+        .expect("--full gives a prune config");
+    let factory = chain.reth_env.provider_factory.clone();
+    assert_eq!(factory.clone().with_prune_modes(full.segments).check_consistency()?, (None, None));
+    assert_eq!(factory.check_consistency()?, (None, None));
+
+    // the tool can tell that the datadir was pruned, and refuses an unwind before it changes
+    // anything: an unwind needs the pruned data
+    assert_eq!(chain.reth_env.pruned_segments()?, vec![PruneSegment::SenderRecovery]);
+    let refused = chain
+        .reth_env
+        .unwind_to(2, rayls_middleware_rewards::RewardsCounter::default())
+        .await
+        .expect_err("an unwind of a pruned datadir must be refused");
+    assert!(format!("{refused:#}").contains("was pruned"), "got: {refused:#}");
+    assert_eq!(chain.reth_env.sealed_header_by_number(4)?.as_ref(), Some(&tip_before));
+    Ok(())
+}
