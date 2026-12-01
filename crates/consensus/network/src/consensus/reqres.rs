@@ -1,9 +1,9 @@
 use crate::{
     admission::BusyLimit,
-    codec::RLMessage,
+    codec::{HeldResponse, RLMessage},
     peers::Penalty,
     types::{NetworkEvent, NetworkResult, NexthopFmt},
-    ConsensusNetwork, PeerExchangeMap,
+    ConsensusNetwork, PeerExchangeMap, ResponseChannel,
 };
 use libp2p::request_response::{
     self, Event as ReqResEvent, InboundFailure as ReqResInboundFailure, OutboundFailure,
@@ -22,7 +22,7 @@ where
     /// Process req/res events.
     pub(super) fn process_reqres_event(
         &mut self,
-        event: ReqResEvent<Req, Res>,
+        event: ReqResEvent<Req, HeldResponse<Res>>,
     ) -> NetworkResult<()> {
         match event {
             ReqResEvent::Message { peer, message, connection_id } => {
@@ -38,8 +38,12 @@ where
                             debug!(target: "network", ?peers, "processing peer exchange");
                             self.swarm.behaviour_mut().peer_manager.process_peer_exchange(peers);
                             // send empty ack and ignore errors
-                            let ack = PeerExchangeMap::default().into();
-                            let _ = self.swarm.behaviour_mut().req_res.send_response(channel, ack);
+                            let ack: Res = PeerExchangeMap::default().into();
+                            let _ = self
+                                .swarm
+                                .behaviour_mut()
+                                .req_res
+                                .send_response(channel, ack.into());
 
                             // initiate disconnect from this peer to prevent redial attempts
                             debug!(target: "peer-manager", ?peer, "initiating reciprocal disconnect after px");
@@ -55,49 +59,63 @@ where
                         // network that we can ignore and it should not
                         // cause any lasting damage if triggered.
                         if let Some(bls) = self.swarm.behaviour().peer_manager.peer_to_bls(&peer) {
-                            // A request with an admission class takes its permits here, so a
-                            // refused one never reaches the application. No penalty either way.
-                            let permits = match request.admission_class() {
-                                None => None,
-                                Some(class) => match self.request_slots.acquire(class, bls) {
-                                    Ok(permits) => Some(permits),
-                                    Err(limit) => {
-                                        // The application maps the class but gave this swarm
-                                        // no values for it: a code mismatch, refused like a
-                                        // full limit so no job ever runs without permits.
-                                        if limit == BusyLimit::Undeclared {
-                                            error!(
-                                                target: "network",
-                                                class = class.name(),
-                                                "request class mapped without values; refused"
-                                            );
-                                        }
-                                        match Res::busy() {
-                                            Some(busy) => {
-                                                let _ = self
-                                                    .swarm
-                                                    .behaviour_mut()
-                                                    .req_res
-                                                    .send_response(channel, busy);
-                                            }
-                                            // Dropping the channel fails the request on the
-                                            // requester's side.
-                                            None => error!(
-                                                target: "network",
-                                                class = class.name(),
-                                                "admitted request class without a busy answer"
-                                            ),
-                                        }
-                                        return Ok(());
+                            // A request with admission classes takes their permits here, so a
+                            // refused one never reaches the application. Its answer class's
+                            // permits come first and go with the channel and then the answer
+                            // until libp2p is done writing it, so a peer whose answers are still
+                            // unread is refused before it takes a job permit. No penalty either
+                            // way.
+                            let admit = |class| {
+                                self.request_slots
+                                    .acquire(class, bls)
+                                    .map_err(|limit| (class, limit))
+                            };
+                            let admitted =
+                                request.response_admission_class().map(admit).transpose().and_then(
+                                    |guard| {
+                                        let permits =
+                                            request.admission_class().map(admit).transpose()?;
+                                        Ok((permits, guard))
+                                    },
+                                );
+                            let (permits, guard) = match admitted {
+                                Ok(admitted) => admitted,
+                                Err((class, limit)) => {
+                                    // The application maps the class but gave this swarm no
+                                    // values for it: a code mismatch, refused like a full limit
+                                    // so no job ever runs without permits.
+                                    if limit == BusyLimit::Undeclared {
+                                        error!(
+                                            target: "network",
+                                            class = class.name(),
+                                            "request class mapped without values; refused"
+                                        );
                                     }
-                                },
+                                    match Res::busy() {
+                                        Some(busy) => {
+                                            let _ = self
+                                                .swarm
+                                                .behaviour_mut()
+                                                .req_res
+                                                .send_response(channel, busy.into());
+                                        }
+                                        // Dropping the channel fails the request on the
+                                        // requester's side.
+                                        None => error!(
+                                            target: "network",
+                                            class = class.name(),
+                                            "admitted request class without a busy answer"
+                                        ),
+                                    }
+                                    return Ok(());
+                                }
                             };
                             let (notify, cancel) = oneshot::channel();
                             // forward request to handler without blocking other events
                             if let Err(e) = self.event_stream.try_send(NetworkEvent::Request {
                                 peer: bls,
                                 request,
-                                channel,
+                                channel: ResponseChannel::new(channel, guard),
                                 cancel,
                                 permits,
                             }) {
@@ -119,7 +137,7 @@ where
                             }
                         } else if let Err(e) = self.event_stream.try_send(NetworkEvent::Error(
                             format!("requesting peer unknown: {peer:?}"),
-                            channel,
+                            ResponseChannel::new(channel, None),
                         )) {
                             error!(target: "network", topics=?self.authorized_publishers.keys(), ?request_id, ?e, "failed to forward request!");
                             // ignore failures at the epoch boundary
@@ -138,7 +156,7 @@ where
                         let _ = self
                             .outbound_requests
                             .remove(&(peer, request_id))
-                            .map(|ack| ack.send(Ok(response)));
+                            .map(|ack| ack.send(Ok(response.msg)));
                     }
                 }
             }

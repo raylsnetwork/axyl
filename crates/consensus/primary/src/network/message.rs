@@ -80,13 +80,22 @@ pub(super) enum PrimaryGossip {
 /// config file. A new class adds its entry here and the requests it covers in
 /// `PrimaryRequest::admission_class` below.
 pub fn admission_classes(sync_config: &SyncConfig) -> Vec<(AdmissionClass, ClassValues)> {
-    vec![(
-        AdmissionClass::MissingCertificates,
-        ClassValues {
-            jobs_per_peer: sync_config.max_missing_cert_jobs_per_peer,
-            jobs_others: sync_config.max_missing_cert_jobs_others,
-        },
-    )]
+    vec![
+        (
+            AdmissionClass::MissingCertificates,
+            ClassValues {
+                jobs_per_peer: sync_config.max_missing_cert_jobs_per_peer,
+                jobs_others: sync_config.max_missing_cert_jobs_others,
+            },
+        ),
+        (
+            AdmissionClass::MissingCertificateResponses,
+            ClassValues {
+                jobs_per_peer: sync_config.max_missing_cert_responses_per_peer,
+                jobs_others: sync_config.max_missing_cert_responses_others,
+            },
+        ),
+    ]
 }
 
 // impl RLMessage trait for types
@@ -102,6 +111,15 @@ impl RLMessage for PrimaryRequest {
         match self {
             Self::MissingCertificates { .. } | Self::MissingCertificatesInEpoch { .. } => {
                 Some(AdmissionClass::MissingCertificates)
+            }
+            _ => None,
+        }
+    }
+
+    fn response_admission_class(&self) -> Option<AdmissionClass> {
+        match self {
+            Self::MissingCertificates { .. } | Self::MissingCertificatesInEpoch { .. } => {
+                Some(AdmissionClass::MissingCertificateResponses)
             }
             _ => None,
         }

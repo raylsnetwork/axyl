@@ -1,7 +1,10 @@
 //! Constants and trait implementations for network compatibility.
 
 use crate::{
-    admission::RequestPermits, codec::RLMessage, error::NetworkError, peers::Penalty,
+    admission::RequestPermits,
+    codec::{HeldResponse, RLMessage},
+    error::NetworkError,
+    peers::Penalty,
     GossipMessage, PeerExchangeMap,
 };
 pub use libp2p::gossipsub::MessageId;
@@ -9,8 +12,7 @@ use libp2p::{
     core::transport::ListenerId,
     gossipsub::{PublishError, SubscriptionError, TopicHash},
     multiaddr::Protocol,
-    request_response::ResponseChannel,
-    Multiaddr, PeerId, TransportError,
+    request_response, Multiaddr, PeerId, TransportError,
 };
 use rayls_infrastructure_types::{
     encode, now, BlsPublicKey, BlsSignature, NetworkPublicKey, P2pNode, TimestampSec,
@@ -30,6 +32,42 @@ mod network_types;
 
 /// The result for network operations.
 pub type NetworkResult<T> = Result<T, NetworkError>;
+
+/// The channel to answer one peer's request on.
+///
+/// For a request whose class bounds its answers, it holds the request's answer-class permits.
+/// Answering moves them into the answer, which keeps them until libp2p is done writing; dropping
+/// the channel unanswered gives them back.
+pub struct ResponseChannel<Res> {
+    /// The libp2p channel.
+    inner: request_response::ResponseChannel<HeldResponse<Res>>,
+    /// The answer-class permits, if the request took any.
+    guard: Option<RequestPermits>,
+}
+
+impl<Res> ResponseChannel<Res> {
+    /// A channel holding `guard` until it is answered or dropped.
+    pub(crate) fn new(
+        inner: request_response::ResponseChannel<HeldResponse<Res>>,
+        guard: Option<RequestPermits>,
+    ) -> Self {
+        Self { inner, guard }
+    }
+
+    /// The libp2p channel, and `response` carrying this channel's permits.
+    pub(crate) fn into_parts(
+        self,
+        response: Res,
+    ) -> (request_response::ResponseChannel<HeldResponse<Res>>, HeldResponse<Res>) {
+        (self.inner, HeldResponse { msg: response, guard: self.guard })
+    }
+}
+
+impl<Res> fmt::Debug for ResponseChannel<Res> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseChannel").field("holds_permits", &self.guard.is_some()).finish()
+    }
+}
 
 /// Returns true when the address contains a `/dnsaddr` component.
 ///

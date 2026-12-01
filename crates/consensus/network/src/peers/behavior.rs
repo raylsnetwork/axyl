@@ -96,6 +96,13 @@ impl NetworkBehaviour for PeerManager {
             return Err(ConnectionDenied::new("peer limit reached"));
         }
 
+        // The gate above counts peers, not connections, and important peers pass it at the cap,
+        // so bound the connections each peer holds. Only inbound: this node chooses its own dials.
+        if let Err(exceeded) = self.check_connection_limit(&peer) {
+            debug!(target: "peer-manager", ?peer, ?remote_addr, %exceeded, "inbound connection refused");
+            return Err(ConnectionDenied::new(exceeded));
+        }
+
         Ok(ConnectionHandler)
     }
 
@@ -241,6 +248,7 @@ impl PeerManager {
             other_established,
             "connection established"
         );
+        self.set_established_connections(peer_id, other_established + 1);
 
         // register peers as connected by this point
         // even if the peer is to be immediately disconnected with peer-exchange (PX)
@@ -287,6 +295,7 @@ impl PeerManager {
         _endpoint: &ConnectedPoint,
         remaining_established: usize,
     ) {
+        self.set_established_connections(peer_id, remaining_established);
         if remaining_established > 0 {
             return;
         }

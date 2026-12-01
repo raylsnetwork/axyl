@@ -4,7 +4,9 @@ use super::{
     all_peers::AllPeers,
     cache::BannedPeerCache,
     status::{DisconnectReason, NewConnectionStatus},
-    types::{ConnectionDirection, ConnectionType, DialRequest, PeerAction},
+    types::{
+        ConnectionDirection, ConnectionLimitExceeded, ConnectionType, DialRequest, PeerAction,
+    },
     PeerEvent, PeerExchangeMap, Penalty,
 };
 use crate::{
@@ -159,6 +161,9 @@ pub(crate) struct PeerManager {
     /// circuit does, and it must be classified and kept out of kad in that window. Nothing else
     /// is granted, and an entry that never turns into a circuit expires on the heartbeat.
     pending_relay_hops: HashMap<PeerId, u64>,
+    /// Established connections per peer, as the swarm counts them on every opened and closed
+    /// connection. A peer is removed when its last connection closes.
+    established_connections: HashMap<PeerId, usize>,
     /// This node's own peer id.
     ///
     /// Used to skip self when re-dialing missing committee members (this node appears in its own
@@ -200,6 +205,7 @@ impl PeerManager {
             configured_relays: Default::default(),
             relay_circuits: Default::default(),
             pending_relay_hops: Default::default(),
+            established_connections: Default::default(),
             local_peer_id,
         }
     }
@@ -939,6 +945,43 @@ impl PeerManager {
     pub(crate) fn peer_is_important(&self, peer_id: &PeerId) -> bool {
         self.peers.is_peer_recently_validator(peer_id)
             || self.peers.get_peer(peer_id).map(|p| p.is_trusted()).unwrap_or_default()
+    }
+
+    /// Record the swarm's count of established connections to `peer_id`.
+    ///
+    /// Set from the swarm's own numbers rather than counted up and down, so the map cannot
+    /// drift, and a peer with no connection left holds no entry.
+    pub(super) fn set_established_connections(&mut self, peer_id: PeerId, established: usize) {
+        if established == 0 {
+            self.established_connections.remove(&peer_id);
+        } else {
+            self.established_connections.insert(peer_id, established);
+        }
+    }
+
+    /// Refuse one more connection from `peer_id` if it already holds its share.
+    ///
+    /// Validators, trusted peers and relays get the larger share, so the committee and the
+    /// relayed topology are never refused for a reconnect race. Every connection can hold up to
+    /// the QUIC send window of answers the peer has not acknowledged, so the share bounds what
+    /// one peer can pin.
+    pub(super) fn check_connection_limit(
+        &self,
+        peer_id: &PeerId,
+    ) -> Result<(), ConnectionLimitExceeded> {
+        let important = self.peer_is_important(peer_id) || self.is_relay_hop_candidate(peer_id);
+        let limit = if important {
+            self.config.max_connections_per_important_peer
+        } else {
+            self.config.max_connections_per_peer
+        }
+        .get();
+        let established = self.established_connections.get(peer_id).copied().unwrap_or_default();
+        if established < limit {
+            Ok(())
+        } else {
+            Err(ConnectionLimitExceeded { important, limit })
+        }
     }
 
     /// Whether `bls_key` is a registered validator (see [`Self::registered_validators`]).

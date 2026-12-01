@@ -29,6 +29,14 @@ impl RLMessage for TestWorkerRequest {
             _ => None,
         }
     }
+
+    /// Their answers stand in for bounded answers, held until written.
+    fn response_admission_class(&self) -> Option<AdmissionClass> {
+        match self {
+            Self::MissingBatches(_) => Some(AdmissionClass::MissingCertificateResponses),
+            _ => None,
+        }
+    }
 }
 impl RLMessage for TestWorkerResponse {
     fn peer_exchange_msg(&self) -> Option<PeerExchangeMap> {

@@ -10,12 +10,19 @@
 //! jobs left over from an earlier epoch still count; the per-member shares follow the committee
 //! and are rebuilt at every epoch from the current and the previous committee.
 //!
+//! A job's permits end with the work, before the answer is written. A peer that does not read
+//! its answers keeps each one in memory until its request times out, so a request whose answer
+//! is large also names a class for its answer ([`RLMessage::response_admission_class`]). Those
+//! permits travel with the answer until libp2p is done writing it, so the answers held for a
+//! peer are bounded by that class's pools like any other job.
+//!
 //! The application declares which of its requests belong to which [`AdmissionClass`] through
 //! [`RLMessage::admission_class`], its busy answer through [`RLMessage::busy`], and each
 //! class's values through the [`ClassValues`] it hands the network when the swarm is built.
 //!
 //! [`RLMessage::admission_class`]: crate::RLMessage::admission_class
 //! [`RLMessage::busy`]: crate::RLMessage::busy
+//! [`RLMessage::response_admission_class`]: crate::RLMessage::response_admission_class
 
 use crate::NetworkMetrics;
 use rayls_infrastructure_types::BlsPublicKey;
@@ -50,6 +57,10 @@ pub enum AdmissionClass {
     /// Missing-certificates requests on the primary: each one is a storage scan on a blocking
     /// thread.
     MissingCertificates,
+    /// The responses to missing-certificates requests, from the request's admission until libp2p
+    /// is done writing the answer. Each one holds up to the largest response in memory, for as
+    /// long as the requester leaves it unread.
+    MissingCertificateResponses,
 }
 
 impl AdmissionClass {
@@ -57,6 +68,7 @@ impl AdmissionClass {
     pub fn name(self) -> &'static str {
         match self {
             Self::MissingCertificates => "missing_certificates",
+            Self::MissingCertificateResponses => "missing_certificate_responses",
         }
     }
 

@@ -2,6 +2,7 @@ use crate::{
     codec::{RLCodec, RLMessage},
     consensus::behaviour::RLBehaviorEvent,
     error::NetworkError,
+    peers::ConnectionLimitExceeded,
     types::{ConnectionPath, NetworkEvent, NetworkResult},
     ConsensusNetwork,
 };
@@ -9,7 +10,7 @@ use futures::StreamExt as _;
 use libp2p::{
     core::transport::ListenerId,
     kad::Mode,
-    swarm::{DialError, SwarmEvent},
+    swarm::{DialError, ListenError, SwarmEvent},
     Multiaddr, PeerId,
 };
 use rayls_infrastructure_types::{Database, RaylsSender};
@@ -319,6 +320,22 @@ where
             }
             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                 self.record_dial_failure(peer_id, &error);
+            }
+            SwarmEvent::IncomingConnectionError {
+                peer_id,
+                error: ListenError::Denied { cause },
+                ..
+            } => {
+                // The peer manager refused a peer over its share of connections.
+                if let Some(exceeded) = cause.downcast_ref::<ConnectionLimitExceeded>() {
+                    self.network_metrics
+                        .connections_refused_over_limit
+                        .with_label_values(&[exceeded.tier(), self.network_label])
+                        .inc();
+                    if exceeded.important {
+                        warn!(target: "network", ?peer_id, %exceeded, "refused a connection from an important peer");
+                    }
+                }
             }
             // other events handled by peer manager and other behaviors
             _ => {}

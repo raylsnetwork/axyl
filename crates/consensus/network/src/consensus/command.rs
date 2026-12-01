@@ -358,7 +358,14 @@ where
                 }
             }
             NetworkCommand::SendResponse { response, channel, reply } => {
-                let res = self.swarm.behaviour_mut().req_res.send_response(channel, response);
+                let (channel, response) = channel.into_parts(response);
+                // A refused answer is dropped here with its place.
+                let res = self
+                    .swarm
+                    .behaviour_mut()
+                    .req_res
+                    .send_response(channel, response)
+                    .map_err(|held| held.msg);
                 send_or_log_error!(reply, res, "SendResponse");
             }
             NetworkCommand::PendingRequestCount { reply } => {

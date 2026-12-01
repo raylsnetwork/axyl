@@ -153,10 +153,11 @@ where
 /// refuses a mapped class it has no values for.
 fn roomy_admission() -> Vec<(AdmissionClass, ClassValues)> {
     let roomy = NonZeroUsize::new(64).expect("non-zero");
-    vec![(
-        AdmissionClass::MissingCertificates,
-        ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
-    )]
+    let values = ClassValues { jobs_per_peer: roomy, jobs_others: roomy };
+    vec![
+        (AdmissionClass::MissingCertificates, values),
+        (AdmissionClass::MissingCertificateResponses, values),
+    ]
 }
 
 /// Like [create_test_types], with peer2's swarm admitting `admission` and peer1 roomy values.
@@ -310,12 +311,19 @@ async fn test_valid_req_restt() -> eyre::Result<()> {
 #[tokio::test]
 async fn test_admitted_request_is_refused_busy_at_the_swarm() -> eyre::Result<()> {
     let one = NonZeroUsize::MIN;
-    // Peer2 admits one missing-batches job per outside peer, one in total.
-    let TestTypes { peer1, peer2, .. } =
-        create_test_types_with_admission::<TestWorkerRequest, TestWorkerResponse>(vec![(
-            AdmissionClass::MissingCertificates,
-            ClassValues { jobs_per_peer: one, jobs_others: one },
-        )]);
+    let roomy = NonZeroUsize::new(64).expect("non-zero");
+    // Peer2 admits one missing-batches job per outside peer, one in total, and has room for
+    // the answers.
+    let TestTypes { peer1, peer2, .. } = create_test_types_with_admission::<
+        TestWorkerRequest,
+        TestWorkerResponse,
+    >(vec![
+        (AdmissionClass::MissingCertificates, ClassValues { jobs_per_peer: one, jobs_others: one }),
+        (
+            AdmissionClass::MissingCertificateResponses,
+            ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+        ),
+    ]);
     let NetworkPeer { config: config_1, network_handle: peer1, network, .. } = peer1;
     tokio::spawn(async move {
         network.run().await.expect("network run failed!");
@@ -355,15 +363,17 @@ async fn test_admitted_request_is_refused_busy_at_the_swarm() -> eyre::Result<()
         panic!("admitted request forwarded without permits: {first_event:?}");
     };
 
-    // While the application holds that job, a second request is refused in the swarm loop.
+    // While the application holds that request, a second one is refused in the swarm loop. An
+    // outside peer has one answer place, taken before its job permit, so the answer class
+    // refuses it.
     let second = peer1.send_request(batch_req.clone(), peer2_bls).await?;
     let refused = timeout(max_time, second).await?.expect("outbound id recv")?;
     assert_eq!(refused, TestWorkerResponse::Busy);
-    let refusals = metrics_2
-        .request_admission_busy
-        .with_label_values(&["missing_certificates", "outsider", "primary"])
-        .get();
-    assert_eq!(refusals, 1, "the refusal was not counted");
+    let refusals = |class: &str| {
+        metrics_2.request_admission_busy.with_label_values(&[class, "outsider", "primary"]).get()
+    };
+    assert_eq!(refusals("missing_certificate_responses"), 1, "the refusal was not counted");
+    assert_eq!(refusals("missing_certificates"), 0, "refused before taking a job permit");
 
     // A request of no admitted class is forwarded as it comes, without permits.
     let _new_batch =
@@ -384,6 +394,108 @@ async fn test_admitted_request_is_refused_busy_at_the_swarm() -> eyre::Result<()
     peer2.send_response(batch_res.clone(), channel).await?;
     let response = timeout(max_time, third).await?.expect("outbound id recv")?;
     assert_eq!(response, batch_res);
+
+    Ok(())
+}
+
+/// An admitted request holds its answer-class permits until its answer is written, not only
+/// while the work runs: with the job permits dropped and the answer not yet sent, the next
+/// request is refused busy, and once the answer is written the peer is admitted again.
+#[tokio::test]
+async fn test_unwritten_answer_holds_the_peer_share() -> eyre::Result<()> {
+    let roomy = NonZeroUsize::new(64).expect("non-zero");
+    // Peer2 has room for any number of jobs and answers in total; an outside peer holds one
+    // answer at a time.
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types_with_admission::<TestWorkerRequest, TestWorkerResponse>(vec![
+            (
+                AdmissionClass::MissingCertificates,
+                ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+            ),
+            (
+                AdmissionClass::MissingCertificateResponses,
+                ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+            ),
+        ]);
+    let NetworkPeer { config: config_1, network_handle: peer1, network, .. } = peer1;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    let NetworkPeer {
+        config: config_2,
+        network_handle: peer2,
+        network_events: mut network_events_2,
+        network,
+        network_metrics: metrics_2,
+    } = peer2;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    peer1.start_listening(config_1.primary_address()).await?;
+    peer2.start_listening(config_2.primary_address()).await?;
+    peer1
+        .add_explicit_peer(
+            config_2.key_config().primary_public_key(),
+            config_2.primary_networkkey(),
+            config_2.primary_address(),
+        )
+        .await?;
+    peer1.dial_by_bls(config_2.key_config().primary_public_key()).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let max_time = Duration::from_secs(5);
+    let missing_block = fixture_batch_with_transactions(3).seal_slow();
+    let batch_req = TestWorkerRequest::MissingBatches(vec![missing_block.digest()]);
+    let batch_res = TestWorkerResponse::MissingBatches { batches: vec![missing_block] };
+    let peer2_bls = config_2.key_config().primary_public_key();
+
+    // The first request is admitted. Its work ends (the permits are dropped), but its answer is
+    // not written yet.
+    let first = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let event = timeout(max_time, network_events_2.recv()).await?.expect("first event");
+    let NetworkEvent::Request { channel, permits: Some(permits), .. } = event else {
+        panic!("admitted request forwarded without permits: {event:?}");
+    };
+    drop(permits);
+
+    // The unwritten answer still holds the peer's share, so the next request is refused.
+    let second = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let refused = timeout(max_time, second).await?.expect("outbound id recv")?;
+    assert_eq!(refused, TestWorkerResponse::Busy);
+    let refusals = metrics_2
+        .request_admission_busy
+        .with_label_values(&["missing_certificate_responses", "outsider", "primary"])
+        .get();
+    assert_eq!(refusals, 1, "the refusal was not counted under its limit");
+
+    // Writing the answer frees the share.
+    peer2.send_response(batch_res.clone(), channel).await?;
+    let response = timeout(max_time, first).await?.expect("outbound id recv")?;
+    assert_eq!(response, batch_res);
+
+    // The requester can see the answer a moment before peer2's write future ends and drops
+    // the place, so retry until the next request is admitted.
+    let admitted = timeout(max_time, async {
+        loop {
+            let next = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+            tokio::select! {
+                event = network_events_2.recv() => {
+                    let event = event.expect("network events open");
+                    let NetworkEvent::Request { request, .. } = event else {
+                        panic!("unexpected network event: {event:?}");
+                    };
+                    return eyre::Ok(request);
+                }
+                answer = next => {
+                    let answer = answer.expect("outbound id recv")?;
+                    assert_eq!(answer, TestWorkerResponse::Busy, "only a busy answer is expected");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    })
+    .await??;
+    assert_eq!(admitted, batch_req);
 
     Ok(())
 }

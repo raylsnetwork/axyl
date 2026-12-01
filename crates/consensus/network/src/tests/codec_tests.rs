@@ -2,11 +2,90 @@
 
 use super::*;
 use crate::{
+    admission::{AdmissionClass, ClassValues, RequestLimits},
     common::{TestPrimaryRequest, TestPrimaryResponse},
-    RLCodec,
+    NetworkMetrics, RLCodec,
 };
 use libp2p::StreamProtocol;
-use rayls_infrastructure_types::{Certificate, CertificateDigest, Header};
+use rand::{rngs::StdRng, SeedableRng};
+use rayls_infrastructure_types::{BlsKeypair, Certificate, CertificateDigest, Header};
+use std::{
+    collections::HashSet,
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+/// A peer that never reads: every write waits forever.
+struct NeverReads;
+
+impl futures::AsyncWrite for NeverReads {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+/// An answer keeps its answer-class permits while it is written, also while the peer does not
+/// read, and gives them back when the write ends: written, or dropped as libp2p drops it at the
+/// request timeout.
+#[tokio::test]
+async fn answer_holds_its_permits_until_the_write_ends() {
+    const RESPONSES: AdmissionClass = AdmissionClass::MissingCertificateResponses;
+    let one = NonZeroUsize::MIN;
+    let limits = RequestLimits::new(
+        [(RESPONSES, ClassValues { jobs_per_peer: one, jobs_others: one })],
+        Arc::new(NetworkMetrics::default()),
+        "test",
+    );
+    // No committee yet, so the peer is an outsider and its answer takes an outsider slot.
+    let slots = limits.for_members(&HashSet::new());
+    let held_slots = || limits.class(RESPONSES).expect("declared").tracked_outsiders();
+    let peer = *BlsKeypair::generate(&mut StdRng::seed_from_u64(0)).public();
+    let mut codec = RLCodec::<TestPrimaryRequest, TestPrimaryResponse>::new(1024 * 1024);
+    let protocol = StreamProtocol::new("/rayls-test");
+    let held = |guard| HeldResponse {
+        msg: TestPrimaryResponse::MissingCertificates(vec![Certificate::default()]),
+        guard: Some(guard),
+    };
+
+    // A peer that does not read: the slot stays taken while the write waits.
+    let permits = slots.acquire(RESPONSES, peer).expect("room");
+    let mut stalled = NeverReads;
+    let write = codec.write_response(&protocol, &mut stalled, held(permits));
+    let timed_out = tokio::time::timeout(Duration::from_millis(50), async {
+        let write = write;
+        futures::pin_mut!(write);
+        let pending = futures::poll!(write.as_mut());
+        assert!(pending.is_pending(), "a peer that does not read cannot finish the write");
+        assert_eq!(held_slots(), 1, "the stalled answer holds its slot");
+        assert!(slots.acquire(RESPONSES, peer).is_err(), "the peer has no second answer");
+        write.await
+    })
+    .await;
+    assert!(timed_out.is_err(), "the write cannot finish");
+    // The timeout dropped the write, as libp2p does at the request timeout.
+    assert_eq!(held_slots(), 0, "the dropped write gave the slot back");
+
+    // A peer that reads: the slot is given back once the answer is written.
+    let permits = slots.acquire(RESPONSES, peer).expect("room again");
+    let mut wire = Vec::new();
+    codec.write_response(&protocol, &mut wire, held(permits)).await.expect("written");
+    assert_eq!(held_slots(), 0, "the written answer gave the slot back");
+}
 
 #[tokio::test]
 async fn test_encode_decode_same_message() {
@@ -31,13 +110,13 @@ async fn test_encode_decode_same_message() {
     let mut encoded = Vec::new();
     let response = TestPrimaryResponse::MissingParents(vec![CertificateDigest::new([b'a'; 32])]);
     codec
-        .write_response(&protocol, &mut encoded, response.clone())
+        .write_response(&protocol, &mut encoded, response.clone().into())
         .await
         .expect("write valid response");
 
     let decoded =
         codec.read_response(&protocol, &mut encoded.as_ref()).await.expect("read valid response");
-    assert_eq!(decoded, response);
+    assert_eq!(decoded.into_inner(), response);
 }
 
 #[tokio::test]
@@ -56,7 +135,7 @@ async fn test_fail_to_write_message_too_big() {
 
     let mut encoded = Vec::new();
     let response = TestPrimaryResponse::MissingCertificates(vec![Certificate::default()]);
-    let res = codec.write_response(&protocol, &mut encoded, response).await;
+    let res = codec.write_response(&protocol, &mut encoded, response.into()).await;
     assert!(res.is_err());
 }
 
@@ -114,14 +193,14 @@ async fn test_reject_message_prefix_too_big() {
     // 138 bytes uncompressed
     let response = TestPrimaryResponse::MissingCertificates(vec![Certificate::default()]);
     malicious_peer
-        .write_response(&protocol, &mut encoded, response.clone())
+        .write_response(&protocol, &mut encoded, response.clone().into())
         .await
         .expect("write legit and valid response");
     let decoded = honest_peer
         .read_response(&protocol, &mut encoded.as_ref())
         .await
         .expect("read valid response");
-    assert_eq!(decoded, response);
+    assert_eq!(decoded.into_inner(), response);
 
     // now encode legit message that's too big for honest peer
     let mut encoded = Vec::new();
@@ -133,7 +212,7 @@ async fn test_reject_message_prefix_too_big() {
         Certificate::default(),
     ]);
     malicious_peer
-        .write_response(&protocol, &mut encoded, big_response)
+        .write_response(&protocol, &mut encoded, big_response.into())
         .await
         .expect("write legit response");
     // prefix length should cause error
@@ -197,7 +276,7 @@ async fn test_malicious_prefix_deceives_peer_to_read_message_and_fails() {
         Certificate::default(),
     ]);
     malicious_peer
-        .write_response(&protocol, &mut encoded, big_response)
+        .write_response(&protocol, &mut encoded, big_response.into())
         .await
         .expect("write legit response");
     // assert prefix is greater than peer's max chunk size
