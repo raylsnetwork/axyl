@@ -2075,3 +2075,169 @@ async fn test_connected_observer_survives_known_peers_churn() {
         "a connected peer must not lose its binding to someone else's churn"
     );
 }
+
+/// A fresh BLS key and network key for the configured-address tests.
+fn configured_test_keys(seed: u8) -> (BlsPublicKey, NetworkPublicKey) {
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([seed; 32])).public();
+    let net: NetworkPublicKey = NetworkKeypair::generate_ed25519().public().clone().into();
+    (bls, net)
+}
+
+/// A signed record from the peer itself (timestamp T) outranks the committee.yaml entry
+/// (timestamp 0) in `known_peers`, but the configured address is still dialed: the record's
+/// addresses first, then the configured one. An unspecified address in the record (a listen
+/// address published by mistake) is dropped, so it never shadows the configured one. The order
+/// the two arrive in does not matter.
+#[tokio::test]
+async fn test_configured_addr_dialed_alongside_record() {
+    let configured: Multiaddr = "/ip4/184.32.201.190/udp/49101/quic-v1".parse().unwrap();
+    let unspecified: Multiaddr = "/ip4/0.0.0.0/udp/49101/quic-v1".parse().unwrap();
+    let unspecified6: Multiaddr = "/ip6/::/udp/49101/quic-v1".parse().unwrap();
+    let learned: Multiaddr = "/ip4/10.0.0.7/udp/49101/quic-v1".parse().unwrap();
+
+    for record_first in [true, false] {
+        let mut peer_manager = create_test_peer_manager(None);
+        let (bls, net) = configured_test_keys(7);
+        let peer_id: PeerId = net.clone().into();
+        let config =
+            NetworkInfo { pubkey: net.clone(), multiaddrs: vec![configured.clone()], timestamp: 0 };
+        let record = NetworkInfo {
+            pubkey: net.clone(),
+            multiaddrs: vec![unspecified.clone(), learned.clone(), unspecified6.clone()],
+            timestamp: now(),
+        };
+
+        if record_first {
+            // restart: the store preload lands first, then committee.yaml
+            peer_manager.add_known_peer_addrs(bls, record.clone());
+            peer_manager.add_configured_peer(bls, config);
+        } else {
+            peer_manager.add_configured_peer(bls, config);
+            peer_manager.add_known_peer_addrs(bls, record.clone());
+        }
+
+        assert_eq!(
+            peer_manager.known_peer_timestamp(&bls),
+            Some(record.timestamp),
+            "the record stays the newest entry (record_first: {record_first})"
+        );
+        assert_eq!(
+            peer_manager.auth_to_peer(bls),
+            Some((peer_id, vec![learned.clone(), configured.clone()])),
+            "record addresses then configured, unspecified dropped (record_first: {record_first})"
+        );
+    }
+}
+
+/// A record carrying only `0.0.0.0` leaves the configured address as the sole dial target:
+/// the isolated-observer case, where the stored record outranked committee.yaml and every dial
+/// went to an address the transport refuses locally.
+#[tokio::test]
+async fn test_unspecified_only_record_falls_back_to_configured() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let (bls, net) = configured_test_keys(8);
+    let peer_id: PeerId = net.clone().into();
+    let configured: Multiaddr = "/ip4/184.32.201.190/udp/49101/quic-v1".parse().unwrap();
+
+    peer_manager.add_known_peer_addrs(
+        bls,
+        NetworkInfo {
+            pubkey: net.clone(),
+            multiaddrs: vec!["/ip4/0.0.0.0/udp/49101/quic-v1".parse().unwrap()],
+            timestamp: now(),
+        },
+    );
+    assert_eq!(
+        peer_manager.auth_to_peer(bls),
+        Some((peer_id, vec![])),
+        "without configuration there is nothing dialable"
+    );
+
+    peer_manager.add_configured_peer(
+        bls,
+        NetworkInfo { pubkey: net, multiaddrs: vec![configured.clone()], timestamp: 0 },
+    );
+    assert_eq!(peer_manager.auth_to_peer(bls), Some((peer_id, vec![configured])));
+}
+
+/// A newer record naming another network key is a rotation: the configured address belongs to
+/// the old identity and is not merged into the new one's dial list (the handshake would fail).
+#[tokio::test]
+async fn test_configured_addr_not_merged_after_key_rotation() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let (bls, old_net) = configured_test_keys(9);
+    let new_net: NetworkPublicKey = NetworkKeypair::generate_ed25519().public().clone().into();
+    let new_peer_id: PeerId = new_net.clone().into();
+    let rotated: Multiaddr = "/ip4/10.0.0.9/udp/49101/quic-v1".parse().unwrap();
+
+    peer_manager.add_configured_peer(
+        bls,
+        NetworkInfo {
+            pubkey: old_net,
+            multiaddrs: vec!["/ip4/184.32.201.190/udp/49101/quic-v1".parse().unwrap()],
+            timestamp: 0,
+        },
+    );
+    peer_manager.add_known_peer_addrs(
+        bls,
+        NetworkInfo { pubkey: new_net, multiaddrs: vec![rotated.clone()], timestamp: now() },
+    );
+
+    assert_eq!(peer_manager.auth_to_peer(bls), Some((new_peer_id, vec![rotated])));
+}
+
+/// The configured address is not repeated when the record carries the same one.
+#[tokio::test]
+async fn test_configured_addr_deduplicated() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let (bls, net) = configured_test_keys(10);
+    let peer_id: PeerId = net.clone().into();
+    let addr: Multiaddr = "/ip4/184.32.201.190/udp/49101/quic-v1".parse().unwrap();
+
+    peer_manager.add_configured_peer(
+        bls,
+        NetworkInfo { pubkey: net.clone(), multiaddrs: vec![addr.clone()], timestamp: 0 },
+    );
+    peer_manager.add_known_peer_addrs(
+        bls,
+        NetworkInfo { pubkey: net, multiaddrs: vec![addr.clone()], timestamp: now() },
+    );
+
+    assert_eq!(peer_manager.auth_to_peer(bls), Some((peer_id, vec![addr])));
+}
+
+/// A relay-reached member's configured `/dnsaddr` is not merged while its record carries
+/// something dialable: any `/dnsaddr` in the list makes `DialBls` wait on a DNS lookup before
+/// dialing, and the record already holds the circuits. It is the fallback only when the record
+/// leaves nothing to dial.
+#[tokio::test]
+async fn test_configured_dnsaddr_only_when_record_has_nothing_dialable() {
+    let dnsaddr: Multiaddr = "/dnsaddr/validator.example.com".parse().unwrap();
+    let circuit: Multiaddr = "/ip4/10.0.0.5/udp/50002/quic-v1".parse().unwrap();
+    let unspecified: Multiaddr = "/ip4/0.0.0.0/udp/49101/quic-v1".parse().unwrap();
+
+    for (record_addrs, expected) in [
+        (vec![circuit.clone()], vec![circuit.clone()]),
+        (vec![unspecified.clone()], vec![dnsaddr.clone()]),
+        (vec![], vec![dnsaddr.clone()]),
+    ] {
+        let mut peer_manager = create_test_peer_manager(None);
+        let (bls, net) = configured_test_keys(11);
+        let peer_id: PeerId = net.clone().into();
+
+        peer_manager.add_configured_peer(
+            bls,
+            NetworkInfo { pubkey: net.clone(), multiaddrs: vec![dnsaddr.clone()], timestamp: 0 },
+        );
+        peer_manager.add_known_peer_addrs(
+            bls,
+            NetworkInfo { pubkey: net, multiaddrs: record_addrs.clone(), timestamp: now() },
+        );
+
+        assert_eq!(
+            peer_manager.auth_to_peer(bls),
+            Some((peer_id, expected)),
+            "record addresses: {record_addrs:?}"
+        );
+    }
+}

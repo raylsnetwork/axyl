@@ -40,6 +40,19 @@ pub fn is_dnsaddr(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::Dnsaddr(_)))
 }
 
+/// Returns true when the address names an unspecified IP (`0.0.0.0` or `::`).
+///
+/// Such an address is a listen address, never a destination: the transport refuses to dial it
+/// before any packet leaves the host. A peer publishes one when it advertises the address it
+/// binds to instead of the one it is reached at.
+pub fn is_unspecified_ip(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_unspecified(),
+        Protocol::Ip6(ip) => ip.is_unspecified(),
+        _ => false,
+    })
+}
+
 /// Extracts the relay server's [`PeerId`] from a circuit address of the form
 /// `<relay-addr>/p2p/<relay-id>/p2p-circuit/p2p/<dst-id>`: the `P2p` component immediately
 /// preceding the `P2pCircuit` protocol. Returns `None` for non-relayed addresses.

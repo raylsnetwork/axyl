@@ -16,7 +16,7 @@ use crate::{
 use libp2p::{kad::PeerInfo, multiaddr::Protocol, Multiaddr, PeerId};
 use rand::seq::{IteratorRandom as _, SliceRandom as _};
 use rayls_infrastructure_config::PeerConfig;
-use rayls_infrastructure_types::{now, BlsPublicKey};
+use rayls_infrastructure_types::{now, BlsPublicKey, NetworkPublicKey};
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     net::IpAddr,
@@ -70,6 +70,17 @@ pub(crate) struct PeerManager {
     /// The time a peer was added to the known peers list. Used for pruning old entries when the
     /// list
     known_peers_time_added: HashMap<BlsPublicKey, u64>,
+
+    /// The addresses this node's own configuration gives for an authority (committee.yaml
+    /// bootstrap entries, trusted and explicit peers), with the network key they were given for.
+    ///
+    /// Kept apart from `known_peers` because neither source may replace the other there: a
+    /// peer's signed record is newer than any configured entry and must win (the peer moved, the
+    /// file is stale), yet the record may carry addresses this node cannot dial (an unspecified
+    /// listen address published by mistake), and then the configured address is the only way
+    /// back in. So the dial view merges both (see [`Self::dial_addrs`]). Bounded by the
+    /// configuration, never evicted.
+    configured_addrs: HashMap<BlsPublicKey, (NetworkPublicKey, Vec<Multiaddr>)>,
 
     /// PeerId -> BlsPublicKey for know peers.
     known_peerids: HashMap<PeerId, BlsPublicKey>,
@@ -176,6 +187,7 @@ impl PeerManager {
             peers,
             known_peers: Default::default(),
             known_peers_time_added: Default::default(),
+            configured_addrs: Default::default(),
             known_peerids: Default::default(),
             registered_validators: Default::default(),
             registered_record_peerids: Default::default(),
@@ -210,11 +222,8 @@ impl PeerManager {
         if self.temporarily_banned.remove(&peer_id) {
             warn!(target: "peer-manager", ?peer_id, "removed trusted peer from temporarily banned list");
         }
-        // Through the common path, so the rollback guard and the one-entry-per-peer-id rule
-        // apply to configured peers too: a trusted entry (timestamp 0) binds the peer id but
-        // never overwrites addresses learned from the peer's own record.
         debug!(target: "peer-manager", ?peer_id, "Inserting trusted peer into known_peers");
-        self.add_known_peer_inner(bls_key, info, true);
+        self.add_configured_peer(bls_key, info);
 
         debug!(target: "peer-manager", ?peer_id, "Dialing trusted peer");
         self.dial_peer(peer_id, multiaddr, Some(reply));
@@ -1058,6 +1067,18 @@ impl PeerManager {
         }
     }
 
+    /// Add a peer from this node's own configuration: a committee.yaml bootstrap entry, a trusted
+    /// or an explicit peer. `info` carries timestamp 0.
+    ///
+    /// Goes through the common path, so the rollback guard and the one-entry-per-peer-id rule
+    /// apply: the entry binds the peer id but never overwrites a record learned from the peer.
+    /// Its addresses are also kept in `configured_addrs`, where no record can displace them, and
+    /// dialed alongside the record's (see [`Self::dial_addrs`]).
+    pub(crate) fn add_configured_peer(&mut self, bls_key: BlsPublicKey, info: NetworkInfo) {
+        self.configured_addrs.insert(bls_key, (info.pubkey.clone(), info.multiaddrs.clone()));
+        self.add_known_peer_inner(bls_key, info, true);
+    }
+
     /// Add a known peer and bind its peer id to `bls_key` for attributing inbound traffic.
     ///
     /// Only for information whose author is proven to own the network key in `info`: this node's
@@ -1207,10 +1228,10 @@ impl PeerManager {
     /// as a phantom "never connected" entry in the diff against the routing table.
     pub(crate) fn known_peer_addrs(&self) -> Vec<(PeerId, Multiaddr)> {
         self.known_peers
-            .values()
-            .flat_map(|info| {
+            .iter()
+            .flat_map(|(bls_key, info)| {
                 let peer_id: PeerId = info.pubkey.clone().into();
-                info.multiaddrs.iter().map(move |addr| (peer_id, addr.clone()))
+                self.dial_addrs(bls_key, info).into_iter().map(move |addr| (peer_id, addr))
             })
             .filter(|(peer_id, _)| *peer_id != self.local_peer_id)
             .collect()
@@ -1320,12 +1341,43 @@ impl PeerManager {
     /// Good for dialing: a wrong claim costs a failed handshake. Not good for anything that acts
     /// on the peer id, such as a penalty; use [`Self::bound_auth_to_peer`] for that.
     pub(crate) fn auth_to_peer(&self, bls_key: BlsPublicKey) -> Option<(PeerId, Vec<Multiaddr>)> {
-        if let Some(NetworkInfo { pubkey, multiaddrs, .. }) = self.known_peers.get(&bls_key) {
-            Some((pubkey.clone().into(), multiaddrs.clone()))
+        if let Some(info) = self.known_peers.get(&bls_key) {
+            Some((info.pubkey.clone().into(), self.dial_addrs(&bls_key, info)))
         } else {
             debug!(target: "peer-manager", ?bls_key, "unknown peer for bls key");
             None
         }
+    }
+
+    /// The addresses to dial for the `known_peers` entry `info` of `bls_key`: the entry's own,
+    /// then the configured ones for the same network key, without duplicates. Unspecified IPs
+    /// (`0.0.0.0`, `::`) are dropped: the transport refuses them locally, so they could only
+    /// fail. A configured `/dnsaddr` is added only when the entry has nothing dialable of its
+    /// own, which keeps a relay-reached member's dials on its record's circuits, as before.
+    ///
+    /// The configured addresses are added only when the entry names the network key they were
+    /// configured for. A newer entry naming another key is a rotation; the configured address
+    /// belongs to the old identity, and a dial to it would fail the handshake.
+    fn dial_addrs(&self, bls_key: &BlsPublicKey, info: &NetworkInfo) -> Vec<Multiaddr> {
+        let configured = self
+            .configured_addrs
+            .get(bls_key)
+            .filter(|(pubkey, _)| *pubkey == info.pubkey)
+            .map(|(_, addrs)| addrs.as_slice())
+            .unwrap_or_default();
+        let mut addrs: Vec<Multiaddr> =
+            Vec::with_capacity(info.multiaddrs.len() + configured.len());
+        // Any `/dnsaddr` in the list sends `DialBls` through a DNS lookup before it dials, so a
+        // configured one is merged only when the entry has nothing dialable of its own.
+        let entry_dialable = info.multiaddrs.iter().any(|a| !crate::types::is_unspecified_ip(a));
+        let configured =
+            configured.iter().filter(|a| !(entry_dialable && crate::types::is_dnsaddr(a)));
+        for addr in info.multiaddrs.iter().chain(configured) {
+            if !crate::types::is_unspecified_ip(addr) && !addrs.contains(addr) {
+                addrs.push(addr.clone());
+            }
+        }
+        addrs
     }
 
     /// Find the peer id an authority is bound to: the one whose binding to `bls_key` was made
@@ -1441,7 +1493,7 @@ impl PeerManager {
 
             // seed from known_peers when discovery is empty
             if !skip_dial && discovery_peers.is_empty() {
-                for (_bls, info) in &self.known_peers {
+                for (bls_key, info) in &self.known_peers {
                     let peer_id: PeerId = info.pubkey.clone().into();
                     if self.peer_banned(&peer_id) {
                         continue;
@@ -1454,11 +1506,10 @@ impl PeerManager {
                     // tearing down the circuit the proper path just established. Committee members
                     // are re-dialed via `redial_missing_committee`, so seed only concrete
                     // (already-dialable) addresses and drop `/dnsaddr` ones.
-                    let dialable: Vec<Multiaddr> = info
-                        .multiaddrs
-                        .iter()
+                    let dialable: Vec<Multiaddr> = self
+                        .dial_addrs(bls_key, info)
+                        .into_iter()
                         .filter(|a| !crate::types::is_dnsaddr(a))
-                        .cloned()
                         .collect();
                     if !dialable.is_empty() {
                         discovery_peers.insert(peer_id, dialable);
