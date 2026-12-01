@@ -208,7 +208,6 @@ impl<Ext: clap::Args + fmt::Debug> NodeCommand<Ext> {
     /// Executes a maintenance command over an existing datadir: the node's config/builder
     /// wiring, but no start banner (the operator restart marker), no dev bootstrap of an
     /// uninitialized datadir, and no dev single-validator gate.
-    #[cfg(feature = "cold-storage")]
     #[instrument(level = "info", skip_all)]
     pub fn execute_maintenance<L>(
         self,
