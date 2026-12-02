@@ -226,7 +226,6 @@ fn spawn_consensus(
     let leader_schedule = LeaderSchedule::from_store(
         committee.clone(),
         consensus_store.clone(),
-        3,
         DEFAULT_BAD_NODES_STAKE_THRESHOLD,
     );
     let bullshark = Bullshark::new(

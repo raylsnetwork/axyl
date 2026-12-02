@@ -1,8 +1,7 @@
 //! A catching-up node stores the reputation scores it computes, never the ones a peer sent (#377).
 //!
 //! No digest or signature covers the scores in a consensus header, so a peer can send anything.
-//! The next caught-up block carries the stored scores over, and older builds, or a restarted node
-//! that cannot recompute them, rebuild the leader schedule from them, so the subscriber must
+//! A restarted node rebuilds its leader schedule from the stored scores, so the subscriber must
 //! replace them before it saves the row.
 
 use crate::committee_change::{assert_stored, send_until_taken, spawn};
@@ -137,14 +136,9 @@ async fn catchup_stores_local_reputation_scores() -> eyre::Result<()> {
         let stored = store.get::<ConsensusBlocks>(&number)?.expect("row is stored");
         assert_eq!(&stored.sub_dag.reputation_score, expected, "row {number} scores");
     }
-    // What an older build, or a node that cannot recompute the scores, builds its leader schedule
-    // from.
+    // The set a restarted node builds its leader schedule from.
     let last_final = store.read_latest_commit_with_final_reputation_scores(0).expect("a final set");
     assert_eq!(last_final.reputation_score, expected[2]);
-    // What a restarted node builds it from: the same scores, recomputed from the stored rows.
-    let window = CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS;
-    let recomputed = store.read_sub_dag_with_local_scores(&committee, window, true)?;
-    assert_eq!(recomputed.expect("a window end").reputation_score, expected[2]);
 
     Ok(())
 }

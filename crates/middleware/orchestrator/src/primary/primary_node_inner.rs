@@ -76,7 +76,6 @@ impl<CDB: ConsensusDatabase> PrimaryNodeInner<CDB> {
         let leader_schedule = LeaderSchedule::from_store(
             self.consensus_config.committee().clone(),
             self.consensus_config.node_storage().clone(),
-            CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS,
             DEFAULT_BAD_NODES_STAKE_THRESHOLD,
         );
 

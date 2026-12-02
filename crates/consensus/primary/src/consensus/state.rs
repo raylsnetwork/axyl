@@ -350,34 +350,6 @@ pub struct Consensus<DB> {
     active: bool,
 }
 
-/// The latest sub dag committed in `protocol`'s epoch or later. `Consensus::spawn` restores it, and
-/// Bullshark carries its reputation scores into its next commits.
-///
-/// No digest covers the stored scores, so they are recomputed from the stored blocks with
-/// `protocol`'s committee and window, as Bullshark computed them. When they cannot be recomputed,
-/// the stored row is used as before.
-pub(crate) fn latest_sub_dag_from_store<DB: ConsensusStore>(
-    storage: &DB,
-    protocol: &Bullshark,
-) -> Option<CommittedSubDag> {
-    let current_epoch = protocol.committee.epoch();
-    storage
-        .read_sub_dag_with_local_scores(
-            &protocol.committee,
-            protocol.num_sub_dags_per_schedule,
-            false,
-        )
-        .unwrap_or_else(|e| {
-            warn!(
-                target: "epoch-manager",
-                %e,
-                "cannot recompute the latest reputation scores from the stored blocks, using the stored ones"
-            );
-            // ignore previous epochs
-            storage.get_latest_sub_dag().filter(|subdag| subdag.leader_epoch() >= current_epoch)
-        })
-}
-
 impl<DB: Database> Consensus<DB> {
     pub fn spawn(
         consensus_config: ConsensusConfig<DB>,
@@ -407,7 +379,11 @@ impl<DB: Database> Consensus<DB> {
             "using max of primed and db rounds for consensus state"
         );
 
-        let latest_sub_dag = latest_sub_dag_from_store(consensus_config.node_storage(), &protocol);
+        // ignore previous epochs
+        let latest_sub_dag = consensus_config
+            .node_storage()
+            .get_latest_sub_dag()
+            .filter(|subdag| subdag.leader_epoch() >= current_epoch);
 
         debug!(target: "epoch-manager", ?latest_sub_dag, "recovered latest subdag:");
         if let Some(sub_dag) = &latest_sub_dag {

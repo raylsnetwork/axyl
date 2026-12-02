@@ -12,7 +12,7 @@ use std::{
     fmt::{Debug, Formatter},
     sync::Arc,
 };
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 
 #[cfg(test)]
 #[path = "tests/leader_schedule_tests.rs"]
@@ -69,10 +69,8 @@ impl LeaderSwapTable {
         assert!(reputation_scores.final_of_schedule, "Only reputation scores that have been calculated on the end of a schedule are accepted");
 
         // Scores are not covered by the block digest, so a set read back from storage may come
-        // from a peer. `LeaderSchedule::from_store` passes stored scores here only when it cannot
-        // recompute them from the stored blocks. Refuse any set that is not exactly one entry per
-        // committee member and fall back to the plain round-robin schedule, instead of dividing by
-        // zero on an empty set.
+        // from a peer. Refuse any set that is not exactly one entry per committee member and fall
+        // back to the plain round-robin schedule, instead of dividing by zero on an empty set.
         if !reputation_scores.matches_committee(committee) {
             error!(
                 target: "consensus::leader_schedule",
@@ -94,9 +92,8 @@ impl LeaderSwapTable {
         // than highest_rep.
         let lowest_rep = auths_by_score.last().map(|(_, rep)| *rep).unwrap_or(0);
         // A set of the right shape can still hold values no honest node computes, since an
-        // authority gains at most one point per committed sub dag. Bullshark can also carry such a
-        // set forward from a stored row when `Consensus::spawn` cannot recompute it. Refuse values
-        // that overflow the standard deviation the same way, instead of aborting the node.
+        // authority gains at most one point per committed sub dag. Refuse values that overflow
+        // the standard deviation the same way, instead of aborting the node.
         let Some(standard_dev) = checked_standard_dev(&auths_by_score) else {
             error!(
                 target: "consensus::leader_schedule",
@@ -275,34 +272,24 @@ impl LeaderSchedule {
         Self { committee, leader_swap_table: Arc::new(RwLock::new(table)) }
     }
 
-    /// Restores the LeaderSchedule by using the storage. It builds the LeaderSwapTable from the
-    /// final ReputationScores of the last schedule window committed in this epoch, recomputed from
-    /// the stored blocks rather than read from them, since no digest covers the stored scores.
-    /// When they cannot be recomputed it falls back to the stored ones.
+    /// Restores the LeaderSchedule by using the storage. It will attempt to retrieve the last
+    /// committed "final" ReputationScores and use them to create build a LeaderSwapTable to use
+    /// for the LeaderSchedule.
     pub fn from_store<DB: ConsensusStore>(
         committee: Committee,
         store: DB,
-        num_sub_dags_per_schedule: u32,
         bad_nodes_percent_threshold: u64,
     ) -> Self {
-        let window_end = store
-            .read_sub_dag_with_local_scores(&committee, num_sub_dags_per_schedule, true)
-            .unwrap_or_else(|e| {
-                warn!(
-                    target: "consensus::leader_schedule",
-                    %e,
-                    "cannot recompute the final reputation scores from the stored blocks, using the stored ones"
-                );
-                store.read_latest_commit_with_final_reputation_scores(committee.epoch())
+        let table = store
+            .read_latest_commit_with_final_reputation_scores(committee.epoch())
+            .map_or(LeaderSwapTable::default(), |subdag| {
+                LeaderSwapTable::new(
+                    &committee,
+                    subdag.leader_round(),
+                    &subdag.reputation_score,
+                    bad_nodes_percent_threshold,
+                )
             });
-        let table = window_end.map_or(LeaderSwapTable::default(), |subdag| {
-            LeaderSwapTable::new(
-                &committee,
-                subdag.leader_round(),
-                &subdag.reputation_score,
-                bad_nodes_percent_threshold,
-            )
-        });
         // create the schedule
         Self::new(committee, table)
     }
