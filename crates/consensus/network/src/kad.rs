@@ -53,6 +53,28 @@ impl fmt::Debug for KadRecord {
     }
 }
 
+impl KadRecord {
+    /// Key of the record: for a node record, the publisher's BLS public key.
+    pub fn key(&self) -> &[u8] {
+        self.key.as_ref()
+    }
+
+    /// Value of the record: for a node record, the encoded `NodeRecord`.
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    /// The peer that published the record, as libp2p recorded it.
+    pub fn publisher(&self) -> Option<PeerId> {
+        self.publisher
+    }
+
+    /// When the record expires, if it does.
+    pub fn expires(&self) -> Option<SystemTime> {
+        self.expires
+    }
+}
+
 impl From<Record> for KadRecord {
     fn from(value: Record) -> Self {
         let expires = instant_to_system(&value.expires);

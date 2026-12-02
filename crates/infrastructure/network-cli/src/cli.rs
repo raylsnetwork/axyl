@@ -150,6 +150,11 @@ impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
                 })
             }
             Commands::Keytool(command) => command.execute(datadir, passphrase),
+            // Opens the consensus DB only: no node config, no execution DB, no schedule record.
+            Commands::ClearKadRecords(args) => rayls_middleware_orchestrator::clear_kad_records(
+                datadir,
+                &args.consensus_db.database_args(),
+            ),
             // Reads nothing from the datadir and touches no keys: pure serialization
             // of the built-in schedule.
             Commands::Schedule(command) => command.execute(),
@@ -199,6 +204,18 @@ pub enum Commands<Ext: clap::Args + fmt::Debug = NoArgs> {
     #[command(name = "cold-migrate")]
     ColdMigrate(Box<ColdMigrateCommand<Ext>>),
 
+    /// Empty the persisted kad record tables of a stopped node and exit.
+    ///
+    /// Takes the datadir and the node's `--consensus-db.*` options, needs no BLS passphrase, and
+    /// opens nothing but the consensus DB. Drops every peer record the node has learned; the next
+    /// start dials the addresses from its configuration and relearns the records from the
+    /// network. Safe to run again. Use it when stored records keep the node from reaching a peer:
+    /// a record for a network key the peer has since rotated away from outranks the
+    /// configuration, and older binaries let a record with only an undialable address (such as
+    /// `/ip4/0.0.0.0`) hide the configured one and isolate the node.
+    #[command(name = "clear-kad-records")]
+    ClearKadRecords(ClearKadRecordsArgs),
+
     /// Run a one-command local dev chain.
     ///
     /// Bootstraps an empty datadir (validator key + single-validator genesis +
@@ -215,15 +232,24 @@ impl<Ext: clap::Args + fmt::Debug> Commands<Ext> {
     /// The per-command policy lives here, next to the variant declarations, so the binary's
     /// passphrase gate stays free of feature-gated variant knowledge.
     pub fn needs_bls_passphrase(&self) -> bool {
-        // The migration and the schedule tooling never open the BLS key; every other command
-        // keeps the requirement so a missing passphrase fails closed before any real work
-        // starts.
+        // The migration, the kad-record clear and the schedule tooling never open the BLS key;
+        // every other command keeps the requirement so a missing passphrase fails closed before
+        // any real work starts.
         #[cfg(feature = "cold-storage")]
         if matches!(self, Commands::ColdMigrate(_)) {
             return false;
         }
-        !matches!(self, Commands::Schedule(_))
+        !matches!(self, Commands::Schedule(_) | Commands::ClearKadRecords(_))
     }
+}
+
+/// Arguments for the `clear-kad-records` command: the consensus DB options `node` takes, so the
+/// database opens with the same MDBX settings. The datadir is the global `--datadir`.
+#[derive(Debug, clap::Args)]
+pub struct ClearKadRecordsArgs {
+    /// The consensus DB options, as given to `node`.
+    #[clap(flatten)]
+    pub consensus_db: crate::args::ConsensusDatabaseArgs,
 }
 
 /// Arguments for the `cold-migrate` command: the node surface plus migration-only options.

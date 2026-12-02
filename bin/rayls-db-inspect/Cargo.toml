@@ -14,6 +14,7 @@ name = "rayls-db-inspect"
 path = "src/main.rs"
 
 [dependencies]
+rayls-consensus-network = { workspace = true }
 rayls-infrastructure-storage = { workspace = true }
 rayls-infrastructure-types = { workspace = true }
 rayls-infrastructure-utils = { workspace = true }
@@ -34,6 +35,7 @@ serde_json = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
+libp2p = { workspace = true }
 rayls-execution-evm = { workspace = true, features = ["test-utils"] }
 rayls-infrastructure-config = { workspace = true }
 rayls-testing-test-utils = { workspace = true }

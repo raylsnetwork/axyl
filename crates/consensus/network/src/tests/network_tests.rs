@@ -2367,6 +2367,57 @@ async fn test_load_known_peers_from_kad_store_skips_self() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The isolated-observer case end to end: the persisted store holds a validator's signed record
+/// advertising `/ip4/0.0.0.0`, the preload puts it in `known_peers` with its real timestamp, and
+/// the committee.yaml entry (timestamp 0) arrives after it. The record stays the newest entry,
+/// yet the node dials the configured address: the unspecified one is dropped, and the configured
+/// address is dialed alongside whatever the record says.
+#[tokio::test]
+async fn test_preloaded_unspecified_record_dials_configured_addr() -> eyre::Result<()> {
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let mut network = peer1.network;
+
+    let peer2_bls = peer2.config.key_config().primary_public_key();
+    let peer2_netkey = peer2.network.node_record.info.pubkey.clone();
+    let peer2_id: PeerId = peer2_netkey.clone().into();
+
+    // peer2 published its listen address: a valid, signed record naming 0.0.0.0
+    let unspecified: Multiaddr = "/ip4/0.0.0.0/udp/49101/quic-v1".parse()?;
+    let record = NodeRecord::build(peer2_netkey.clone(), unspecified, |data| {
+        peer2.config.key_config().request_signature_direct(data)
+    });
+    let record_ts = record.info.timestamp;
+    network.swarm.behaviour_mut().kademlia.store_mut().put(kad::Record {
+        key: kad::RecordKey::new(&peer2_bls),
+        value: encode(&record),
+        publisher: Some(peer2_id),
+        expires: None,
+    })?;
+
+    // restart: the preload lands first, then the committee.yaml bootstrap entry
+    network.load_known_peers_from_kad_store();
+    let configured: Multiaddr = "/ip4/184.32.201.190/udp/49101/quic-v1".parse()?;
+    network.swarm.behaviour_mut().peer_manager.add_configured_peer(
+        peer2_bls,
+        NetworkInfo { pubkey: peer2_netkey, multiaddrs: vec![configured.clone()], timestamp: 0 },
+    );
+
+    let peer_manager = &network.swarm.behaviour().peer_manager;
+    assert_eq!(
+        peer_manager.known_peer_timestamp(&peer2_bls),
+        Some(record_ts),
+        "the signed record still outranks the configured entry"
+    );
+    assert_eq!(
+        peer_manager.auth_to_peer(peer2_bls),
+        Some((peer2_id, vec![configured])),
+        "the node dials the configured address, never 0.0.0.0"
+    );
+
+    Ok(())
+}
+
 /// A re-PUT of an already-stored record (same or older timestamp) is classified as
 /// `OldRecord` by the freshness check; the refresh branch must still populate
 /// `known_peerids` so a restarted node recovers BLS routing without waiting for peers
