@@ -1357,9 +1357,10 @@ impl PeerManager {
     /// then the configured ones for the same network key, without duplicates. Addresses that can
     /// only fail are dropped: unspecified IPs (`0.0.0.0`, `::`), which the transport refuses
     /// locally, and a bare `/p2p/<id>`, which names no transport. When nothing is left, the dial
-    /// goes out with no addresses and libp2p uses what kad knows for the peer. A configured
-    /// `/dnsaddr` is added only when the entry has nothing dialable of its own, which keeps a
-    /// relay-reached member's dials on its record's circuits, as before.
+    /// fails at once with `NoAddresses`, as dialing one of those addresses would have: the dial
+    /// passes its addresses explicitly, so libp2p does not add any a behaviour knows. A
+    /// configured `/dnsaddr` is added only when the entry has nothing dialable of its own, which
+    /// keeps a relay-reached member's dials on its record's circuits, as before.
     ///
     /// The configured addresses are added only when the entry names the network key they were
     /// configured for. A newer entry naming another key is a rotation; the configured address
