@@ -9,11 +9,11 @@
 use crate::{node_db::NodeDb, view::hex};
 use rayls_consensus_network::{
     kad::KadRecord,
-    types::{is_unspecified_ip, NodeRecord},
+    types::{has_transport, is_unspecified_ip, NodeRecord},
     PeerId,
 };
 use rayls_infrastructure_storage::tables::{KadRecords, KadWorkerRecords};
-use rayls_infrastructure_types::{try_decode, BlsPublicKey};
+use rayls_infrastructure_types::{try_decode, try_decode_key, BlockHash, BlsPublicKey};
 use serde::Serialize;
 use std::time::UNIX_EPOCH;
 
@@ -51,6 +51,8 @@ impl KadNetwork {
 #[derive(Debug, Serialize)]
 pub struct KadRecordView {
     pub network: KadNetwork,
+    /// The row's key in the table, as hex: identifies a row that does not decode.
+    pub row_key: String,
     /// The record key: the publisher's BLS public key, as hex.
     pub bls_key: String,
     /// The network key's peer id, from the decoded node record.
@@ -58,8 +60,12 @@ pub struct KadRecordView {
     /// Unix seconds the publisher stamped on its record (newer outranks older).
     pub timestamp: Option<u64>,
     pub addrs: Vec<String>,
-    /// At least one address is an unspecified IP (`0.0.0.0` or `::`), which no peer can dial.
-    pub unspecified: bool,
+    /// The addresses the node drops before dialing: an unspecified IP (`0.0.0.0`, `::`), which
+    /// the transport refuses, or a bare `/p2p/<id>`, which names no transport.
+    pub undialable_addrs: Vec<String>,
+    /// At least one address survives that filter, so the node has something of the record's own
+    /// to dial. Without it the node falls back to the peer's configured address, if it has one.
+    pub dialable: bool,
     /// The BLS signature verifies under the key the record is stored under.
     pub signature_ok: bool,
     /// The peer libp2p recorded as publisher.
@@ -78,14 +84,16 @@ impl KadRecordView {
         self.error.is_none() && self.signature_ok && self.publisher_ok
     }
 
-    fn of(network: KadNetwork, bytes: &[u8]) -> Self {
+    fn of(network: KadNetwork, key: &[u8], bytes: &[u8]) -> Self {
         let mut view = Self {
             network,
+            row_key: try_decode_key::<BlockHash>(key).map_or_else(|_| hex(key), hex),
             bls_key: String::new(),
             peer_id: None,
             timestamp: None,
             addrs: Vec::new(),
-            unspecified: false,
+            undialable_addrs: Vec::new(),
+            dialable: false,
             signature_ok: false,
             publisher: None,
             publisher_ok: false,
@@ -116,8 +124,15 @@ impl KadRecordView {
         let peer_id: PeerId = node_record.info.pubkey.clone().into();
         view.peer_id = Some(peer_id.to_string());
         view.timestamp = Some(node_record.info.timestamp);
+        // the same rule the node's dial list applies (`PeerManager::dial_addrs`)
+        let (dialable, undialable): (Vec<_>, Vec<_>) = node_record
+            .info
+            .multiaddrs
+            .iter()
+            .partition(|a| has_transport(a) && !is_unspecified_ip(a));
         view.addrs = node_record.info.multiaddrs.iter().map(|a| a.to_string()).collect();
-        view.unspecified = node_record.info.multiaddrs.iter().any(is_unspecified_ip);
+        view.undialable_addrs = undialable.iter().map(|a| a.to_string()).collect();
+        view.dialable = !dialable.is_empty();
         view.publisher_ok = record.publisher() == Some(peer_id);
         match BlsPublicKey::from_literal_bytes(record.key()) {
             Ok(key) => view.signature_ok = node_record.verify(&key).is_ok(),
@@ -130,12 +145,12 @@ impl KadRecordView {
 pub fn kad_records(nodes: &[NodeDb]) -> eyre::Result<KadRecordsReport> {
     let mut views = Vec::with_capacity(nodes.len());
     for node in nodes {
-        let primary = node.raw_values::<KadRecords>()?;
-        let worker = node.raw_values::<KadWorkerRecords>()?;
+        let primary = node.raw_rows::<KadRecords>()?;
+        let worker = node.raw_rows::<KadWorkerRecords>()?;
         let records = primary
             .iter()
-            .map(|bytes| KadRecordView::of(KadNetwork::Primary, bytes))
-            .chain(worker.iter().map(|bytes| KadRecordView::of(KadNetwork::Worker, bytes)))
+            .map(|(k, v)| KadRecordView::of(KadNetwork::Primary, k, v))
+            .chain(worker.iter().map(|(k, v)| KadRecordView::of(KadNetwork::Worker, k, v)))
             .collect();
         views.push(KadNodeView {
             node: node.label.clone(),

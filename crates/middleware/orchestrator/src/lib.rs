@@ -217,7 +217,8 @@ where
     use rayls_infrastructure_types::{Database, Table};
 
     fn clear<T: Table, DB: Database>(db: &DB) -> eyre::Result<()> {
-        let rows = db.iter::<T>().count();
+        // raw: a corrupt row must not stop the tool meant to get rid of it
+        let rows = db.raw_iter::<T>().count();
         db.clear_table::<T>()?;
         tracing::info!(target: "epoch-manager", table = T::NAME, rows, "kad table cleared");
         Ok(())
