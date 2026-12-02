@@ -85,6 +85,9 @@ fn lists_records_and_flags_undialable_and_invalid() {
             (3, kad_row(b_key.as_ref(), encode(&b_record), Some(a_peer))),
             (4, kad_row(c.primary_public_key().as_ref(), encode(&c_record), Some(c_peer))),
             (5, kad_row(d.primary_public_key().as_ref(), encode(&d_record), Some(d_peer))),
+            // a's 0.0.0.0-only record relayed under the wrong publisher: invalid, so never
+            // loaded, and not counted as undialable
+            (6, kad_row(a_key.as_ref(), encode(&a_record), Some(b_peer))),
         ];
         for (i, row) in rows {
             db.insert::<KadRecords>(&BlockHash::repeat_byte(i), &row).unwrap();
@@ -97,7 +100,7 @@ fn lists_records_and_flags_undialable_and_invalid() {
     let db = NodeDb::open(&node.datadir(), &OpenOptions::default()).unwrap();
     let report = kad_records(std::slice::from_ref(&db)).unwrap();
     let records = &report.nodes[0].records;
-    assert_eq!(records.len(), 7);
+    assert_eq!(records.len(), 8);
 
     let unspecified_only = &records[0];
     assert_eq!(unspecified_only.network, KadNetwork::Primary);
@@ -119,19 +122,23 @@ fn lists_records_and_flags_undialable_and_invalid() {
     let identity_only = &records[4];
     assert!(identity_only.valid() && !identity_only.dialable, "a bare /p2p names no transport");
 
-    let worker = &records[5];
+    let relayed = &records[5];
+    assert!(!relayed.valid() && !relayed.dialable, "invalid, with only 0.0.0.0");
+
+    let worker = &records[6];
     assert_eq!(worker.network, KadNetwork::Worker);
     assert!(worker.valid() && worker.dialable && worker.undialable_addrs.is_empty());
     assert_eq!(worker.addrs, vec![dialable.to_string()]);
 
-    let garbage = &records[6];
+    let garbage = &records[7];
     assert!(garbage.error.is_some(), "a row that does not decode is reported, not fatal");
     assert_eq!(garbage.row_key, hex(BlockHash::repeat_byte(10)), "named by its table key");
 
     let text = render(&Report::KadRecords(report));
     println!("{text}");
-    // undialable: a (0.0.0.0 only) and d (bare /p2p); c has a good address beside its 0.0.0.0
-    assert!(text.contains("records=7 undialable=2 invalid=3"), "{text}");
+    // undialable: a (0.0.0.0 only) and d (bare /p2p); c has a good address beside its 0.0.0.0,
+    // and the relayed copy of a's record is invalid, so it counts as invalid only
+    assert!(text.contains("records=8 undialable=2 invalid=4"), "{text}");
     assert!(text.contains("0.0.0.0/udp/49101/quic-v1 (undialable)"), "{text}");
     assert_eq!(text.matches("NOTHING DIALABLE").count(), 2, "{text}");
     assert!(text.contains("NO (signature)") && text.contains("NO (publisher)"), "{text}");

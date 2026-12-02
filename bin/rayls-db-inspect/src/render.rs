@@ -1068,10 +1068,9 @@ fn render_summary(r: &SummaryReport, out: &mut String) {
 fn render_kad_records(r: &KadRecordsReport, out: &mut String) {
     let _ = writeln!(out, "kad-records");
     for n in &r.nodes {
-        // decoded records the node has nothing of their own to dial for; rows that do not decode
-        // are counted as invalid instead
-        let undialable =
-            n.records.iter().filter(|rec| rec.error.is_none() && !rec.dialable).count();
+        // records the node would load and has nothing of their own to dial for; an invalid row is
+        // never loaded, so its addresses cannot matter, and it is counted as invalid only
+        let undialable = n.records.iter().filter(|rec| rec.valid() && !rec.dialable).count();
         let invalid = n.records.iter().filter(|rec| !rec.valid()).count();
         let _ = writeln!(
             out,
@@ -1113,7 +1112,7 @@ fn render_kad_records(r: &KadRecordsReport, out: &mut String) {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            if rec.error.is_none() && !rec.dialable {
+            if rec.valid() && !rec.dialable {
                 addrs.push_str("  NOTHING DIALABLE");
             }
             t.row(vec![
