@@ -53,7 +53,7 @@
     "typescript": "^5.5.3"
   },
   "overrides": {
-    "ws": ">=8.21.0",
+    "ws": ">=8.23.0",
     "safe-contracts": {
       "ethers": "^6.0.0"
     }
