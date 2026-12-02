@@ -79,7 +79,9 @@ pub struct KadRecordView {
 }
 
 impl KadRecordView {
-    /// Whether the node would load this row into its dial table.
+    /// Whether the row passes the node's record checks (it decodes, the signature verifies under
+    /// the stored key, the publisher matches the network key). The node also skips its own record
+    /// and banned peers when loading, which this report cannot tell.
     pub fn valid(&self) -> bool {
         self.error.is_none() && self.signature_ok && self.publisher_ok
     }

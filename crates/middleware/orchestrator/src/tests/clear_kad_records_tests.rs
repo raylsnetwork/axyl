@@ -66,7 +66,7 @@ fn missing_consensus_db_fails() {
 /// The clear refuses while another live process holds the consensus-DB lock (a running node),
 /// and leaves the tables as they were: clearing under a live node would be undone by its
 /// in-memory tables at the next put.
-#[cfg(feature = "cold-storage")]
+#[cfg(all(unix, feature = "cold-storage"))]
 #[test]
 fn refuses_while_a_live_node_holds_the_lock() {
     let dir = tempdir().expect("temp dir");
@@ -78,18 +78,18 @@ fn refuses_while_a_live_node_holds_the_lock() {
     }
 
     // A lock held by this process does not count, so fabricate one held by another live
-    // process: the lockfile stores `pid\nstart_time`, and liveness matches both.
-    let own = std::process::id();
+    // process: the lockfile stores `pid\nstart_time`, and liveness matches both. The parent (the
+    // test harness or the shell) outlives the test; an arbitrary process could exit before the
+    // liveness check, turning the lock stale and the refusal into a success.
+    let parent = std::os::unix::process::parent_id();
     let system = sysinfo::System::new_all();
-    let Some((pid, start_time)) = system
-        .processes()
-        .iter()
-        .find(|(pid, _)| pid.as_u32() != own)
-        .map(|(pid, process)| (pid.as_u32(), process.start_time()))
+    let Some(start_time) =
+        system.process(sysinfo::Pid::from_u32(parent)).map(|process| process.start_time())
     else {
-        eprintln!("skipping: no other live process visible");
+        eprintln!("skipping: the parent process is not visible");
         return;
     };
+    let pid = parent;
     let lock = datadir.consensus_db_path().join("lock");
     std::fs::write(&lock, format!("{pid}\n{start_time}")).expect("write lock");
 
