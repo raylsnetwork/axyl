@@ -215,13 +215,13 @@ struct LastCommitted {
 /// certificates and leader plus the previous sub dag, whose stored scores carry over. The previous
 /// sub dag is `last_committed` when its digest is `parent_hash`, otherwise this node's canonical
 /// row at `number - 1` when its digest is `parent_hash`. A parent in an earlier epoch, or the
-/// genesis parent, starts from fresh scores, as Bullshark does at the first commit of an epoch.
+/// genesis parent (the default header's digest, which no stored row has), starts from fresh
+/// scores, as Bullshark does at the first commit of an epoch.
 ///
-/// A same-epoch parent that this node does not have (an unusual DB state) also starts fresh,
-/// because the node cannot tell which epoch it was in, and that gives the wrong scores for the
-/// rest of the window. A missing parent other than the genesis parent (the default header's
-/// digest, which no stored row has) is logged at `error!` so an operator can resync, instead of
-/// passing silently.
+/// Any other parent must be one of those two. When it is not, this node's stored chain does not
+/// link, which only a damaged consensus database gives, and scores started from zero would make
+/// the node elect different leaders than the committee once it reads them back. So this returns
+/// [`SubscriberError::CatchupParentMissing`], which stops the node until an operator restores it.
 fn catchup_reputation_score<DB: Database>(
     db: &DB,
     committee: &Committee,
@@ -230,36 +230,27 @@ fn catchup_reputation_score<DB: Database>(
     number: u64,
     sub_dag: &CommittedSubDag,
     num_sub_dags_per_schedule: u32,
-) -> ReputationScores {
+) -> SubscriberResult<ReputationScores> {
     let stored;
     let parent = match last_committed {
         Some(last) if last.digest == parent_hash => Some(last.sub_dag.as_ref()),
+        _ if parent_hash == ConsensusHeader::default().digest() => None,
         _ => {
-            stored = canonical_parent(db, parent_hash, number);
-            stored.as_ref().map(|row| &row.sub_dag)
+            stored = canonical_parent(db, parent_hash, number)?;
+            Some(&stored.sub_dag)
         }
     };
-    if parent.is_none() && parent_hash != ConsensusHeader::default().digest() {
-        error!(
-            target: "subscriber",
-            ?parent_hash,
-            number,
-            epoch = sub_dag.leader_epoch(),
-            round = sub_dag.leader_round(),
-            "catch-up: canonical parent row is missing, recomputing reputation scores from zero: if the parent is in this epoch the recomputed scores will diverge from the committee and this node should be resynced from a trusted snapshot"
-        );
-    }
     let previous = parent.filter(|previous| previous.leader_epoch() == sub_dag.leader_epoch());
-    ReputationScores::resolve(
+    Ok(ReputationScores::resolve(
         committee,
         previous,
         &sub_dag.certificates,
         sub_dag.leader.nonce(),
         num_sub_dags_per_schedule,
-    )
+    ))
 }
 
-/// This node's canonical row at `number - 1`, if its digest is `parent_hash`.
+/// This node's canonical row at `number - 1`, which must have the digest `parent_hash`.
 ///
 /// Read by number, not through the digest index: a save racing with another one can remove the
 /// index entry of a block that was just saved (#400).
@@ -267,12 +258,21 @@ fn canonical_parent<DB: Database>(
     db: &DB,
     parent_hash: B256,
     number: u64,
-) -> Option<ConsensusHeader> {
-    let parent_number = number.checked_sub(1)?;
-    db.get::<ConsensusBlocks>(&parent_number)
-        .ok()
-        .flatten()
-        .filter(|row| row.digest() == parent_hash)
+) -> SubscriberResult<ConsensusHeader> {
+    let row = match number.checked_sub(1) {
+        Some(parent_number) => db.get::<ConsensusBlocks>(&parent_number).map_err(|e| {
+            e.wrap_err(format!("catch-up: reading the parent of consensus block {number}"))
+        })?,
+        None => None,
+    };
+    match row {
+        Some(row) if row.digest() == parent_hash => Ok(row),
+        row => Err(SubscriberError::CatchupParentMissing {
+            number,
+            parent_hash,
+            stored: row.map(|row| row.digest()),
+        }),
+    }
 }
 
 /// Returns true if `number` is the next consensus header to process.
@@ -485,7 +485,7 @@ impl<DB: Database> Subscriber<DB> {
             output.number,
             &output.sub_dag,
             CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS,
-        );
+        )?;
         if output.sub_dag.reputation_score != local_scores {
             warn!(
                 target: "subscriber",
@@ -1678,9 +1678,11 @@ mod catchup_reputation_tests {
         window: u32,
     ) -> ReputationScores {
         let in_memory =
-            catchup_reputation_score(db, committee, last, parent_hash, number, sub_dag, window);
+            catchup_reputation_score(db, committee, last, parent_hash, number, sub_dag, window)
+                .expect("parent in memory");
         let read_back =
-            catchup_reputation_score(db, committee, None, parent_hash, number, sub_dag, window);
+            catchup_reputation_score(db, committee, None, parent_hash, number, sub_dag, window)
+                .expect("parent read back");
         assert_eq!(in_memory, read_back, "parent in memory and read back differ at {number}");
         in_memory
     }
@@ -1811,9 +1813,11 @@ mod catchup_reputation_tests {
         assert!(number > 4 * WINDOW as u64, "both epochs span several windows");
     }
 
-    /// Scores carry over only from a parent of the same epoch. A parent of an earlier epoch or a
-    /// missing parent start from fresh scores. The parent kept in memory is used only when its digest is the parent hash, and
-    /// a stored parent is found by number even when the digest index lost its entry (#400).
+    /// Scores carry over only from a parent of the same epoch. A parent of an earlier epoch or the
+    /// genesis parent start from fresh scores, and a parent that is neither in memory nor this
+    /// node's stored block below stops the catch-up. The parent kept in memory is used only when
+    /// its digest is the parent hash, and a stored parent is found by number even when the digest
+    /// index lost its entry (#400).
     #[test]
     fn catchup_scores_carry_over_only_from_a_matching_same_epoch_parent() {
         let fixture = CommitteeFixture::builder(MemDatabase::default).build();
@@ -1821,6 +1825,12 @@ mod catchup_reputation_tests {
         let window = CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS;
         let db = MemDatabase::default();
         let genesis = ConsensusHeader::default().digest();
+        let score = |last: Option<&LastCommitted>,
+                     parent_hash,
+                     number,
+                     sub_dag: &CommittedSubDag| {
+            catchup_reputation_score(&db, &committee, last, parent_hash, number, sub_dag, window)
+        };
 
         // Rounds 10 and 12 of epochs 4 and 5 are all mid-window and not final with a 60 window.
         let mut carried = ReputationScores::new(&committee);
@@ -1830,18 +1840,34 @@ mod catchup_reputation_tests {
         let parent = save_row(&db, 1, genesis, subdag_at(4, 10, carried.clone()));
 
         let same_epoch = subdag_at(4, 12, poisoned());
-        let local = catchup_reputation_score(&db, &committee, None, parent, 2, &same_epoch, window);
+        let local = score(None, parent, 2, &same_epoch).expect("stored parent");
         assert_eq!(local, carried, "same-epoch parent: scores carry over");
 
         let next_epoch = subdag_at(5, 12, poisoned());
-        let local = catchup_reputation_score(&db, &committee, None, parent, 2, &next_epoch, window);
+        let local = score(None, parent, 2, &next_epoch).expect("stored parent");
         assert_eq!(local, ReputationScores::new(&committee), "earlier-epoch parent: fresh scores");
 
-        // Row 1 is there but is not this parent.
+        let local = score(None, genesis, 1, &same_epoch).expect("genesis parent");
+        assert_eq!(local, ReputationScores::new(&committee), "genesis parent: fresh scores");
+
+        // Row 1 is there but is not this parent: the catch-up stops.
         let missing = B256::repeat_byte(0xAB);
-        let local =
-            catchup_reputation_score(&db, &committee, None, missing, 2, &same_epoch, window);
-        assert_eq!(local, ReputationScores::new(&committee), "missing parent: fresh scores");
+        let err = score(None, missing, 2, &same_epoch).expect_err("parent is not the stored row");
+        assert!(
+            matches!(
+                err,
+                SubscriberError::CatchupParentMissing { number: 2, parent_hash, stored: Some(stored) }
+                    if parent_hash == missing && stored == parent
+            ),
+            "{err}"
+        );
+        assert!(!err.is_batch_fetch_error(), "a missing parent must stop the node, not retry");
+        // No row below at all: the catch-up stops too.
+        let err = score(None, missing, 9, &same_epoch).expect_err("no stored row below");
+        assert!(
+            matches!(err, SubscriberError::CatchupParentMissing { number: 9, stored: None, .. }),
+            "{err}"
+        );
 
         // In memory, with no stored row: used when its digest is the parent hash.
         let mut other = ReputationScores::new(&committee);
@@ -1850,32 +1876,16 @@ mod catchup_reputation_tests {
         }
         let in_memory =
             LastCommitted { digest: missing, sub_dag: Arc::new(subdag_at(4, 10, other.clone())) };
-        let local = catchup_reputation_score(
-            &db,
-            &committee,
-            Some(&in_memory),
-            missing,
-            50,
-            &same_epoch,
-            window,
-        );
+        let local = score(Some(&in_memory), missing, 50, &same_epoch).expect("parent in memory");
         assert_eq!(local, other, "parent in memory: scores carry over");
         // Otherwise ignored, and the stored parent is used.
-        let local = catchup_reputation_score(
-            &db,
-            &committee,
-            Some(&in_memory),
-            parent,
-            2,
-            &same_epoch,
-            window,
-        );
+        let local = score(Some(&in_memory), parent, 2, &same_epoch).expect("stored parent");
         assert_eq!(local, carried, "other sub dag in memory: the stored parent is used");
 
         // The digest index lost the parent's entry (#400): the row is still found by number.
         db.with_write_txn(|txn| txn.remove::<ConsensusBlockNumbersByDigest>(&parent))
             .expect("remove the index entry");
-        let local = catchup_reputation_score(&db, &committee, None, parent, 2, &same_epoch, window);
+        let local = score(None, parent, 2, &same_epoch).expect("stored parent without index");
         assert_eq!(local, carried, "parent without an index entry: scores carry over");
     }
 }
