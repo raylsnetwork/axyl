@@ -1,10 +1,10 @@
 # Code Owners for Axyl
 # These owners will be requested for review on all pull requests
 
-* @procdump
+* @procdump @Infra1515
 
 # CI / pipelines — later matches take precedence, so these owners (plus the
 # defaults above) are requested on changes to workflows and CI config.
-/.github/workflows/ @procdump @bdimitrov-netzine
-/.github/CODEOWNERS  @procdump @bdimitrov-netzine
-/.github/dependabot.yml @procdump @bdimitrov-netzine
+/.github/workflows/ @procdump @Infra1515
+/.github/CODEOWNERS  @procdump @Infra1515
+/.github/dependabot.yml @procdump @Infra1515
