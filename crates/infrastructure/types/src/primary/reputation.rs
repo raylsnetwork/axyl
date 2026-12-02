@@ -60,15 +60,14 @@ impl ReputationScores {
         num_sub_dags_per_schedule: u32,
     ) -> Self {
         // sub_dag_index is based on epoch and round, so / 2 counts commit rounds (every other one).
-        let mut reputation_score = if (sub_dag_index / 2)
-            .is_multiple_of(num_sub_dags_per_schedule as u64)
-        {
-            Self::new(committee)
-        } else if let Some(last) = previous {
-            last.reputation_score.clone()
-        } else {
-            Self::new(committee)
-        };
+        let mut reputation_score =
+            if (sub_dag_index / 2).is_multiple_of(num_sub_dags_per_schedule as u64) {
+                Self::new(committee)
+            } else if let Some(last) = previous {
+                last.reputation_score.clone()
+            } else {
+                Self::new(committee)
+            };
 
         // Score the previous leader. Without a previous sub dag this is the first commit, so
         // there is nothing to score.
