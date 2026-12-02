@@ -1219,19 +1219,21 @@ impl PeerManager {
         self.known_peers.get(bls_key).map(|info| info.timestamp)
     }
 
-    /// Snapshot the dial targets in `known_peers` as `(peer_id, multiaddr)` pairs (one per
-    /// advertised address). Used to expose what this node will redial -- including peers it has
-    /// not connected to -- for the `advertised_peer_addr_*` metric.
+    /// Snapshot the addresses in `known_peers` as `(peer_id, multiaddr)` pairs (one per
+    /// advertised address), for the `advertised_peer_addr_*` metric: what each peer's record
+    /// claims, including peers this node has not connected to. The raw record, not the dial list
+    /// ([`Self::dial_addrs`]): an undialable address a peer publishes (such as `0.0.0.0`) must stay
+    /// visible here, and the configured addresses merged into the dial list are not advertised.
     ///
     /// This node is in its own committee, so `known_peers` contains itself; skip it (as `redial`
     /// does) so the node's own address is not reported as a dial target -- otherwise it would show
     /// as a phantom "never connected" entry in the diff against the routing table.
     pub(crate) fn known_peer_addrs(&self) -> Vec<(PeerId, Multiaddr)> {
         self.known_peers
-            .iter()
-            .flat_map(|(bls_key, info)| {
+            .values()
+            .flat_map(|info| {
                 let peer_id: PeerId = info.pubkey.clone().into();
-                self.dial_addrs(bls_key, info).into_iter().map(move |addr| (peer_id, addr))
+                info.multiaddrs.iter().map(move |addr| (peer_id, addr.clone()))
             })
             .filter(|(peer_id, _)| *peer_id != self.local_peer_id)
             .collect()
@@ -1357,7 +1359,10 @@ impl PeerManager {
     ///
     /// The configured addresses are added only when the entry names the network key they were
     /// configured for. A newer entry naming another key is a rotation; the configured address
-    /// belongs to the old identity, and a dial to it would fail the handshake.
+    /// belongs to the old identity, and a dial to it would fail the handshake. The reverse also
+    /// holds: a stored record for the old key outranks a configuration already updated to the new
+    /// one, and the old identity is dialed until the peer's new record arrives. Which side is stale
+    /// cannot be told from here; `rayls clear-kad-records` drops the stored side.
     fn dial_addrs(&self, bls_key: &BlsPublicKey, info: &NetworkInfo) -> Vec<Multiaddr> {
         let configured = self
             .configured_addrs
@@ -1368,8 +1373,12 @@ impl PeerManager {
         let mut addrs: Vec<Multiaddr> =
             Vec::with_capacity(info.multiaddrs.len() + configured.len());
         // Any `/dnsaddr` in the list sends `DialBls` through a DNS lookup before it dials, so a
-        // configured one is merged only when the entry has nothing dialable of its own.
-        let entry_dialable = info.multiaddrs.iter().any(|a| !crate::types::is_unspecified_ip(a));
+        // configured one is merged only when the entry has nothing dialable of its own. A bare
+        // `/p2p/<id>` names no transport and counts as nothing dialable.
+        let entry_dialable = info
+            .multiaddrs
+            .iter()
+            .any(|a| crate::types::has_transport(a) && !crate::types::is_unspecified_ip(a));
         let configured =
             configured.iter().filter(|a| !(entry_dialable && crate::types::is_dnsaddr(a)));
         for addr in info.multiaddrs.iter().chain(configured) {

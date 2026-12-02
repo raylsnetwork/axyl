@@ -2215,15 +2215,18 @@ async fn test_configured_dnsaddr_only_when_record_has_nothing_dialable() {
     let dnsaddr: Multiaddr = "/dnsaddr/validator.example.com".parse().unwrap();
     let circuit: Multiaddr = "/ip4/10.0.0.5/udp/50002/quic-v1".parse().unwrap();
     let unspecified: Multiaddr = "/ip4/0.0.0.0/udp/49101/quic-v1".parse().unwrap();
+    let (bls, net) = configured_test_keys(11);
+    let peer_id: PeerId = net.clone().into();
+    // the bare identity an outbound-only node publishes: names the peer, no way to reach it
+    let identity_only = Multiaddr::empty().with(Protocol::P2p(peer_id));
 
     for (record_addrs, expected) in [
         (vec![circuit.clone()], vec![circuit.clone()]),
         (vec![unspecified.clone()], vec![dnsaddr.clone()]),
         (vec![], vec![dnsaddr.clone()]),
+        (vec![identity_only.clone()], vec![identity_only.clone(), dnsaddr.clone()]),
     ] {
         let mut peer_manager = create_test_peer_manager(None);
-        let (bls, net) = configured_test_keys(11);
-        let peer_id: PeerId = net.clone().into();
 
         peer_manager.add_configured_peer(
             bls,
@@ -2231,7 +2234,7 @@ async fn test_configured_dnsaddr_only_when_record_has_nothing_dialable() {
         );
         peer_manager.add_known_peer_addrs(
             bls,
-            NetworkInfo { pubkey: net, multiaddrs: record_addrs.clone(), timestamp: now() },
+            NetworkInfo { pubkey: net.clone(), multiaddrs: record_addrs.clone(), timestamp: now() },
         );
 
         assert_eq!(
@@ -2240,4 +2243,65 @@ async fn test_configured_dnsaddr_only_when_record_has_nothing_dialable() {
             "record addresses: {record_addrs:?}"
         );
     }
+}
+
+/// The `advertised_peer_addr_*` metric reports what each record claims, not the dial list: an
+/// unspecified address a peer publishes stays visible there, and the configured address merged
+/// into the dial list does not appear.
+#[tokio::test]
+async fn test_known_peer_addrs_report_record_not_dial_list() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let (bls, net) = configured_test_keys(12);
+    let peer_id: PeerId = net.clone().into();
+    let unspecified: Multiaddr = "/ip4/0.0.0.0/udp/49101/quic-v1".parse().unwrap();
+
+    peer_manager.add_configured_peer(
+        bls,
+        NetworkInfo {
+            pubkey: net.clone(),
+            multiaddrs: vec!["/ip4/184.32.201.190/udp/49101/quic-v1".parse().unwrap()],
+            timestamp: 0,
+        },
+    );
+    peer_manager.add_known_peer_addrs(
+        bls,
+        NetworkInfo { pubkey: net, multiaddrs: vec![unspecified.clone()], timestamp: now() },
+    );
+
+    assert_eq!(peer_manager.known_peer_addrs(), vec![(peer_id, unspecified)]);
+}
+
+/// The isolated node's other way out: with nothing connected and no discovery candidates, the
+/// heartbeat seeds discovery from `known_peers`. A peer whose record carries only `0.0.0.0` is
+/// seeded with its configured address and dialed there, never at `0.0.0.0`.
+#[tokio::test]
+async fn test_isolated_heartbeat_seeds_configured_addr_not_unspecified() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let (bls, net) = configured_test_keys(13);
+    let peer_id: PeerId = net.clone().into();
+    let configured: Multiaddr = "/ip4/184.32.201.190/udp/49101/quic-v1".parse().unwrap();
+
+    // restart order: the stored 0.0.0.0 record, then committee.yaml
+    peer_manager.add_known_peer_addrs(
+        bls,
+        NetworkInfo {
+            pubkey: net.clone(),
+            multiaddrs: vec!["/ip4/0.0.0.0/udp/49101/quic-v1".parse().unwrap()],
+            timestamp: now(),
+        },
+    );
+    peer_manager.add_configured_peer(
+        bls,
+        NetworkInfo { pubkey: net, multiaddrs: vec![configured.clone()], timestamp: 0 },
+    );
+    assert!(peer_manager.connected_or_dialing_peers().is_empty());
+
+    peer_manager.discovery_heartbeat();
+
+    let dial = peer_manager.dial_requests.pop_front().expect("the isolated node dials the peer");
+    assert_matches!(
+        dial,
+        DialRequest { peer_id: dialed, multiaddrs, .. }
+        if dialed == peer_id && multiaddrs == vec![configured]
+    );
 }

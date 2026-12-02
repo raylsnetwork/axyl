@@ -195,13 +195,15 @@ where
 /// stopped node, then exit.
 ///
 /// Backs the `clear-kad-records` CLI command. At startup the node preloads these tables into its
-/// dial table, and a stored record outranks the address configured for the same authority in
-/// committee.yaml. A store holding only undialable records (for example `/ip4/0.0.0.0`, published
-/// by a peer that advertised its listen address) leaves the node unable to dial anyone, so it never
-/// connects to learn the corrected records. With the tables empty, the next start dials the
-/// configured addresses and relearns every record from the network.
+/// dial table, and a stored record outranks the entry configured for the same authority. A record
+/// for a network key the peer has since rotated away from keeps the node dialing the old identity
+/// until the new record arrives, and older binaries let a record with only an undialable address
+/// (such as `/ip4/0.0.0.0`) hide the configured one and isolate the node. With the tables empty,
+/// the next start dials the configured addresses and relearns every record from the network.
 ///
-/// Touches no other table. Fails closed on a missing consensus DB or a held consensus-DB lock.
+/// Touches no other table, and is safe to run again: each table is cleared in its own
+/// transaction, so an interrupted run leaves some tables cleared and a rerun finishes the rest.
+/// Fails closed on a missing consensus DB or a held consensus-DB lock.
 pub fn clear_kad_records<P>(
     rayls_datadir: P,
     consensus_db_config: &rayls_infrastructure_storage::mdbx::MdbxConfig,

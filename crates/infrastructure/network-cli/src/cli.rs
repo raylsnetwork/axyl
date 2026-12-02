@@ -211,10 +211,12 @@ pub enum Commands<Ext: clap::Args + fmt::Debug = NoArgs> {
 
     /// Empty the persisted kad record tables of a stopped node and exit.
     ///
-    /// Accepts the same arguments as `node` and needs no BLS passphrase. The next start dials the
-    /// committee addresses from its configuration and relearns every peer record from the
-    /// network. Use it when the stored records carry addresses the node cannot dial (such as
-    /// `/ip4/0.0.0.0`): they outrank the configured addresses and leave the node isolated.
+    /// Accepts the same arguments as `node` and needs no BLS passphrase. Drops every peer record
+    /// the node has learned; the next start dials the addresses from its configuration and
+    /// relearns the records from the network. Safe to run again. Use it when stored records
+    /// keep the node from reaching a peer: a record for a network key the peer has since rotated
+    /// away from outranks the configuration, and older binaries let a record with only an
+    /// undialable address (such as `/ip4/0.0.0.0`) hide the configured one and isolate the node.
     #[command(name = "clear-kad-records")]
     ClearKadRecords(Box<node::NodeCommand<Ext>>),
 

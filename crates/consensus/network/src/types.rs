@@ -53,6 +53,22 @@ pub fn is_unspecified_ip(addr: &Multiaddr) -> bool {
     })
 }
 
+/// Returns true when the address names a transport destination (an IP or a DNS name), as
+/// opposed to a bare `/p2p/<peer-id>` identity, which names a peer but no way to reach it.
+pub fn has_transport(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| {
+        matches!(
+            p,
+            Protocol::Ip4(_)
+                | Protocol::Ip6(_)
+                | Protocol::Dns(_)
+                | Protocol::Dns4(_)
+                | Protocol::Dns6(_)
+                | Protocol::Dnsaddr(_)
+        )
+    })
+}
+
 /// Extracts the relay server's [`PeerId`] from a circuit address of the form
 /// `<relay-addr>/p2p/<relay-id>/p2p-circuit/p2p/<dst-id>`: the `P2p` component immediately
 /// preceding the `P2pCircuit` protocol. Returns `None` for non-relayed addresses.
