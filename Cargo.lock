@@ -8056,6 +8056,8 @@ dependencies = [
  "const-hex",
  "eyre",
  "indexmap 2.13.0",
+ "libp2p",
+ "rayls-consensus-network",
  "rayls-execution-evm",
  "rayls-infrastructure-config",
  "rayls-infrastructure-storage",

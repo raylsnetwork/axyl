@@ -4,6 +4,7 @@
 pub mod batch;
 pub mod epoch;
 pub mod header;
+pub mod kad;
 pub mod participation;
 pub mod state_root;
 pub mod summary;
@@ -333,10 +334,11 @@ pub enum Report {
     Participation(participation::ParticipationReport),
     StateRootCheck(state_root::StateRootReport),
     Summary(summary::SummaryReport),
+    KadRecords(kad::KadRecordsReport),
 }
 
 impl Report {
-    /// The verdict, if the subcommand produces one (`summary` does not).
+    /// The verdict, if the subcommand produces one (`summary` and `kad-records` do not).
     pub fn verdict(&self) -> Option<&Verdict> {
         match self {
             Self::Epoch(r) => Some(&r.verdict),
@@ -349,7 +351,7 @@ impl Report {
             Self::HeaderCheck(r) => Some(&r.verdict),
             Self::Participation(r) => Some(&r.verdict),
             Self::StateRootCheck(r) => Some(&r.verdict),
-            Self::Summary(_) => None,
+            Self::Summary(_) | Self::KadRecords(_) => None,
         }
     }
 

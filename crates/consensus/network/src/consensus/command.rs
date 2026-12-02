@@ -54,8 +54,9 @@ where
             }
             NetworkCommand::AddTrustedPeerAndDial { bls_pubkey, network_pubkey, addr, reply } => {
                 // update peer manager
-                // Configured entries carry timestamp 0: they are hints that any signed record
-                // from the peer must supersede, and `known_peers` keeps the newer of the two.
+                // Configured entries carry timestamp 0: any signed record from the peer supersedes
+                // them in `known_peers`, while the configured address is still dialed alongside
+                // the record's (`PeerManager::dial_addrs`).
                 self.swarm.behaviour_mut().peer_manager.add_trusted_peer_and_dial(
                     bls_pubkey,
                     NetworkInfo { pubkey: network_pubkey, multiaddrs: vec![addr], timestamp: 0 },
@@ -64,7 +65,7 @@ where
             }
             NetworkCommand::AddExplicitPeer { bls_pubkey, network_pubkey, addr, reply } => {
                 // update peer manager
-                self.swarm.behaviour_mut().peer_manager.add_known_peer(
+                self.swarm.behaviour_mut().peer_manager.add_configured_peer(
                     bls_pubkey,
                     NetworkInfo {
                         pubkey: network_pubkey,
@@ -85,7 +86,7 @@ where
                     if crate::types::is_dnsaddr(&info.network_address) {
                         dnsaddrs.push(info.network_address.clone());
                     }
-                    pm.add_known_peer(
+                    pm.add_configured_peer(
                         bls,
                         NetworkInfo {
                             pubkey: info.network_key,

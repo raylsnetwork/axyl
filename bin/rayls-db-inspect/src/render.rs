@@ -7,6 +7,7 @@ use crate::{
         batch::{describe_absent_batch, BatchReport, CommitPath, TxReport},
         epoch::{describe_position, EpochCheckReport, EpochReport, EpochStatus, EpochsReport},
         header::{describe_absent, CertReport, HeaderCheckReport, HeaderReport, SignatureCheck},
+        kad::KadRecordsReport,
         participation::{EpochState, ParticipationReport},
         state_root::StateRootReport,
         summary::SummaryReport,
@@ -99,6 +100,7 @@ pub fn render(report: &Report) -> String {
         Report::Participation(r) => render_participation(r, &mut out),
         Report::StateRootCheck(r) => render_state_root(r, &mut out),
         Report::Summary(r) => render_summary(r, &mut out),
+        Report::KadRecords(r) => render_kad_records(r, &mut out),
     }
     if let Some(v) = report.verdict() {
         let _ = writeln!(out, "\nverdict: {v}");
@@ -1056,6 +1058,71 @@ fn render_summary(r: &SummaryReport, out: &mut String) {
         let mut t = Table::new(&["table", "entries"]);
         for (name, count) in &n.tables {
             t.row(vec![name.clone(), count.to_string()]);
+        }
+        for line in t.render().lines() {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+}
+
+fn render_kad_records(r: &KadRecordsReport, out: &mut String) {
+    let _ = writeln!(out, "kad-records");
+    for n in &r.nodes {
+        // records the node would load and has nothing of their own to dial for; an invalid row is
+        // never loaded, so its addresses cannot matter, and it is counted as invalid only
+        let undialable = n.records.iter().filter(|rec| rec.valid() && !rec.dialable).count();
+        let invalid = n.records.iter().filter(|rec| !rec.valid()).count();
+        let _ = writeln!(
+            out,
+            "\n[{}] {}  records={} undialable={undialable} invalid={invalid}",
+            n.node,
+            n.path,
+            n.records.len()
+        );
+        if n.records.is_empty() {
+            let _ = writeln!(out, "  none");
+            continue;
+        }
+        let mut t =
+            Table::new(&["network", "bls key", "peer id", "published", "valid", "addresses"]);
+        for rec in &n.records {
+            // the first 8 bytes of a key identify it in a table, JSON has it in full. A row that
+            // does not decode has no BLS key, so it is named by its table key instead.
+            let short = |k: &String| k.get(..18).map_or_else(|| k.clone(), |p| format!("{p}.."));
+            let bls = if rec.bls_key.is_empty() {
+                format!("row {}", short(&rec.row_key))
+            } else {
+                short(&rec.bls_key)
+            };
+            let valid = match (&rec.error, rec.signature_ok, rec.publisher_ok) {
+                (Some(e), _, _) => format!("NO ({e})"),
+                (None, false, _) => "NO (signature)".to_owned(),
+                (None, true, false) => "NO (publisher)".to_owned(),
+                (None, true, true) => "yes".to_owned(),
+            };
+            let mut addrs = rec
+                .addrs
+                .iter()
+                .map(|a| {
+                    if rec.undialable_addrs.contains(a) {
+                        format!("{a} (undialable)")
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if rec.valid() && !rec.dialable {
+                addrs.push_str("  NOTHING DIALABLE");
+            }
+            t.row(vec![
+                rec.network.word().to_owned(),
+                bls,
+                opt(&rec.peer_id),
+                rec.timestamp.map_or_else(|| "-".to_owned(), utc),
+                valid,
+                addrs,
+            ]);
         }
         for line in t.render().lines() {
             let _ = writeln!(out, "  {line}");

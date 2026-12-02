@@ -12,6 +12,7 @@ use alloy as _;
 use comfy_table as _;
 use const_hex as _;
 use eyre as _;
+use rayls_consensus_network as _;
 use rayls_infrastructure_storage as _;
 use rayls_infrastructure_types as _;
 use rayls_infrastructure_utils as _;

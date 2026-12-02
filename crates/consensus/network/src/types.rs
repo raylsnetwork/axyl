@@ -40,6 +40,42 @@ pub fn is_dnsaddr(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::Dnsaddr(_)))
 }
 
+/// Returns true when the address names an unspecified IP (`0.0.0.0` or `::`).
+///
+/// Such an address is a listen address, never a destination: the transport refuses to dial it
+/// before any packet leaves the host. A peer publishes one when it advertises the address it
+/// binds to instead of the one it is reached at.
+pub fn is_unspecified_ip(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_unspecified(),
+        Protocol::Ip6(ip) => ip.is_unspecified(),
+        _ => false,
+    })
+}
+
+/// Returns true when the address names a transport destination (an IP or a DNS name), as
+/// opposed to a bare `/p2p/<peer-id>` identity, which names a peer but no way to reach it.
+pub fn has_transport(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| {
+        matches!(
+            p,
+            Protocol::Ip4(_)
+                | Protocol::Ip6(_)
+                | Protocol::Dns(_)
+                | Protocol::Dns4(_)
+                | Protocol::Dns6(_)
+                | Protocol::Dnsaddr(_)
+        )
+    })
+}
+
+/// Returns true when the address is one the node dials: it names a transport and is not an
+/// unspecified IP. The one rule for the dial list (`PeerManager::dial_addrs`) and for anything
+/// that reports on it, so the two cannot drift apart.
+pub fn is_dialable(addr: &Multiaddr) -> bool {
+    has_transport(addr) && !is_unspecified_ip(addr)
+}
+
 /// Extracts the relay server's [`PeerId`] from a circuit address of the form
 /// `<relay-addr>/p2p/<relay-id>/p2p-circuit/p2p/<dst-id>`: the `P2p` component immediately
 /// preceding the `P2pCircuit` protocol. Returns `None` for non-relayed addresses.

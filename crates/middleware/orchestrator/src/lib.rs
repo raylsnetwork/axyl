@@ -191,6 +191,67 @@ where
     Ok(())
 }
 
+/// Empty the persisted kad record tables (primary and worker, records and provider records) of a
+/// stopped node, then exit.
+///
+/// Backs the `clear-kad-records` CLI command. At startup the node preloads these tables into its
+/// dial table, and a stored record outranks the entry configured for the same authority. A record
+/// for a network key the peer has since rotated away from keeps the node dialing the old identity
+/// until the new record arrives, and older binaries let a record with only an undialable address
+/// (such as `/ip4/0.0.0.0`) hide the configured one and isolate the node. With the tables empty,
+/// the next start dials the configured addresses and relearns every record from the network.
+///
+/// Touches no other table, and is safe to run again: each table is cleared in its own
+/// transaction, so an interrupted run leaves some tables cleared and a rerun finishes the rest.
+/// Fails closed on a missing consensus DB or a held consensus-DB lock.
+pub fn clear_kad_records<P>(
+    rayls_datadir: P,
+    consensus_db_config: &rayls_infrastructure_storage::mdbx::MdbxConfig,
+) -> eyre::Result<()>
+where
+    P: RaylsDirs + 'static,
+{
+    use rayls_infrastructure_storage::tables::{
+        KadProviderRecords, KadRecords, KadWorkerProviderRecords, KadWorkerRecords,
+    };
+    use rayls_infrastructure_types::{Database, Table};
+
+    fn clear<T: Table, DB: Database>(db: &DB) -> eyre::Result<()> {
+        // raw: a corrupt row must not stop the tool meant to get rid of it
+        let rows = db.raw_iter::<T>().count();
+        db.clear_table::<T>()?;
+        tracing::info!(target: "epoch-manager", table = T::NAME, rows, "kad table cleared");
+        Ok(())
+    }
+
+    let consensus_db_path = rayls_datadir.consensus_db_path();
+    // `open_consensus_db` creates the directory; a wrong --datadir must not report success.
+    if !consensus_db_path.exists() {
+        eyre::bail!("no consensus DB at {consensus_db_path:?}; check --datadir");
+    }
+
+    // A live node holds this lock for its lifetime; clearing under it would be undone by the
+    // node's in-memory tables at its next put.
+    #[cfg(feature = "cold-storage")]
+    let _consensus_db_lock = epoch_manager::acquire_consensus_db_lock(&consensus_db_path)?;
+
+    let consensus_db = open_consensus_db(&rayls_datadir, consensus_db_config, None)?;
+    // The persistent layer directly: its clears commit synchronously, while the layered DB's
+    // would be queued to its writer thread.
+    let db = consensus_db.inner();
+    clear::<KadRecords, _>(db)?;
+    clear::<KadProviderRecords, _>(db)?;
+    clear::<KadWorkerRecords, _>(db)?;
+    clear::<KadWorkerProviderRecords, _>(db)?;
+
+    tracing::info!(
+        target: "epoch-manager",
+        ?consensus_db_path,
+        "kad record tables cleared; the next start dials the configured committee addresses",
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "tests/epoch_transition_tests.rs"]
 mod epoch_transition_tests;
@@ -198,6 +259,10 @@ mod epoch_transition_tests;
 #[cfg(test)]
 #[path = "tests/batch_seq_gate_tests.rs"]
 mod batch_seq_gate_tests;
+
+#[cfg(test)]
+#[path = "tests/clear_kad_records_tests.rs"]
+mod clear_kad_records_tests;
 
 #[cfg(test)]
 mod clippy {

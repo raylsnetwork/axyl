@@ -96,6 +96,8 @@ fn main() {
             // The migration never opens the BLS key, so there is nothing to ask for.
             #[cfg(feature = "cold-storage")]
             Commands::ColdMigrate(_) => {}
+            // Clears kad tables only; no key is ever opened.
+            Commands::ClearKadRecords(_) => {}
             // `dev` is one-command and supplies its own default passphrase below;
             // never prompt for it.
             #[cfg(feature = "dev-single-node-setup")]

@@ -5,7 +5,7 @@ use crate::{
     types::{NetworkEvent, NetworkResult},
     ConsensusNetwork,
 };
-use libp2p::{core::multiaddr::Protocol, kad, PeerId};
+use libp2p::{kad, PeerId};
 use rayls_infrastructure_types::{Database, RaylsSender};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -181,18 +181,7 @@ where
                     // the live relayed connection via the relay client, not this
                     // kad entry -- so dropping the send-back from kad costs
                     // nothing.
-                    let dialable = addr.iter().any(|p| {
-                        matches!(
-                            p,
-                            Protocol::Ip4(_)
-                                | Protocol::Ip6(_)
-                                | Protocol::Dns(_)
-                                | Protocol::Dns4(_)
-                                | Protocol::Dns6(_)
-                                | Protocol::Dnsaddr(_)
-                        )
-                    });
-                    if dialable {
+                    if crate::types::has_transport(&addr) {
                         // add as a kademlia peer
                         self.swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                     } else {
