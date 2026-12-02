@@ -69,6 +69,13 @@ pub fn has_transport(addr: &Multiaddr) -> bool {
     })
 }
 
+/// Returns true when the address is one the node dials: it names a transport and is not an
+/// unspecified IP. The one rule for the dial list (`PeerManager::dial_addrs`) and for anything
+/// that reports on it, so the two cannot drift apart.
+pub fn is_dialable(addr: &Multiaddr) -> bool {
+    has_transport(addr) && !is_unspecified_ip(addr)
+}
+
 /// Extracts the relay server's [`PeerId`] from a circuit address of the form
 /// `<relay-addr>/p2p/<relay-id>/p2p-circuit/p2p/<dst-id>`: the `P2p` component immediately
 /// preceding the `P2pCircuit` protocol. Returns `None` for non-relayed addresses.

@@ -9,7 +9,7 @@
 use crate::{node_db::NodeDb, view::hex};
 use rayls_consensus_network::{
     kad::KadRecord,
-    types::{has_transport, is_unspecified_ip, NodeRecord},
+    types::{is_dialable, NodeRecord},
     PeerId,
 };
 use rayls_infrastructure_storage::tables::{KadRecords, KadWorkerRecords};
@@ -124,12 +124,9 @@ impl KadRecordView {
         let peer_id: PeerId = node_record.info.pubkey.clone().into();
         view.peer_id = Some(peer_id.to_string());
         view.timestamp = Some(node_record.info.timestamp);
-        // the same rule the node's dial list applies (`PeerManager::dial_addrs`)
-        let (dialable, undialable): (Vec<_>, Vec<_>) = node_record
-            .info
-            .multiaddrs
-            .iter()
-            .partition(|a| has_transport(a) && !is_unspecified_ip(a));
+        // the rule the node's dial list applies (`PeerManager::dial_addrs`)
+        let (dialable, undialable): (Vec<_>, Vec<_>) =
+            node_record.info.multiaddrs.iter().partition(|a| is_dialable(a));
         view.addrs = node_record.info.multiaddrs.iter().map(|a| a.to_string()).collect();
         view.undialable_addrs = undialable.iter().map(|a| a.to_string()).collect();
         view.dialable = !dialable.is_empty();

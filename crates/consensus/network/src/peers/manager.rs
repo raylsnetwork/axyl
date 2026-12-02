@@ -1377,8 +1377,7 @@ impl PeerManager {
             .unwrap_or_default();
         let mut addrs: Vec<Multiaddr> =
             Vec::with_capacity(info.multiaddrs.len() + configured.len());
-        let dialable =
-            |a: &Multiaddr| crate::types::has_transport(a) && !crate::types::is_unspecified_ip(a);
+        let dialable = crate::types::is_dialable;
         // Any `/dnsaddr` in the list sends `DialBls` through a DNS lookup before it dials, so a
         // configured one is merged only when the entry has nothing dialable of its own.
         let entry_dialable = info.multiaddrs.iter().any(dialable);
