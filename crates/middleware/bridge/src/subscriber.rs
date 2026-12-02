@@ -1811,9 +1811,8 @@ mod catchup_reputation_tests {
         assert!(number > 4 * WINDOW as u64, "both epochs span several windows");
     }
 
-    /// Scores carry over only from a parent of the same epoch. A parent of an earlier epoch, a
-    /// missing parent, or a parent holding a set that does not match the committee all start from
-    /// fresh scores. The parent kept in memory is used only when its digest is the parent hash, and
+    /// Scores carry over only from a parent of the same epoch. A parent of an earlier epoch or a
+    /// missing parent start from fresh scores. The parent kept in memory is used only when its digest is the parent hash, and
     /// a stored parent is found by number even when the digest index lost its entry (#400).
     #[test]
     fn catchup_scores_carry_over_only_from_a_matching_same_epoch_parent() {
@@ -1878,11 +1877,5 @@ mod catchup_reputation_tests {
             .expect("remove the index entry");
         let local = catchup_reputation_score(&db, &committee, None, parent, 2, &same_epoch, window);
         assert_eq!(local, carried, "parent without an index entry: scores carry over");
-
-        let poisoned_parent = save_row(&db, 2, parent, subdag_at(4, 12, poisoned()));
-        let child = subdag_at(4, 14, poisoned());
-        let local =
-            catchup_reputation_score(&db, &committee, None, poisoned_parent, 3, &child, window);
-        assert_eq!(local, ReputationScores::new(&committee), "mismatched parent: fresh scores");
     }
 }

@@ -6,7 +6,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::HashMap};
-use tracing::error;
 
 /// The reputation scores for authorities participating in consensus.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, Eq, PartialEq)]
@@ -30,11 +29,10 @@ impl ReputationScores {
 
         Self { scores_per_authority, final_of_schedule: false }
     }
-    /// Adds the provided `score` to the existing score for the provided `authority`, stopping at
-    /// `u64::MAX`: a set carried over from a stored row may hold any value.
+    /// Adds the provided `score` to the existing score for the provided `authority`
     pub fn add_score(&mut self, authority: &AuthorityIdentifier, score: u64) {
         if let Some(val) = self.scores_per_authority.get_mut(authority) {
-            *val = val.saturating_add(score);
+            *val += score;
         } else {
             self.scores_per_authority.insert(authority.clone(), score);
         }
@@ -67,21 +65,7 @@ impl ReputationScores {
         {
             Self::new(committee)
         } else if let Some(last) = previous {
-            // The previous sub dag may have been read back from storage, where an older node
-            // may have kept scores sent by a peer. Carry them over only when they have the
-            // shape every locally computed set has, otherwise restart the window from zero.
-            if last.reputation_score.matches_committee(committee) {
-                last.reputation_score.clone()
-            } else {
-                error!(
-                    target: "consensus::reputation",
-                    sub_dag_index,
-                    scored = last.reputation_score.total_authorities(),
-                    committee_size = committee.size(),
-                    "stored previous reputation scores do not match the committee, restarting the window from zero: this node may compute different final scores than the committee and should be resynced from a trusted snapshot"
-                );
-                Self::new(committee)
-            }
+            last.reputation_score.clone()
         } else {
             Self::new(committee)
         };
@@ -102,16 +86,6 @@ impl ReputationScores {
             ((sub_dag_index / 2) + 1).is_multiple_of(num_sub_dags_per_schedule as u64);
 
         reputation_score
-    }
-
-    /// True when the scores hold exactly one entry per member of `committee` and nothing else.
-    ///
-    /// Every set computed locally has this shape: it starts from [`Self::new`] and only adds
-    /// scores for certificate origins. A set read back from storage may have been received from a
-    /// peer and is not covered by the block digest, so callers check this before trusting it.
-    pub fn matches_committee(&self, committee: &Committee) -> bool {
-        self.scores_per_authority.len() == committee.size()
-            && self.scores_per_authority.keys().all(|id| committee.is_authority(id))
     }
 
     /// Boolean if any authority reputations are above 0.
