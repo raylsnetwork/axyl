@@ -59,9 +59,9 @@ pub trait RLMessage:
 /// A response on its way to or from a peer.
 ///
 /// An answer this node sends carries the permits of its request's answer class
-/// ([`AdmissionClass::answers`]). libp2p hands it to [`RLCodec`] to write and drops it when the
-/// write ends, however it ends, which gives the permits back. A response read from a peer holds
-/// none.
+/// ([`RLMessage::response_admission_class`]). libp2p hands it to [`RLCodec`] to write and drops it
+/// when the write ends, however it ends, which gives the permits back. A response read from a peer
+/// holds none.
 #[derive(Debug)]
 pub struct HeldResponse<Res> {
     /// The response itself.

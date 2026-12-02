@@ -405,14 +405,20 @@ pub struct PeerConfig {
     pub max_disconnected_peers: usize,
     /// The config for scoring peers.
     pub score_config: ScoreConfig,
-    /// Connections one validator, trusted peer or relay may hold to this node at once.
+    /// Connections one validator, trusted peer or relay may hold with this node at once.
+    ///
+    /// Counts connections in both directions, this node's own dials included; only an inbound
+    /// connection over the share is refused.
     ///
     /// An honest peer holds one, two during a simultaneous dial or a reconnect; the rest is
     /// slack so an important peer is never refused. Older config files lack it, so it falls
     /// back to the default.
     #[serde(default = "PeerConfig::default_max_connections_per_important_peer")]
     pub max_connections_per_important_peer: NonZeroUsize,
-    /// Connections any other peer may hold to this node at once.
+    /// Connections any other peer may hold with this node at once.
+    ///
+    /// Counts connections in both directions, this node's own dials included; only an inbound
+    /// connection over the share is refused.
     ///
     /// Each connection can hold up to the QUIC send window of answers the peer has not
     /// acknowledged, so this bounds what one peer can pin. Older config files lack it, so it

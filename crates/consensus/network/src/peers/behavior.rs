@@ -97,7 +97,9 @@ impl NetworkBehaviour for PeerManager {
         }
 
         // The gate above counts peers, not connections, and important peers pass it at the cap,
-        // so bound the connections each peer holds. Only inbound: this node chooses its own dials.
+        // so bound the connections each peer holds. The count covers both directions, since
+        // every connection pins QUIC send buffers, but only inbound ones are refused: this node
+        // chooses its own dials. A refused peer already holds its share of live connections.
         if let Err(exceeded) = self.check_connection_limit(&peer) {
             debug!(target: "peer-manager", ?peer, ?remote_addr, %exceeded, "inbound connection refused");
             return Err(ConnectionDenied::new(exceeded));

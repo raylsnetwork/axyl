@@ -961,6 +961,9 @@ impl PeerManager {
 
     /// Refuse one more connection from `peer_id` if it already holds its share.
     ///
+    /// The share counts connections in both directions, this node's dials included; only the
+    /// inbound check calls this, so outbound connections are counted but never refused.
+    ///
     /// Validators, trusted peers and relays get the larger share, so the committee and the
     /// relayed topology are never refused for a reconnect race. Every connection can hold up to
     /// the QUIC send window of answers the peer has not acknowledged, so the share bounds what
