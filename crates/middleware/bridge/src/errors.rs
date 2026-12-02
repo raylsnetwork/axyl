@@ -146,7 +146,8 @@ pub enum SubscriberError {
     /// them back. Only a damaged consensus database gives a stored chain that does not link, so
     /// this stops the node until an operator restores it.
     #[error(
-        "catch-up block {number} does not link to this node's stored chain: its parent {parent_hash} is not the stored block below it ({stored:?}). Restore the data directory from a healthy node's snapshot or resync from genesis"
+        "consensus block {number} has parent {parent_hash}, but the stored block below it is {}. Restore this node's chain data from a snapshot or resync it from genesis",
+        .stored.map_or_else(|| "missing".to_string(), |hash| hash.to_string())
     )]
     CatchupParentMissing {
         /// The number of the block received during catch-up.
