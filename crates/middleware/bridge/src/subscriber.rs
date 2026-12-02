@@ -215,8 +215,8 @@ struct LastCommitted {
 /// certificates and leader plus the previous sub dag, whose stored scores carry over. The previous
 /// sub dag is `last_committed` when its digest is `parent_hash`, otherwise this node's canonical
 /// row at `number - 1` when its digest is `parent_hash`. A parent in an earlier epoch, or the
-/// genesis parent (the default header's digest, which no stored row has), starts from fresh
-/// scores, as Bullshark does at the first commit of an epoch.
+/// genesis parent of block 1 (the default header's digest, which no stored row has), starts from
+/// fresh scores, as Bullshark does at the first commit of an epoch.
 ///
 /// Any other parent must be one of those two. When it is not, this node's stored chain does not
 /// link, which only a damaged consensus database gives, and scores started from zero would make
@@ -234,7 +234,7 @@ fn catchup_reputation_score<DB: Database>(
     let stored;
     let parent = match last_committed {
         Some(last) if last.digest == parent_hash => Some(last.sub_dag.as_ref()),
-        _ if parent_hash == ConsensusHeader::default().digest() => None,
+        _ if number == 1 && parent_hash == ConsensusHeader::default().digest() => None,
         _ => {
             stored = canonical_parent(db, parent_hash, number)?;
             Some(&stored.sub_dag)
@@ -1814,10 +1814,10 @@ mod catchup_reputation_tests {
     }
 
     /// Scores carry over only from a parent of the same epoch. A parent of an earlier epoch or the
-    /// genesis parent start from fresh scores, and a parent that is neither in memory nor this
-    /// node's stored block below stops the catch-up. The parent kept in memory is used only when
-    /// its digest is the parent hash, and a stored parent is found by number even when the digest
-    /// index lost its entry (#400).
+    /// genesis parent of block 1 start from fresh scores, and a parent that is neither in memory
+    /// nor this node's stored block below stops the catch-up, as does the genesis parent above
+    /// block 1. The parent kept in memory is used only when its digest is the parent hash, and a
+    /// stored parent is found by number even when the digest index lost its entry (#400).
     #[test]
     fn catchup_scores_carry_over_only_from_a_matching_same_epoch_parent() {
         let fixture = CommitteeFixture::builder(MemDatabase::default).build();
@@ -1849,6 +1849,16 @@ mod catchup_reputation_tests {
 
         let local = score(None, genesis, 1, &same_epoch).expect("genesis parent");
         assert_eq!(local, ReputationScores::new(&committee), "genesis parent: fresh scores");
+        // Only block 1 has the genesis parent. Above it the catch-up stops.
+        let err = score(None, genesis, 2, &same_epoch).expect_err("genesis parent above block 1");
+        assert!(
+            matches!(
+                err,
+                SubscriberError::CatchupParentMissing { number: 2, parent_hash, stored: Some(stored) }
+                    if parent_hash == genesis && stored == parent
+            ),
+            "{err}"
+        );
 
         // Row 1 is there but is not this parent: the catch-up stops.
         let missing = B256::repeat_byte(0xAB);
