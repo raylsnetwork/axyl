@@ -379,6 +379,15 @@ impl NodeDb {
         Ok(epochs)
     }
 
+    /// Every value of table `T` as stored bytes, in key order; empty when the table is absent.
+    /// For tables whose rows the caller decodes itself, so one bad row is reported, not fatal.
+    pub fn raw_values<T: Table>(&self) -> eyre::Result<Vec<Vec<u8>>> {
+        if !self.table_present::<T>()? {
+            return Ok(Vec::new());
+        }
+        Ok(self.db.raw_iter::<T>().map(|(_, v)| v.to_vec()).collect())
+    }
+
     /// Leftover transition checkpoint for `epoch` (present only after an interrupted transition).
     pub fn checkpoint(&self, epoch: Epoch) -> eyre::Result<Option<EpochTransitionCheckpoint>> {
         self.get::<EpochTransitionCheckpoints>(&epoch)

@@ -115,6 +115,7 @@ impl Command {
             | Self::GetBatch { nodes, .. }
             | Self::GetTx { nodes, .. }
             | Self::Summary { nodes }
+            | Self::KadRecords { nodes }
             | Self::HeaderCheck { nodes, .. }
             | Self::Participation { nodes, .. }
             | Self::StateRootCheck { nodes } => nodes,
@@ -286,6 +287,18 @@ pub enum Command {
 
     /// Overview of each node's database: epochs, pending epochs, consensus tip, table sizes.
     Summary {
+        #[command(flatten)]
+        nodes: NodeArgs,
+    },
+
+    /// List the node records each node has persisted in its kad store (primary and worker).
+    ///
+    /// These are the rows a node loads into its dial table at startup, and a stored record
+    /// outranks the address configured for the same authority. Per record: the BLS key it is
+    /// stored under, the peer id, the publish time, the addresses, whether the signature and the
+    /// publisher check out as the node requires, and `UNDIALABLE` when an address is an
+    /// unspecified IP (`0.0.0.0` or `::`). `rayls clear-kad-records` empties these tables.
+    KadRecords {
         #[command(flatten)]
         nodes: NodeArgs,
     },
