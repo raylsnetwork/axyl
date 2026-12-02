@@ -18,7 +18,7 @@ use rayls_infrastructure_config::ConsensusConfig;
 #[cfg(not(feature = "dev-single-node-setup"))]
 use rayls_infrastructure_config::LibP2pConfig;
 use rayls_infrastructure_network_types::{local::LocalNetwork, PrimaryToWorkerClient};
-use rayls_infrastructure_storage::{tables::ConsensusBlocks, CertificateStore, ConsensusStore};
+use rayls_infrastructure_storage::{tables::ConsensusBlocks, CertificateStore};
 use rayls_infrastructure_types::{
     Address, AuthorityIdentifier, B256Map, B256Set, Batch, BlockHash, CameFrom, CertifiedBatch,
     CommittedSubDag, Committee, ConsensusHeader, ConsensusOutput, Database, Epoch, Hash as _,
@@ -212,11 +212,10 @@ struct LastCommitted {
 ///
 /// The scores a peer sends are not covered by the consensus block digest or any signature, so a
 /// peer can set them to anything. They are recomputed here instead, from the sub dag's own
-/// certificates and leader plus the previous sub dag, whose scores carry over. The previous sub
-/// dag is `last_committed` when its digest is `parent_hash`, otherwise this node's canonical row
-/// at `number - 1` when its digest is `parent_hash`, with its scores recomputed from the stored
-/// rows (see [`canonical_parent`]). A parent in an earlier epoch, or the genesis parent, starts
-/// from fresh scores, as Bullshark does at the first commit of an epoch.
+/// certificates and leader plus the previous sub dag, whose stored scores carry over. The previous
+/// sub dag is `last_committed` when its digest is `parent_hash`, otherwise this node's canonical
+/// row at `number - 1` when its digest is `parent_hash`. A parent in an earlier epoch, or the
+/// genesis parent, starts from fresh scores, as Bullshark does at the first commit of an epoch.
 ///
 /// A same-epoch parent that this node does not have (an unusual DB state) also starts fresh,
 /// because the node cannot tell which epoch it was in, and that gives the wrong scores for the
@@ -236,8 +235,7 @@ fn catchup_reputation_score<DB: Database>(
     let parent = match last_committed {
         Some(last) if last.digest == parent_hash => Some(last.sub_dag.as_ref()),
         _ => {
-            stored =
-                canonical_parent(db, committee, num_sub_dags_per_schedule, parent_hash, number);
+            stored = canonical_parent(db, parent_hash, number);
             stored.as_ref().map(|row| &row.sub_dag)
         }
     };
@@ -261,41 +259,20 @@ fn catchup_reputation_score<DB: Database>(
     )
 }
 
-/// This node's canonical row at `number - 1`, if its digest is `parent_hash`, with its reputation
-/// scores recomputed from the stored rows when it is in `committee`'s epoch.
+/// This node's canonical row at `number - 1`, if its digest is `parent_hash`.
 ///
-/// An older build may have stored a peer's scores in that row, and they would carry over into
-/// every block caught up after it until the window restarts. So they are recomputed as at startup
-/// (`ConsensusStore::read_row_with_local_scores`), and the stored ones are used only when that
-/// cannot be done. The row is read by number, not through the digest index: a save racing with
-/// another one can remove the index entry of a block that was just saved (#400).
+/// Read by number, not through the digest index: a save racing with another one can remove the
+/// index entry of a block that was just saved (#400).
 fn canonical_parent<DB: Database>(
     db: &DB,
-    committee: &Committee,
-    num_sub_dags_per_schedule: u32,
     parent_hash: B256,
     number: u64,
 ) -> Option<ConsensusHeader> {
     let parent_number = number.checked_sub(1)?;
-    let parent = match db.read_row_with_local_scores(
-        committee,
-        num_sub_dags_per_schedule,
-        parent_number,
-    ) {
-        Ok(Some(row)) => Some(row),
-        // No row, or a row of another epoch, whose scores never carry over.
-        Ok(None) => db.get::<ConsensusBlocks>(&parent_number).ok().flatten(),
-        Err(e) => {
-            warn!(
-                target: "subscriber",
-                %e,
-                parent_number,
-                "catch-up: cannot recompute the parent's reputation scores from the stored blocks, carrying the stored ones"
-            );
-            db.get::<ConsensusBlocks>(&parent_number).ok().flatten()
-        }
-    };
-    parent.filter(|row| row.digest() == parent_hash)
+    db.get::<ConsensusBlocks>(&parent_number)
+        .ok()
+        .flatten()
+        .filter(|row| row.digest() == parent_hash)
 }
 
 /// Returns true if `number` is the next consensus header to process.
@@ -1689,66 +1666,23 @@ mod catchup_reputation_tests {
         LastCommitted { digest, sub_dag: Arc::new(sub_dag) }
     }
 
-    /// Scores of the committee's shape that no honest node computes, marked final: what an older
-    /// build may have stored from a peer.
-    fn forged(committee: &Committee) -> ReputationScores {
-        let mut scores = ReputationScores::new(committee);
-        for (i, authority) in committee.authorities().iter().enumerate() {
-            scores.add_score(&authority.id(), if i == 0 { 0 } else { 60 });
-        }
-        scores.final_of_schedule = true;
-        scores
-    }
-
-    /// The rows a node stores, kept twice: `db` with the scores catch-up computed, and `forged_db`
-    /// with the same blocks holding [`forged`] scores, as rows an older build stored from a peer.
-    struct Rows {
-        db: MemDatabase,
-        forged_db: MemDatabase,
-    }
-
-    impl Rows {
-        fn new() -> Self {
-            Self { db: MemDatabase::default(), forged_db: MemDatabase::default() }
-        }
-
-        /// The scores catch-up computes for `sub_dag` at `number` with `last` in memory, checked
-        /// equal to the ones it computes from the parent row read back from either store.
-        fn recompute(
-            &self,
-            committee: &Committee,
-            last: Option<&LastCommitted>,
-            parent_hash: B256,
-            number: u64,
-            sub_dag: &CommittedSubDag,
-            window: u32,
-        ) -> ReputationScores {
-            let score = |db: &MemDatabase, last| {
-                catchup_reputation_score(db, committee, last, parent_hash, number, sub_dag, window)
-            };
-            let in_memory = score(&self.db, last);
-            assert_eq!(score(&self.db, None), in_memory, "parent read back differs at {number}");
-            assert_eq!(
-                score(&self.forged_db, None),
-                in_memory,
-                "parent read back from rows holding forged scores differs at {number}"
-            );
-            in_memory
-        }
-
-        /// Stores `sub_dag` in both stores and returns it as the catch-up loop keeps it in memory.
-        fn commit(
-            &self,
-            committee: &Committee,
-            number: u64,
-            parent_hash: B256,
-            sub_dag: CommittedSubDag,
-        ) -> LastCommitted {
-            let mut forged_row = sub_dag.clone();
-            forged_row.reputation_score = forged(committee);
-            save_row(&self.forged_db, number, parent_hash, forged_row);
-            commit_row(&self.db, number, parent_hash, sub_dag)
-        }
+    /// The scores catch-up computes for `sub_dag` at `number` with `last` in memory, checked equal
+    /// to the ones it computes from the parent row read back from `db`.
+    fn recompute(
+        db: &MemDatabase,
+        committee: &Committee,
+        last: Option<&LastCommitted>,
+        parent_hash: B256,
+        number: u64,
+        sub_dag: &CommittedSubDag,
+        window: u32,
+    ) -> ReputationScores {
+        let in_memory =
+            catchup_reputation_score(db, committee, last, parent_hash, number, sub_dag, window);
+        let read_back =
+            catchup_reputation_score(db, committee, None, parent_hash, number, sub_dag, window);
+        assert_eq!(in_memory, read_back, "parent in memory and read back differ at {number}");
+        in_memory
     }
 
     /// A committed sub dag whose leader commits at `(epoch, round)`, with no certificates.
@@ -1802,7 +1736,7 @@ mod catchup_reputation_tests {
             "precondition: some committed scores differ between authorities"
         );
 
-        let rows = Rows::new();
+        let db = MemDatabase::default();
         let mut parent_hash = ConsensusHeader::default().digest();
         let mut last = None;
         for (i, expected) in honest.iter().enumerate() {
@@ -1811,11 +1745,11 @@ mod catchup_reputation_tests {
             received.reputation_score = poisoned();
 
             let local =
-                rows.recompute(&committee, last.as_ref(), parent_hash, number, &received, WINDOW);
+                recompute(&db, &committee, last.as_ref(), parent_hash, number, &received, WINDOW);
             assert_eq!(local, expected.reputation_score, "sub dag {number}");
 
             received.reputation_score = local;
-            let stored = rows.commit(&committee, number, parent_hash, received);
+            let stored = commit_row(&db, number, parent_hash, received);
             parent_hash = stored.digest;
             last = Some(stored);
         }
@@ -1830,7 +1764,7 @@ mod catchup_reputation_tests {
         const WINDOW: u32 = 3;
         let fixture = CommitteeFixture::builder(MemDatabase::default).build();
         let ids: Vec<_> = fixture.authorities().map(|a| a.id()).collect();
-        let rows = Rows::new();
+        let db = MemDatabase::default();
         let mut parent_hash = ConsensusHeader::default().digest();
         let mut number = 0u64;
         let mut last = None;
@@ -1857,7 +1791,8 @@ mod catchup_reputation_tests {
                     number += 1;
                     let mut received = expected.clone();
                     received.reputation_score = poisoned();
-                    let local = rows.recompute(
+                    let local = recompute(
+                        &db,
                         &committee,
                         last.as_ref(),
                         parent_hash,
@@ -1867,7 +1802,7 @@ mod catchup_reputation_tests {
                     );
                     assert_eq!(local, expected.reputation_score, "epoch {epoch} sub dag {number}");
                     received.reputation_score = local;
-                    let stored = rows.commit(&committee, number, parent_hash, received);
+                    let stored = commit_row(&db, number, parent_hash, received);
                     parent_hash = stored.digest;
                     last = Some(stored);
                 }
@@ -1876,43 +1811,38 @@ mod catchup_reputation_tests {
         assert!(number > 4 * WINDOW as u64, "both epochs span several windows");
     }
 
-    /// A parent read back from storage never carries its stored scores: they are recomputed from
-    /// the stored rows. A parent of an earlier epoch, a missing parent, or a parent holding a set
-    /// that does not match the committee all start from fresh scores. The parent kept in memory is
-    /// used only when its digest is the parent hash, and a stored parent is found by number even
-    /// when the digest index lost its entry (#400).
+    /// Scores carry over only from a parent of the same epoch. A parent of an earlier epoch, a
+    /// missing parent, or a parent holding a set that does not match the committee all start from
+    /// fresh scores. The parent kept in memory is used only when its digest is the parent hash, and
+    /// a stored parent is found by number even when the digest index lost its entry (#400).
     #[test]
     fn catchup_scores_carry_over_only_from_a_matching_same_epoch_parent() {
         let fixture = CommitteeFixture::builder(MemDatabase::default).build();
-        // The epoch of the parent and of the same-epoch child, as catch-up only takes headers of
-        // its committee's epoch.
-        let committee = fixture.committee().advance_epoch_for_test(4);
+        let committee = fixture.committee();
         let window = CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS;
         let db = MemDatabase::default();
         let genesis = ConsensusHeader::default().digest();
-        let fresh = ReputationScores::new(&committee);
 
         // Rounds 10 and 12 of epochs 4 and 5 are all mid-window and not final with a 60 window.
-        // Row 1 is the chain's first block, so its recomputed scores are fresh, whatever it holds.
-        let mut stored = ReputationScores::new(&committee);
+        let mut carried = ReputationScores::new(&committee);
         for authority in committee.authorities() {
-            stored.add_score(&authority.id(), 7);
+            carried.add_score(&authority.id(), 7);
         }
-        let parent = save_row(&db, 1, genesis, subdag_at(4, 10, stored.clone()));
+        let parent = save_row(&db, 1, genesis, subdag_at(4, 10, carried.clone()));
 
         let same_epoch = subdag_at(4, 12, poisoned());
         let local = catchup_reputation_score(&db, &committee, None, parent, 2, &same_epoch, window);
-        assert_eq!(local, fresh, "same-epoch parent read back: its scores are recomputed");
+        assert_eq!(local, carried, "same-epoch parent: scores carry over");
 
         let next_epoch = subdag_at(5, 12, poisoned());
         let local = catchup_reputation_score(&db, &committee, None, parent, 2, &next_epoch, window);
-        assert_eq!(local, fresh, "earlier-epoch parent: fresh scores");
+        assert_eq!(local, ReputationScores::new(&committee), "earlier-epoch parent: fresh scores");
 
         // Row 1 is there but is not this parent.
         let missing = B256::repeat_byte(0xAB);
         let local =
             catchup_reputation_score(&db, &committee, None, missing, 2, &same_epoch, window);
-        assert_eq!(local, fresh, "missing parent: fresh scores");
+        assert_eq!(local, ReputationScores::new(&committee), "missing parent: fresh scores");
 
         // In memory, with no stored row: used when its digest is the parent hash.
         let mut other = ReputationScores::new(&committee);
@@ -1941,18 +1871,18 @@ mod catchup_reputation_tests {
             &same_epoch,
             window,
         );
-        assert_eq!(local, fresh, "other sub dag in memory: the stored parent is used");
+        assert_eq!(local, carried, "other sub dag in memory: the stored parent is used");
 
         // The digest index lost the parent's entry (#400): the row is still found by number.
         db.with_write_txn(|txn| txn.remove::<ConsensusBlockNumbersByDigest>(&parent))
             .expect("remove the index entry");
-        let found = canonical_parent(&db, &committee, window, parent, 2).map(|row| row.digest());
-        assert_eq!(found, Some(parent), "parent without an index entry: found by number");
+        let local = catchup_reputation_score(&db, &committee, None, parent, 2, &same_epoch, window);
+        assert_eq!(local, carried, "parent without an index entry: scores carry over");
 
         let poisoned_parent = save_row(&db, 2, parent, subdag_at(4, 12, poisoned()));
         let child = subdag_at(4, 14, poisoned());
         let local =
             catchup_reputation_score(&db, &committee, None, poisoned_parent, 3, &child, window);
-        assert_eq!(local, fresh, "mismatched parent: fresh scores");
+        assert_eq!(local, ReputationScores::new(&committee), "mismatched parent: fresh scores");
     }
 }

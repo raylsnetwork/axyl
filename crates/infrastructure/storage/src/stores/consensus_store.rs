@@ -72,17 +72,6 @@ pub trait ConsensusStore: Clone {
         window_end_only: bool,
     ) -> eyre::Result<Option<CommittedSubDag>>;
 
-    /// The canonical row `number` with its reputation scores recomputed from the stored rows, as
-    /// [`Self::read_sub_dag_with_local_scores`] recomputes them. `Ok(None)` when there is no row
-    /// `number` or it is not in `committee`'s epoch, and an error when its scores cannot be
-    /// recomputed.
-    fn read_row_with_local_scores(
-        &self,
-        committee: &Committee,
-        num_sub_dags_per_schedule: u32,
-        number: u64,
-    ) -> eyre::Result<Option<ConsensusHeader>>;
-
     /// Get a canonical ConsensusHeader by hash.
     fn get_canonical_consensus_by_hash(&self, hash: BlockHash) -> Option<ConsensusHeader>;
     /// Gets a ConsensusHeader by hash (canonical or cache).
@@ -179,6 +168,7 @@ impl<DB: Database> ConsensusStore for DB {
     ) -> eyre::Result<Option<CommittedSubDag>> {
         let epoch = committee.epoch();
         let window = num_sub_dags_per_schedule;
+        let max_rows = MAX_RECOMPUTE_WINDOWS * window as usize;
         self.with_read_txn(|txn| {
             let mut rows = txn.reverse_iter::<ConsensusBlocks>().map(|(_, row)| row);
 
@@ -199,28 +189,63 @@ impl<DB: Database> ConsensusStore for DB {
                     break row;
                 }
             };
-            // The rows below the target, newest first, continue the same walk.
-            let target = recompute_scores(committee, window, target, |_| Ok(rows.next()))?;
-            Ok(Some(target.sub_dag))
-        })
-    }
 
-    fn read_row_with_local_scores(
-        &self,
-        committee: &Committee,
-        num_sub_dags_per_schedule: u32,
-        number: u64,
-    ) -> eyre::Result<Option<ConsensusHeader>> {
-        self.with_read_txn(|txn| {
-            let Some(target) = txn.get::<ConsensusBlocks>(&number)? else { return Ok(None) };
-            if target.sub_dag.leader_epoch() != committee.epoch() {
-                return Ok(None);
-            }
-            let row_below = |newer: &ConsensusHeader| match newer.number.checked_sub(1) {
-                Some(below) => txn.get::<ConsensusBlocks>(&below),
-                None => Ok(None),
+            // Walk back to where `resolve` last restarted the scores. Every row on the way must be
+            // the parent of the one above it. `previous` is the sub dag `resolve` saw before the
+            // oldest kept row: only its leader is read there, since the scores restart.
+            let genesis_parent = ConsensusHeader::default().digest();
+            let mut kept = vec![target];
+            let previous = loop {
+                let newer = kept.last().expect("kept starts with the target");
+                if newer.parent_hash == genesis_parent {
+                    break None;
+                }
+                let Some(older) = rows.next() else {
+                    eyre::bail!("row {} is missing", newer.number.saturating_sub(1));
+                };
+                if older.number + 1 != newer.number || older.digest() != newer.parent_hash {
+                    eyre::bail!("row {} is not the parent of row {}", older.number, newer.number);
+                }
+                let older_epoch = older.sub_dag.leader_epoch();
+                if older_epoch < epoch {
+                    // `newer` is the epoch's first sub dag: no previous sub dag, as Bullshark
+                    // starts each epoch.
+                    break None;
+                }
+                if older_epoch > epoch {
+                    eyre::bail!("row {} is in epoch {older_epoch}, after {epoch}", older.number);
+                }
+                if ReputationScores::starts_window(newer.sub_dag.leader.nonce(), window) {
+                    break Some(older.sub_dag);
+                }
+                kept.push(older);
+                if kept.len() > max_rows {
+                    eyre::bail!("no window start in the {max_rows} rows below row {}", kept[0].number);
+                }
             };
-            recompute_scores(committee, num_sub_dags_per_schedule, target, row_below).map(Some)
+
+            let target_number = kept[0].number;
+            let mut previous = previous;
+            for row in kept.into_iter().rev() {
+                let mut sub_dag = row.sub_dag;
+                let local = ReputationScores::resolve(
+                    committee,
+                    previous.as_ref(),
+                    &sub_dag.certificates,
+                    sub_dag.leader.nonce(),
+                    window,
+                );
+                if row.number == target_number && sub_dag.reputation_score != local {
+                    warn!(
+                        target: "consensus::reputation",
+                        number = row.number,
+                        "stored reputation scores differ from the ones recomputed from the stored blocks, using the recomputed ones"
+                    );
+                }
+                sub_dag.reputation_score = local;
+                previous = Some(sub_dag);
+            }
+            Ok(previous)
         })
     }
 
@@ -252,84 +277,6 @@ impl<DB: Database> ConsensusStore for DB {
             .ok()
             .flatten()
             .or_else(|| self.get::<ConsensusBlocksCache>(&number).ok().flatten())
-    }
-}
-
-/// `target` with its reputation scores recomputed from the stored rows below it, which `row_below`
-/// returns one at a time for the row passed (the next stored row under it, or `None`).
-///
-/// Walks back to where [`ReputationScores::resolve`] last restarted the scores: a sub dag committed
-/// exactly at a window's start, the epoch's first sub dag or the chain's first one. Every row on
-/// the way must be the parent of the one above it. Then runs `resolve` forward over the rows'
-/// certificates and leaders, which the digest covers. Errors when a row is missing or does not
-/// link, a row is in a later epoch than `committee`, or no restart is found within
-/// `MAX_RECOMPUTE_WINDOWS` windows' worth of rows.
-fn recompute_scores(
-    committee: &Committee,
-    window: u32,
-    target: ConsensusHeader,
-    mut row_below: impl FnMut(&ConsensusHeader) -> eyre::Result<Option<ConsensusHeader>>,
-) -> eyre::Result<ConsensusHeader> {
-    let epoch = committee.epoch();
-    let max_rows = MAX_RECOMPUTE_WINDOWS * window as usize;
-    let genesis_parent = ConsensusHeader::default().digest();
-    // `previous` is the sub dag `resolve` saw before the oldest kept row: only its leader is read
-    // there, since the scores restart.
-    let mut kept = vec![target];
-    let previous = loop {
-        let newer = kept.last().expect("kept starts with the target");
-        if newer.parent_hash == genesis_parent {
-            break None;
-        }
-        let Some(older) = row_below(newer)? else {
-            eyre::bail!("row {} is missing", newer.number.saturating_sub(1));
-        };
-        if older.number + 1 != newer.number || older.digest() != newer.parent_hash {
-            eyre::bail!("row {} is not the parent of row {}", older.number, newer.number);
-        }
-        let older_epoch = older.sub_dag.leader_epoch();
-        if older_epoch < epoch {
-            // `newer` is the epoch's first sub dag: no previous sub dag, as Bullshark starts each
-            // epoch.
-            break None;
-        }
-        if older_epoch > epoch {
-            eyre::bail!("row {} is in epoch {older_epoch}, after {epoch}", older.number);
-        }
-        if ReputationScores::starts_window(newer.sub_dag.leader.nonce(), window) {
-            break Some(older.sub_dag);
-        }
-        kept.push(older);
-        if kept.len() > max_rows {
-            eyre::bail!("no window start in the {max_rows} rows below row {}", kept[0].number);
-        }
-    };
-
-    // Oldest first, the target last.
-    let mut rows = kept.into_iter().rev();
-    let mut previous = previous;
-    loop {
-        let mut row = rows.next().expect("kept ends with the target");
-        let local = ReputationScores::resolve(
-            committee,
-            previous.as_ref(),
-            &row.sub_dag.certificates,
-            row.sub_dag.leader.nonce(),
-            window,
-        );
-        let is_target = rows.len() == 0;
-        if is_target && row.sub_dag.reputation_score != local {
-            warn!(
-                target: "consensus::reputation",
-                number = row.number,
-                "stored reputation scores differ from the ones recomputed from the stored blocks, using the recomputed ones"
-            );
-        }
-        row.sub_dag.reputation_score = local;
-        if is_target {
-            return Ok(row);
-        }
-        previous = Some(row.sub_dag);
     }
 }
 
