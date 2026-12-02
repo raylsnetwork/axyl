@@ -150,16 +150,11 @@ impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
                 })
             }
             Commands::Keytool(command) => command.execute(datadir, passphrase),
-            // Same argument surface as `node` so the consensus DB opens with the node's own MDBX
-            // settings; the launcher clears the kad tables and returns without starting the node.
-            Commands::ClearKadRecords(node) => {
-                node.execute_maintenance(datadir, passphrase, |builder, _, rl_datadir, _| {
-                    rayls_middleware_orchestrator::clear_kad_records(
-                        rl_datadir,
-                        &builder.consensus_db_config,
-                    )
-                })
-            }
+            // Opens the consensus DB only: no node config, no execution DB, no schedule record.
+            Commands::ClearKadRecords(args) => rayls_middleware_orchestrator::clear_kad_records(
+                datadir,
+                &args.consensus_db.database_args(),
+            ),
             // Reads nothing from the datadir and touches no keys: pure serialization
             // of the built-in schedule.
             Commands::Schedule(command) => command.execute(),
@@ -211,14 +206,15 @@ pub enum Commands<Ext: clap::Args + fmt::Debug = NoArgs> {
 
     /// Empty the persisted kad record tables of a stopped node and exit.
     ///
-    /// Accepts the same arguments as `node` and needs no BLS passphrase. Drops every peer record
-    /// the node has learned; the next start dials the addresses from its configuration and
-    /// relearns the records from the network. Safe to run again. Use it when stored records
-    /// keep the node from reaching a peer: a record for a network key the peer has since rotated
-    /// away from outranks the configuration, and older binaries let a record with only an
-    /// undialable address (such as `/ip4/0.0.0.0`) hide the configured one and isolate the node.
+    /// Takes the datadir and the node's `--consensus-db.*` options, needs no BLS passphrase, and
+    /// opens nothing but the consensus DB. Drops every peer record the node has learned; the next
+    /// start dials the addresses from its configuration and relearns the records from the
+    /// network. Safe to run again. Use it when stored records keep the node from reaching a peer:
+    /// a record for a network key the peer has since rotated away from outranks the
+    /// configuration, and older binaries let a record with only an undialable address (such as
+    /// `/ip4/0.0.0.0`) hide the configured one and isolate the node.
     #[command(name = "clear-kad-records")]
-    ClearKadRecords(Box<node::NodeCommand<Ext>>),
+    ClearKadRecords(ClearKadRecordsArgs),
 
     /// Run a one-command local dev chain.
     ///
@@ -245,6 +241,15 @@ impl<Ext: clap::Args + fmt::Debug> Commands<Ext> {
         }
         !matches!(self, Commands::Schedule(_) | Commands::ClearKadRecords(_))
     }
+}
+
+/// Arguments for the `clear-kad-records` command: the consensus DB options `node` takes, so the
+/// database opens with the same MDBX settings. The datadir is the global `--datadir`.
+#[derive(Debug, clap::Args)]
+pub struct ClearKadRecordsArgs {
+    /// The consensus DB options, as given to `node`.
+    #[clap(flatten)]
+    pub consensus_db: crate::args::ConsensusDatabaseArgs,
 }
 
 /// Arguments for the `cold-migrate` command: the node surface plus migration-only options.

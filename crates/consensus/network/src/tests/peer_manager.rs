@@ -2217,14 +2217,15 @@ async fn test_configured_dnsaddr_only_when_record_has_nothing_dialable() {
     let unspecified: Multiaddr = "/ip4/0.0.0.0/udp/49101/quic-v1".parse().unwrap();
     let (bls, net) = configured_test_keys(11);
     let peer_id: PeerId = net.clone().into();
-    // the bare identity an outbound-only node publishes: names the peer, no way to reach it
+    // the bare identity an outbound-only node publishes: names the peer, no way to reach it, so it
+    // is neither dialable nor dialed
     let identity_only = Multiaddr::empty().with(Protocol::P2p(peer_id));
 
     for (record_addrs, expected) in [
         (vec![circuit.clone()], vec![circuit.clone()]),
         (vec![unspecified.clone()], vec![dnsaddr.clone()]),
         (vec![], vec![dnsaddr.clone()]),
-        (vec![identity_only.clone()], vec![identity_only.clone(), dnsaddr.clone()]),
+        (vec![identity_only.clone()], vec![dnsaddr.clone()]),
     ] {
         let mut peer_manager = create_test_peer_manager(None);
 

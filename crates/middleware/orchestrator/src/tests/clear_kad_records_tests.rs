@@ -62,3 +62,41 @@ fn missing_consensus_db_fails() {
     assert!(err.to_string().contains("no consensus DB"), "{err}");
     assert!(!datadir.consensus_db_path().exists(), "the clear must not create the DB");
 }
+
+/// The clear refuses while another live process holds the consensus-DB lock (a running node),
+/// and leaves the tables as they were: clearing under a live node would be undone by its
+/// in-memory tables at the next put.
+#[cfg(feature = "cold-storage")]
+#[test]
+fn refuses_while_a_live_node_holds_the_lock() {
+    let dir = tempdir().expect("temp dir");
+    let datadir = PathBuf::from(dir.path());
+    let config = MdbxConfig::default();
+    {
+        let db = open_db_with_consensus_config(datadir.consensus_db_path(), &config);
+        db.insert::<KadRecords>(&BlockHash::repeat_byte(1), &vec![1]).expect("insert");
+    }
+
+    // A lock held by this process does not count, so fabricate one held by another live
+    // process: the lockfile stores `pid\nstart_time`, and liveness matches both.
+    let own = std::process::id();
+    let system = sysinfo::System::new_all();
+    let Some((pid, start_time)) = system
+        .processes()
+        .iter()
+        .find(|(pid, _)| pid.as_u32() != own)
+        .map(|(pid, process)| (pid.as_u32(), process.start_time()))
+    else {
+        eprintln!("skipping: no other live process visible");
+        return;
+    };
+    let lock = datadir.consensus_db_path().join("lock");
+    std::fs::write(&lock, format!("{pid}\n{start_time}")).expect("write lock");
+
+    let err = clear_kad_records(datadir.clone(), &config).expect_err("a held lock must refuse");
+    assert!(err.to_string().contains("locked by another process"), "{err}");
+
+    std::fs::remove_file(&lock).expect("release lock");
+    let db = open_db_with_consensus_config(datadir.consensus_db_path(), &config);
+    assert_eq!(db.iter::<KadRecords>().count(), 1, "nothing is cleared when refused");
+}

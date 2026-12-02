@@ -1073,7 +1073,9 @@ impl PeerManager {
     /// Goes through the common path, so the rollback guard and the one-entry-per-peer-id rule
     /// apply: the entry binds the peer id but never overwrites a record learned from the peer.
     /// Its addresses are also kept in `configured_addrs`, where no record can displace them, and
-    /// dialed alongside the record's (see [`Self::dial_addrs`]).
+    /// dialed alongside the record's (see [`Self::dial_addrs`]). They replace what was configured
+    /// for the key before: the committee is re-added at every epoch boundary, so an address
+    /// changed in committee.yaml takes over then and the old one is not kept.
     pub(crate) fn add_configured_peer(&mut self, bls_key: BlsPublicKey, info: NetworkInfo) {
         self.configured_addrs.insert(bls_key, (info.pubkey.clone(), info.multiaddrs.clone()));
         self.add_known_peer_inner(bls_key, info, true);
@@ -1352,10 +1354,12 @@ impl PeerManager {
     }
 
     /// The addresses to dial for the `known_peers` entry `info` of `bls_key`: the entry's own,
-    /// then the configured ones for the same network key, without duplicates. Unspecified IPs
-    /// (`0.0.0.0`, `::`) are dropped: the transport refuses them locally, so they could only
-    /// fail. A configured `/dnsaddr` is added only when the entry has nothing dialable of its
-    /// own, which keeps a relay-reached member's dials on its record's circuits, as before.
+    /// then the configured ones for the same network key, without duplicates. Addresses that can
+    /// only fail are dropped: unspecified IPs (`0.0.0.0`, `::`), which the transport refuses
+    /// locally, and a bare `/p2p/<id>`, which names no transport. When nothing is left, the dial
+    /// goes out with no addresses and libp2p uses what kad knows for the peer. A configured
+    /// `/dnsaddr` is added only when the entry has nothing dialable of its own, which keeps a
+    /// relay-reached member's dials on its record's circuits, as before.
     ///
     /// The configured addresses are added only when the entry names the network key they were
     /// configured for. A newer entry naming another key is a rotation; the configured address
@@ -1372,17 +1376,15 @@ impl PeerManager {
             .unwrap_or_default();
         let mut addrs: Vec<Multiaddr> =
             Vec::with_capacity(info.multiaddrs.len() + configured.len());
+        let dialable =
+            |a: &Multiaddr| crate::types::has_transport(a) && !crate::types::is_unspecified_ip(a);
         // Any `/dnsaddr` in the list sends `DialBls` through a DNS lookup before it dials, so a
-        // configured one is merged only when the entry has nothing dialable of its own. A bare
-        // `/p2p/<id>` names no transport and counts as nothing dialable.
-        let entry_dialable = info
-            .multiaddrs
-            .iter()
-            .any(|a| crate::types::has_transport(a) && !crate::types::is_unspecified_ip(a));
+        // configured one is merged only when the entry has nothing dialable of its own.
+        let entry_dialable = info.multiaddrs.iter().any(dialable);
         let configured =
             configured.iter().filter(|a| !(entry_dialable && crate::types::is_dnsaddr(a)));
         for addr in info.multiaddrs.iter().chain(configured) {
-            if !crate::types::is_unspecified_ip(addr) && !addrs.contains(addr) {
+            if dialable(addr) && !addrs.contains(addr) {
                 addrs.push(addr.clone());
             }
         }
