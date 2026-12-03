@@ -169,9 +169,8 @@ where
             );
         }
 
-        // refresh gossipsub mesh for worker topics to ensure peers are grafted
-        // after restart/recovery (unsubscribe + subscribe forces gossipsub to
-        // re-announce the subscription to connected peers)
+        // subscribe to the txn topic for this epoch; this also sets who may publish there:
+        // anyone while transaction gossip is open, the committee once sender affinity is active
         let txn_topic = LibP2pConfig::worker_txn_topic();
         let txn_gossip_open = validator.txn_gossip_open();
         info!(

@@ -3518,3 +3518,52 @@ async fn test_restricted_txn_topic_ignores_oversized_gossip() -> eyre::Result<()
     );
     Ok(())
 }
+
+/// Once the transaction topic has a publisher list, a message within the cap is still ignored
+/// (not delivered, so not forwarded, and not penalized) when its publisher is off the list or has
+/// no binding, as for an observer that never registered. The size check alone would let a peer
+/// flood the topic with messages under the cap.
+#[tokio::test]
+async fn test_restricted_txn_topic_ignores_unlisted_publisher() -> eyre::Result<()> {
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let committee = peer1.config.committee_pub_keys();
+    let mut network = peer1.network;
+    let topic = TopicHash::from_raw(GOSSIP_TOPIC_TXN);
+    let in_cap = vec![0xCD_u8; network.config.max_gossip_message_size];
+    let message = |source: Option<PeerId>| GossipMessage {
+        source,
+        data: in_cap.clone(),
+        sequence_number: Some(1),
+        topic: topic.clone(),
+    };
+
+    // peer2 is bound (its record arrived over its own connection)
+    let peer2_bls = peer2.config.key_config().primary_public_key();
+    let peer2_net = peer2.config.primary_networkkey();
+    let peer2_id: PeerId = peer2_net.clone().into();
+    network.swarm.behaviour_mut().peer_manager.add_known_peer(
+        peer2_bls,
+        NetworkInfo { pubkey: peer2_net, multiaddrs: vec![], timestamp: now() },
+    );
+
+    // the subscription under sender affinity, with a committee peer2 is not part of
+    let without_peer2 = committee.iter().filter(|k| **k != peer2_bls).copied().collect();
+    network.authorized_publishers.insert(GOSSIP_TOPIC_TXN.into(), Some(without_peer2));
+    // INVARIANT: a restricted txn topic ignores an unlisted publisher within the cap.
+    assert_eq!(network.verify_gossip(&message(Some(peer2_id))), GossipAcceptance::Ignore);
+    assert_eq!(
+        network.verify_gossip(&message(Some(PeerId::random()))),
+        GossipAcceptance::Ignore,
+        "an unbound publisher is ignored"
+    );
+
+    // control: a listed publisher gets through
+    network.authorized_publishers.insert(GOSSIP_TOPIC_TXN.into(), Some(committee));
+    assert_eq!(network.verify_gossip(&message(Some(peer2_id))), GossipAcceptance::Accept);
+
+    // control: the open topic (before sender affinity) accepts any publisher
+    network.authorized_publishers.insert(GOSSIP_TOPIC_TXN.into(), None);
+    assert_eq!(network.verify_gossip(&message(Some(PeerId::random()))), GossipAcceptance::Accept);
+    Ok(())
+}

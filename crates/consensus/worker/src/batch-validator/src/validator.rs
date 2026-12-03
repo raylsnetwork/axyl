@@ -683,8 +683,8 @@ mod tests {
         assert_eq!(admitted.expect("gossiped transaction was not admitted"), Some(hash));
     }
 
-    /// Under sender affinity honest forwarders submit directly, so a gossiped transaction never
-    /// reaches the pool, even for this node's slot. The same transaction submitted directly does.
+    /// Under sender affinity honest forwarders submit directly, so a gossiped transaction message
+    /// is dropped before it is examined.
     #[serial]
     #[tokio::test]
     async fn submit_batch_if_mine_ignores_txn_gossip_under_sender_affinity() {
@@ -710,39 +710,26 @@ mod tests {
         .await
         .unwrap();
         let tx_pool = reth_env.init_txn_pool().unwrap();
-        let mut added = tx_pool.pending_transactions_listener();
         let validator = BatchValidator::new(
             reth_env,
-            Some(tx_pool.clone()),
+            Some(tx_pool),
             0,
             BaseFeeContainer::default(),
             0,
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
         );
-        let (hash, tx_bytes, slots) = owned_transfer(&validator, 4);
 
+        // INVARIANT: under sender affinity a gossip message is dropped before it is examined.
+        // PRE-FIX: a message too short to be a transaction is InvalidTransactionBytes. Admission
+        // runs on a spawned task, so the return value is the check: a pool lookup here
+        // would pass even without the gate.
         assert_matches!(
-            validator.submit_batch_if_mine(std::slice::from_ref(&tx_bytes), &slots),
+            validator.submit_batch_if_mine(
+                &[Bytes::from(vec![0u8; 4])],
+                &CommitteeSlots::all_live(4, 0)
+            ),
             Ok(())
         );
-        // the timeout only bounds the wait for an admission that must not come
-        let _ = tokio::time::timeout(Duration::from_secs(2), added.recv()).await;
-        // INVARIANT: under sender affinity gossip admits nothing.
-        // PRE-FIX: the owner recovers the sender and admits the transaction for its slot.
-        assert!(
-            tx_pool.get(&hash).is_none(),
-            "gossiped transaction was admitted under sender affinity"
-        );
-
-        // the message is not examined at all: before the fork this is InvalidTransactionBytes
-        assert_matches!(
-            validator.submit_batch_if_mine(&[Bytes::from(vec![0u8; 4])], &slots),
-            Ok(())
-        );
-
-        // control: the transaction itself is admissible
-        assert!(validator.submit_forwarded_txns(vec![tx_bytes]).await.is_empty());
-        assert!(tx_pool.get(&hash).is_some(), "directly submitted transaction was not admitted");
     }
 
     /// Return the next valid sealed batch
