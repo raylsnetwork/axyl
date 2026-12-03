@@ -108,7 +108,8 @@ up() {
             local profile
             profile=$(basename "$(dirname "$BIN")")
             [[ $profile != debug ]] || profile=dev
-            (cd "$ROOT" && cargo build -p rayls-network --bin rayls-network --profile "$profile")
+            # into the repo's own target/, where BIN points, whatever CARGO_TARGET_DIR says
+            (cd "$ROOT" && cargo build -p rayls-network --bin rayls-network --profile "$profile" --target-dir "$ROOT/target")
         fi
         [[ -x $BIN ]] || die "binary not found: $BIN"
         # a new file rather than overwriting in place: macOS kills a process whose binary changed under its
