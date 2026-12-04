@@ -136,8 +136,8 @@ impl WorkerNetworkHandle {
 
     /// Transaction bytes that fit in one [`Self::publish_txn`] under `max_gossip_message_size`.
     ///
-    /// Receivers enforce the cap on every topic except an open transaction topic, so a publisher
-    /// subtracts the encoding frame itself rather than discover the cap on the receiving side.
+    /// Peers reject an over-budget message outright, so a publisher subtracts the encoding frame
+    /// itself rather than discover the cap on the receiving side.
     pub fn txn_payload_budget(max_gossip_message_size: usize) -> usize {
         max_gossip_message_size.saturating_sub(*TXN_GOSSIP_OVERHEAD)
     }
@@ -157,24 +157,21 @@ impl WorkerNetworkHandle {
         Ok(())
     }
 
-    /// Subscribe to the transaction topic for this epoch.
+    /// Subscribe to the transaction topic while transaction gossip is `open` (before sender
+    /// affinity), and unsubscribe from it once it is closed.
     ///
-    /// While transaction gossip is `open` (before sender affinity) any publisher is accepted, as
-    /// an honest forwarder may publish from anywhere. Once it is closed no honest node publishes
-    /// there, so only the committee is listed and an oversized message is ignored whoever sent it.
-    /// The choice is made at epoch start, so a fork that activates mid-epoch closes the topic at
-    /// the next epoch.
-    pub async fn subscribe_txn_topic(
-        &self,
-        open: bool,
-        committee: HashSet<BlsPublicKey>,
-    ) -> NetworkResult<bool> {
+    /// Once sender affinity is active no honest node publishes on the topic, so this node leaves
+    /// it: peers stop sending it the topic's messages, and it validates and forwards none. The
+    /// choice is made at epoch start, so a node that crosses the fork mid-epoch leaves the topic
+    /// at the next epoch.
+    pub async fn sync_txn_topic(&self, open: bool) -> NetworkResult<()> {
         let topic = LibP2pConfig::worker_txn_topic();
         if open {
-            self.handle.subscribe(topic).await
+            self.handle.subscribe(topic).await?;
         } else {
-            self.handle.subscribe_with_publishers(topic, committee).await
+            self.handle.unsubscribe(topic).await?;
         }
+        Ok(())
     }
 
     /// Report a new batch to a peer.
@@ -743,30 +740,33 @@ mod tests {
         );
     }
 
-    /// While transaction gossip is open the transaction topic takes any publisher; once it is
-    /// closed only the committee is listed.
+    /// While transaction gossip is open the worker subscribes to the transaction topic with no
+    /// publisher list; once it is closed the worker unsubscribes instead.
     #[tokio::test]
-    async fn subscribe_txn_topic_lists_the_committee_once_closed() {
+    async fn sync_txn_topic_unsubscribes_once_closed() {
         let (tx, mut commands) = tokio::sync::mpsc::channel::<NetworkCommand<Req, Res>>(4);
         let task_manager = TaskManager::default();
         let handle =
             WorkerNetworkHandle::new(NetworkHandle::new(tx), task_manager.get_spawner(), 1024);
-        let committee = HashSet::from([BlsPublicKey::default()]);
 
-        for (open, expected) in [(true, None), (false, Some(committee.clone()))] {
-            let subscribe = handle.subscribe_txn_topic(open, committee.clone());
+        for open in [true, false] {
+            let sync = handle.sync_txn_topic(open);
             let answer = async {
-                let Some(NetworkCommand::Subscribe { topic, publishers, reply }) =
-                    commands.recv().await
-                else {
-                    panic!("expected a subscribe command");
-                };
-                assert_eq!(topic, LibP2pConfig::worker_txn_topic());
-                assert_eq!(publishers, expected, "open={open}");
-                reply.send(Ok(true)).expect("reply sent");
+                match commands.recv().await.expect("a command") {
+                    NetworkCommand::Subscribe { topic, publishers, reply } if open => {
+                        assert_eq!(topic, LibP2pConfig::worker_txn_topic());
+                        assert_eq!(publishers, None);
+                        reply.send(Ok(true)).expect("reply sent");
+                    }
+                    NetworkCommand::Unsubscribe { topic, reply } if !open => {
+                        assert_eq!(topic, LibP2pConfig::worker_txn_topic());
+                        reply.send(true).expect("reply sent");
+                    }
+                    _ => panic!("wrong command for open={open}"),
+                }
             };
-            let (subscribed, ()) = tokio::join!(subscribe, answer);
-            assert!(subscribed.expect("subscribed"));
+            let (synced, ()) = tokio::join!(sync, answer);
+            synced.expect("synced");
         }
     }
 }

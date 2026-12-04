@@ -169,17 +169,17 @@ where
             );
         }
 
-        // subscribe to the txn topic for this epoch; this also sets who may publish there:
-        // anyone while transaction gossip is open, the committee once sender affinity is active
+        // subscribe to the txn topic while transaction gossip is open; once sender affinity is
+        // active nobody honest publishes there, so leave it
         let txn_topic = LibP2pConfig::worker_txn_topic();
         let txn_gossip_open = validator.txn_gossip_open();
         info!(
             target: "epoch-manager::gossipsub",
             ?txn_topic,
             txn_gossip_open,
-            "subscribing to worker txn topic"
+            "syncing worker txn topic subscription"
         );
-        network_handle.subscribe_txn_topic(txn_gossip_open, committee_keys.clone()).await?;
+        network_handle.sync_txn_topic(txn_gossip_open).await?;
 
         // Get gossip from committee members about batches.
         // Useful for non-CVVs to prefetch and harmless for CVVs.

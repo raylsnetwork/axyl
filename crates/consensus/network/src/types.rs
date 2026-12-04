@@ -562,6 +562,13 @@ where
         /// The reply to caller.
         reply: oneshot::Sender<Result<bool, SubscriptionError>>,
     },
+    /// Unsubscribe from a topic.
+    Unsubscribe {
+        /// The topic to unsubscribe from.
+        topic: String,
+        /// The reply to caller: whether this node was subscribed.
+        reply: oneshot::Sender<bool>,
+    },
     /// Publish a message to topic subscribers.
     Publish {
         /// The topic to publish the message on.
@@ -778,6 +785,17 @@ where
         let res = already_subscribed.await?;
         debug!(target: "network", already_subscribed=?res, with_publishers=has_publishers, "Subscribe");
         res.map_err(Into::into)
+    }
+
+    /// Unsubscribe from a topic and forget its publisher list. Peers stop sending this node the
+    /// topic's messages, and any that still arrive are dropped without being validated or
+    /// forwarded.
+    ///
+    /// Returns whether this node was subscribed.
+    pub async fn unsubscribe(&self, topic: String) -> NetworkResult<bool> {
+        let (reply, was_subscribed) = oneshot::channel();
+        self.sender.send(NetworkCommand::Unsubscribe { topic, reply }).await?;
+        Ok(was_subscribed.await?)
     }
 
     /// Publish a message on a certain topic.

@@ -3464,12 +3464,11 @@ async fn test_open_txn_topic_accepts_oversized_gossip_from_any_publisher() -> ey
     Ok(())
 }
 
-/// Once the transaction topic has a publisher list (under sender affinity) no honest node
-/// publishes there, so an oversized message is ignored even from a listed publisher: it is not
-/// delivered, so not forwarded, and its author is not penalized. A message within the cap still
-/// gets through.
+/// Once a node unsubscribes from the transaction topic (under sender affinity) nothing published
+/// there reaches it, whatever the size or the publisher, and the publisher is not penalized. The
+/// same message was delivered while the node was subscribed.
 #[tokio::test]
-async fn test_restricted_txn_topic_ignores_oversized_gossip() -> eyre::Result<()> {
+async fn test_unsubscribed_txn_topic_delivers_nothing() -> eyre::Result<()> {
     let TestTypes { peer1, peer2, .. } =
         create_test_types::<TestWorkerRequest, TestWorkerResponse>();
     let NetworkPeer { config: config_1, network_handle: publisher, network, .. } = peer1;
@@ -3491,79 +3490,41 @@ async fn test_restricted_txn_topic_ignores_oversized_gossip() -> eyre::Result<()
     let publisher_id: PeerId = publisher_net.clone().into();
     receiver.add_explicit_peer(publisher_bls, publisher_net, config_1.primary_address()).await?;
 
-    // the subscription under sender affinity: the committee, which includes the publisher
-    receiver
-        .subscribe_with_publishers(GOSSIP_TOPIC_TXN.into(), config_1.committee_pub_keys())
-        .await?;
+    // control: while subscribed (before sender affinity) the message is delivered
+    assert!(receiver.subscribe(GOSSIP_TOPIC_TXN.into()).await?);
+    // a second topic that stays subscribed, to show the connection still carries gossip
+    receiver.subscribe_with_publishers(TEST_TOPIC.into(), config_1.committee_pub_keys()).await?;
     receiver.dial_by_bls(publisher_bls).await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
-
     let score_before = receiver.peer_score(publisher_id).await?.expect("tracked");
 
     let max_gossip = config_2.network_config().libp2p_config().max_gossip_message_size;
-    publisher.publish(GOSSIP_TOPIC_TXN.into(), vec![0xAB_u8; 2 * 1024 * 1024 - 1024]).await?;
-    // published after the oversized message on the same connection, so it is delivered first only
-    // if the oversized one was ignored; exactly the cap is still within it
-    let within_cap = vec![0xCD_u8; max_gossip];
-    publisher.publish(GOSSIP_TOPIC_TXN.into(), within_cap.clone()).await?;
-
+    let in_cap = vec![0xCD_u8; max_gossip];
+    publisher.publish(GOSSIP_TOPIC_TXN.into(), in_cap.clone()).await?;
     let event = timeout(Duration::from_secs(5), receiver_events.recv()).await?.expect("event");
-    let NetworkEvent::Gossip(msg, source) = event else { panic!("unexpected event") };
-    assert_eq!(msg.data.len(), within_cap.len(), "oversized txn gossip was delivered");
-    assert_eq!(source, publisher_bls);
+    let NetworkEvent::Gossip(msg, _) = event else { panic!("unexpected event") };
+    assert_eq!(msg.topic, TopicHash::from_raw(GOSSIP_TOPIC_TXN));
+
+    // the node leaves the topic; a second unsubscribe reports it was already gone
+    assert!(receiver.unsubscribe(GOSSIP_TOPIC_TXN.into()).await?);
+    assert!(!receiver.unsubscribe(GOSSIP_TOPIC_TXN.into()).await?);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // INVARIANT: nothing on the txn topic is delivered after the unsubscribe. The publisher may
+    // fail to publish at all, since no peer is subscribed any more.
+    let _ = publisher.publish(GOSSIP_TOPIC_TXN.into(), vec![0xAB_u8; 2 * 1024 * 1024 - 1024]).await;
+    let _ = publisher.publish(GOSSIP_TOPIC_TXN.into(), in_cap).await;
+    // published last on the same connection, so it arrives after anything the txn topic let in
+    let marker = vec![0xEF_u8; 32];
+    publisher.publish(TEST_TOPIC.into(), marker.clone()).await?;
+    let event = timeout(Duration::from_secs(5), receiver_events.recv()).await?.expect("event");
+    let NetworkEvent::Gossip(msg, _) = event else { panic!("unexpected event") };
+    assert_eq!(msg.topic, TopicHash::from_raw(TEST_TOPIC), "txn gossip was delivered");
+    assert_eq!(msg.data, marker);
     assert_eq!(
         receiver.peer_score(publisher_id).await?,
         Some(score_before),
-        "ignored oversized txn gossip was penalized"
+        "publishing on a topic the node left was penalized"
     );
-    Ok(())
-}
-
-/// Once the transaction topic has a publisher list, a message within the cap is still ignored
-/// (not delivered, so not forwarded, and not penalized) when its publisher is off the list or has
-/// no binding, as for an observer that never registered. The size check alone would let a peer
-/// flood the topic with messages under the cap.
-#[tokio::test]
-async fn test_restricted_txn_topic_ignores_unlisted_publisher() -> eyre::Result<()> {
-    let TestTypes { peer1, peer2, .. } =
-        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
-    let committee = peer1.config.committee_pub_keys();
-    let mut network = peer1.network;
-    let topic = TopicHash::from_raw(GOSSIP_TOPIC_TXN);
-    let in_cap = vec![0xCD_u8; network.config.max_gossip_message_size];
-    let message = |source: Option<PeerId>| GossipMessage {
-        source,
-        data: in_cap.clone(),
-        sequence_number: Some(1),
-        topic: topic.clone(),
-    };
-
-    // peer2 is bound (its record arrived over its own connection)
-    let peer2_bls = peer2.config.key_config().primary_public_key();
-    let peer2_net = peer2.config.primary_networkkey();
-    let peer2_id: PeerId = peer2_net.clone().into();
-    network.swarm.behaviour_mut().peer_manager.add_known_peer(
-        peer2_bls,
-        NetworkInfo { pubkey: peer2_net, multiaddrs: vec![], timestamp: now() },
-    );
-
-    // the subscription under sender affinity, with a committee peer2 is not part of
-    let without_peer2 = committee.iter().filter(|k| **k != peer2_bls).copied().collect();
-    network.authorized_publishers.insert(GOSSIP_TOPIC_TXN.into(), Some(without_peer2));
-    // INVARIANT: a restricted txn topic ignores an unlisted publisher within the cap.
-    assert_eq!(network.verify_gossip(&message(Some(peer2_id))), GossipAcceptance::Ignore);
-    assert_eq!(
-        network.verify_gossip(&message(Some(PeerId::random()))),
-        GossipAcceptance::Ignore,
-        "an unbound publisher is ignored"
-    );
-
-    // control: a listed publisher gets through
-    network.authorized_publishers.insert(GOSSIP_TOPIC_TXN.into(), Some(committee));
-    assert_eq!(network.verify_gossip(&message(Some(peer2_id))), GossipAcceptance::Accept);
-
-    // control: the open topic (before sender affinity) accepts any publisher
-    network.authorized_publishers.insert(GOSSIP_TOPIC_TXN.into(), None);
-    assert_eq!(network.verify_gossip(&message(Some(PeerId::random()))), GossipAcceptance::Accept);
     Ok(())
 }
