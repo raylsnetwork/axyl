@@ -1935,7 +1935,8 @@ async fn gas_of_blocks_with_double_balance_read(
 /// a warm access (100 gas). After a skipped transaction it is charged as cold again (2,600 gas),
 /// so the same call costs 2,500 gas more. The cause: `RaylsEvm::transact_raw` reset the revm
 /// journal only after a transaction that succeeds, so after a failed one the journal's
-/// transaction id is 1, while revm 34 gives an account that does not exist the id 0.
+/// transaction id is 1, while revm 34 gives an account that does not exist the id of the first
+/// such load in the process, normally 0.
 ///
 /// This is the behaviour every block before the fork was built with, so it must stay.
 #[tokio::test]
