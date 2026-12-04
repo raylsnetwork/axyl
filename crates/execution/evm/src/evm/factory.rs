@@ -294,6 +294,13 @@ impl RaylsEvmFactory {
         })
     }
 
+    /// Whether the `JournalResetAfterFailedTx` fork is active at the block of `input`.
+    fn reset_journal_after_failed_tx(&self, input: &EvmEnv) -> bool {
+        self.chain_spec.is_journal_reset_after_failed_tx_active_at_block(
+            input.block_env.number.saturating_to(),
+        )
+    }
+
     /// Create a PrecompilesMap with the Native ERC-20 precompile registered.
     fn precompiles(&self, spec_id: SpecId) -> PrecompilesMap {
         let mut precompiles_map =
@@ -347,6 +354,7 @@ impl RaylsEvmFactory {
 
         // Use the trait method with composite inspector
         let spec_id = input.cfg_env.spec;
+        let reset_journal_after_failed_tx = self.reset_journal_after_failed_tx(&input);
         RaylsEvm {
             inner: Context::mainnet()
                 .with_block(input.block_env)
@@ -355,6 +363,7 @@ impl RaylsEvmFactory {
                 .build_mainnet_with_inspector(composite)
                 .with_precompiles(self.precompiles(spec_id)),
             inspect: true,
+            reset_journal_after_failed_tx,
         }
     }
 
@@ -385,6 +394,7 @@ impl EvmFactory for RaylsEvmFactory {
 
     fn create_evm<DB: Database>(&self, db: DB, input: EvmEnv) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
+        let reset_journal_after_failed_tx = self.reset_journal_after_failed_tx(&input);
         RaylsEvm {
             inner: Context::mainnet()
                 .with_block(input.block_env)
@@ -393,6 +403,7 @@ impl EvmFactory for RaylsEvmFactory {
                 .build_mainnet_with_inspector(NoOpInspector)
                 .with_precompiles(self.precompiles(spec_id)),
             inspect: false,
+            reset_journal_after_failed_tx,
         }
     }
 
@@ -403,6 +414,7 @@ impl EvmFactory for RaylsEvmFactory {
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
+        let reset_journal_after_failed_tx = self.reset_journal_after_failed_tx(&input);
         RaylsEvm {
             inner: Context::mainnet()
                 .with_block(input.block_env)
@@ -411,6 +423,7 @@ impl EvmFactory for RaylsEvmFactory {
                 .build_mainnet_with_inspector(inspector)
                 .with_precompiles(self.precompiles(spec_id)),
             inspect: true,
+            reset_journal_after_failed_tx,
         }
     }
 }

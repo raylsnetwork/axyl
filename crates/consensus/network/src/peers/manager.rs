@@ -4,7 +4,9 @@ use super::{
     all_peers::AllPeers,
     cache::BannedPeerCache,
     status::{DisconnectReason, NewConnectionStatus},
-    types::{ConnectionDirection, ConnectionType, DialRequest, PeerAction},
+    types::{
+        ConnectionDirection, ConnectionLimitExceeded, ConnectionType, DialRequest, PeerAction,
+    },
     PeerEvent, PeerExchangeMap, Penalty,
 };
 use crate::{
@@ -16,7 +18,7 @@ use crate::{
 use libp2p::{kad::PeerInfo, multiaddr::Protocol, Multiaddr, PeerId};
 use rand::seq::{IteratorRandom as _, SliceRandom as _};
 use rayls_infrastructure_config::PeerConfig;
-use rayls_infrastructure_types::{now, BlsPublicKey};
+use rayls_infrastructure_types::{now, BlsPublicKey, NetworkPublicKey};
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     net::IpAddr,
@@ -71,6 +73,17 @@ pub(crate) struct PeerManager {
     /// list
     known_peers_time_added: HashMap<BlsPublicKey, u64>,
 
+    /// The addresses this node's own configuration gives for an authority (committee.yaml
+    /// bootstrap entries, trusted and explicit peers), with the network key they were given for.
+    ///
+    /// Kept apart from `known_peers` because neither source may replace the other there: a
+    /// peer's signed record is newer than any configured entry and must win (the peer moved, the
+    /// file is stale), yet the record may carry addresses this node cannot dial (an unspecified
+    /// listen address published by mistake), and then the configured address is the only way
+    /// back in. So the dial view merges both (see [`Self::dial_addrs`]). Bounded by the
+    /// configuration, never evicted.
+    configured_addrs: HashMap<BlsPublicKey, (NetworkPublicKey, Vec<Multiaddr>)>,
+
     /// PeerId -> BlsPublicKey for know peers.
     known_peerids: HashMap<PeerId, BlsPublicKey>,
     /// Every registered validator: the committee, the lookahead, and each key the registry
@@ -83,6 +96,11 @@ pub(crate) struct PeerManager {
     /// its connection alone: an owner-delivered record binds its peer id, holds one
     /// `known_peers` entry per peer id until replaced or evicted, and is never persisted.
     registered_validators: HashSet<BlsPublicKey>,
+    /// PeerId -> BlsPublicKey for registered validators, taken from the record this node holds
+    /// for each one, whoever delivered it. Used to attribute gossip only, never requests, and a
+    /// penalty is never resolved to the peer id a record names: see
+    /// [`Self::gossip_publisher_bls`]. Rebuilt by [`Self::rebuild_registered_record_peerids`].
+    registered_record_peerids: HashMap<PeerId, BlsPublicKey>,
     /// A queue of events that the `PeerManager` is waiting to produce.
     events: VecDeque<PeerEvent>,
     /// A queue of peers to dial.
@@ -143,6 +161,9 @@ pub(crate) struct PeerManager {
     /// circuit does, and it must be classified and kept out of kad in that window. Nothing else
     /// is granted, and an entry that never turns into a circuit expires on the heartbeat.
     pending_relay_hops: HashMap<PeerId, u64>,
+    /// Established connections per peer, as the swarm counts them on every opened and closed
+    /// connection. A peer is removed when its last connection closes.
+    established_connections: HashMap<PeerId, usize>,
     /// This node's own peer id.
     ///
     /// Used to skip self when re-dialing missing committee members (this node appears in its own
@@ -171,8 +192,10 @@ impl PeerManager {
             peers,
             known_peers: Default::default(),
             known_peers_time_added: Default::default(),
+            configured_addrs: Default::default(),
             known_peerids: Default::default(),
             registered_validators: Default::default(),
+            registered_record_peerids: Default::default(),
             events: Default::default(),
             dial_requests: Default::default(),
             isolation_streak: 0,
@@ -182,6 +205,7 @@ impl PeerManager {
             configured_relays: Default::default(),
             relay_circuits: Default::default(),
             pending_relay_hops: Default::default(),
+            established_connections: Default::default(),
             local_peer_id,
         }
     }
@@ -204,11 +228,8 @@ impl PeerManager {
         if self.temporarily_banned.remove(&peer_id) {
             warn!(target: "peer-manager", ?peer_id, "removed trusted peer from temporarily banned list");
         }
-        // Through the common path, so the rollback guard and the one-entry-per-peer-id rule
-        // apply to configured peers too: a trusted entry (timestamp 0) binds the peer id but
-        // never overwrites addresses learned from the peer's own record.
         debug!(target: "peer-manager", ?peer_id, "Inserting trusted peer into known_peers");
-        self.add_known_peer_inner(bls_key, info, true);
+        self.add_configured_peer(bls_key, info);
 
         debug!(target: "peer-manager", ?peer_id, "Dialing trusted peer");
         self.dial_peer(peer_id, multiaddr, Some(reply));
@@ -926,6 +947,48 @@ impl PeerManager {
             || self.peers.get_peer(peer_id).map(|p| p.is_trusted()).unwrap_or_default()
     }
 
+    /// Record the swarm's count of established connections to `peer_id`.
+    ///
+    /// Set from the swarm's own numbers rather than counted up and down, so the map cannot
+    /// drift, and a peer with no connection left holds no entry.
+    pub(super) fn set_established_connections(&mut self, peer_id: PeerId, established: usize) {
+        if established == 0 {
+            self.established_connections.remove(&peer_id);
+        } else {
+            self.established_connections.insert(peer_id, established);
+        }
+    }
+
+    /// Refuse one more connection from `peer_id` if it already holds its share.
+    ///
+    /// The share counts connections in both directions, this node's dials included; only the
+    /// inbound check calls this, so outbound connections are counted but never refused.
+    ///
+    /// Validators and trusted peers get the larger share, so the committee is never refused for
+    /// a reconnect race. Relays do not: a relay never dials this node (this node opens the
+    /// reservation, and circuits run inside it and count under the peer behind them), while any
+    /// peer can make an unbound id look like a hop by getting this node to dial a circuit address
+    /// through it. Every connection can hold up to the QUIC send window of answers the peer has
+    /// not acknowledged, so the share bounds what one peer can pin.
+    pub(super) fn check_connection_limit(
+        &self,
+        peer_id: &PeerId,
+    ) -> Result<(), ConnectionLimitExceeded> {
+        let important = self.peer_is_important(peer_id);
+        let limit = if important {
+            self.config.max_connections_per_important_peer
+        } else {
+            self.config.max_connections_per_peer
+        }
+        .get();
+        let established = self.established_connections.get(peer_id).copied().unwrap_or_default();
+        if established < limit {
+            Ok(())
+        } else {
+            Err(ConnectionLimitExceeded { important, limit })
+        }
+    }
+
     /// Whether `bls_key` is a registered validator (see [`Self::registered_validators`]).
     pub(crate) fn is_registered(&self, bls_key: &BlsPublicKey) -> bool {
         self.registered_validators.contains(bls_key)
@@ -935,6 +998,71 @@ impl PeerManager {
     /// use it directly.
     pub(crate) fn set_registered_validators(&mut self, registered: HashSet<BlsPublicKey>) {
         self.registered_validators = registered;
+        self.rebuild_registered_record_peerids();
+    }
+
+    /// The BLS key a gossip message's original publisher is attributed to.
+    ///
+    /// The binding from the publisher's own connection first ([`Self::peer_to_bls`]). Failing
+    /// that, a registered validator whose record names this peer id. Gossip reaches a node over
+    /// any mesh path, so its publisher is often not connected here; without this fallback, a node
+    /// with no direct link to a committee member ignores all of that member's gossip, however
+    /// many honest peers relay it.
+    ///
+    /// Why this is safe when binding from a third-party record is not: it covers registered keys
+    /// only. The re-mapping attack needs a record signed under the attacker's own key that names
+    /// a validator's network key, and an observer's key is not registered. A registered key's
+    /// record is that validator's own claim. If the network key it names is the validator's own,
+    /// the attribution is right; if nobody holds that key, nothing is ever published from it. If
+    /// it names another validator's network key, that is the re-mapping attack from a registered
+    /// key: a peer id named by two registered keys is attributed to neither, and a direct binding
+    /// always wins. A penalty for a message attributed this way is charged to the attributed key
+    /// and resolved through [`Self::bound_auth_to_peer`], which reads direct bindings only: it
+    /// lands on that key's own connection, never on the peer id the record names. So the victim
+    /// loses only what it loses without the fallback: while the liar's claim is the only one this
+    /// node holds, the victim's gossip is attributed to the liar, and whatever checks its author
+    /// rejects it as a mismatch charged to the liar; once both records are held, it is ignored.
+    /// Nothing can be published as the victim either way.
+    pub(crate) fn gossip_publisher_bls(&self, peer_id: &PeerId) -> Option<BlsPublicKey> {
+        self.peer_to_bls(peer_id).or_else(|| self.registered_record_peerids.get(peer_id).copied())
+    }
+
+    /// Rebuild [`Self::registered_record_peerids`] from the `known_peers` entries of registered
+    /// validators. Every such entry is this node's configuration or a record whose BLS signature
+    /// was verified against the key it is stored under. A peer id named by more than one key is
+    /// left out. A direct binding of the same peer id to another key is not checked here: it wins
+    /// at lookup, in [`Self::gossip_publisher_bls`].
+    ///
+    /// Called when the registered set changes and when a registered key's entry changes. The set
+    /// is bounded by governance and stake, so a full rebuild is cheap.
+    fn rebuild_registered_record_peerids(&mut self) {
+        let mut claims: HashMap<PeerId, Option<BlsPublicKey>> = HashMap::new();
+        for bls_key in &self.registered_validators {
+            let Some(info) = self.known_peers.get(bls_key) else { continue };
+            let peer_id: PeerId = info.pubkey.clone().into();
+            claims
+                .entry(peer_id)
+                .and_modify(|claim| {
+                    // warn, not debug: a misconfiguration or a re-mapping attempt by a
+                    // registered key, and rebuilds are too rare for it to flood the log. Logged
+                    // once per contested peer id, for its first two claimants.
+                    if let Some(first) = claim.take() {
+                        warn!(
+                            target: "peer-manager",
+                            ?peer_id,
+                            ?first,
+                            second = ?bls_key,
+                            "two registered validators' records name the same network key; \
+                             attributing its gossip to neither",
+                        );
+                    }
+                })
+                .or_insert(Some(*bls_key));
+        }
+        self.registered_record_peerids = claims
+            .into_iter()
+            .filter_map(|(peer_id, claim)| claim.map(|bls_key| (peer_id, bls_key)))
+            .collect();
     }
 
     /// Update the committee and the registered-validator set for the new epoch.
@@ -987,6 +1115,20 @@ impl PeerManager {
         }
     }
 
+    /// Add a peer from this node's own configuration: a committee.yaml bootstrap entry, a trusted
+    /// or an explicit peer. `info` carries timestamp 0.
+    ///
+    /// Goes through the common path, so the rollback guard and the one-entry-per-peer-id rule
+    /// apply: the entry binds the peer id but never overwrites a record learned from the peer.
+    /// Its addresses are also kept in `configured_addrs`, where no record can displace them, and
+    /// dialed alongside the record's (see [`Self::dial_addrs`]). They replace what was configured
+    /// for the key before: the committee is re-added at every epoch boundary, so an address
+    /// changed in committee.yaml takes over then and the old one is not kept.
+    pub(crate) fn add_configured_peer(&mut self, bls_key: BlsPublicKey, info: NetworkInfo) {
+        self.configured_addrs.insert(bls_key, (info.pubkey.clone(), info.multiaddrs.clone()));
+        self.add_known_peer_inner(bls_key, info, true);
+    }
+
     /// Add a known peer and bind its peer id to `bls_key` for attributing inbound traffic.
     ///
     /// Only for information whose author is proven to own the network key in `info`: this node's
@@ -1005,7 +1147,9 @@ impl PeerManager {
     ///
     /// For records learned through third parties (see [`Self::add_known_peer`]). The addresses
     /// are dial hints: this node can dial the authority and, once connected, the peer pushes its
-    /// own record over the authenticated connection, which is when the binding is made.
+    /// own record over the authenticated connection, which is when the binding is made. For a
+    /// registered key the record also attributes gossip, never requests or penalties (see
+    /// [`Self::gossip_publisher_bls`]).
     pub(crate) fn add_known_peer_addrs(&mut self, bls_key: BlsPublicKey, info: NetworkInfo) {
         self.add_known_peer_inner(bls_key, info, false);
     }
@@ -1047,7 +1191,9 @@ impl PeerManager {
         // A third-party record naming a network key this node already tracks under another BLS
         // key must not touch that peer's entry: `upsert_peer` would relabel the entry with the
         // record's BLS key and append the record's addresses to it, and the unban below would act
-        // on the named peer. The record stays a dial hint for its own BLS key, nothing more.
+        // on the named peer. The record stays a dial hint for its own BLS key and, when that key
+        // is registered, a gossip-attribution claim (contested if another registered key names
+        // the same network key, see `gossip_publisher_bls`), nothing more.
         let relabels_tracked_peer = !bind
             && self
                 .peers
@@ -1077,10 +1223,16 @@ impl PeerManager {
             }
         }
 
-        self.known_peers.insert(bls_key, info.clone());
+        let previous = self.known_peers.insert(bls_key, info.clone());
         self.known_peers_time_added.insert(bls_key, now());
         if bind {
             self.bind_peer_id(peer_id, bls_key);
+        }
+        // the record map depends only on which network key a registered key names, so a re-push
+        // of an unchanged record (every connect, every replication round) leaves it as it is
+        let names_new_key = previous.is_none_or(|previous| previous.pubkey != info.pubkey);
+        if names_new_key && self.is_registered(&bls_key) {
+            self.rebuild_registered_record_peerids();
         }
 
         // The circuit addresses in `info` are dial hints for reaching this peer, nothing more.
@@ -1117,9 +1269,11 @@ impl PeerManager {
         self.known_peers.get(bls_key).map(|info| info.timestamp)
     }
 
-    /// Snapshot the dial targets in `known_peers` as `(peer_id, multiaddr)` pairs (one per
-    /// advertised address). Used to expose what this node will redial -- including peers it has
-    /// not connected to -- for the `advertised_peer_addr_*` metric.
+    /// Snapshot the addresses in `known_peers` as `(peer_id, multiaddr)` pairs (one per
+    /// advertised address), for the `advertised_peer_addr_*` metric: what each peer's record
+    /// claims, including peers this node has not connected to. The raw record, not the dial list
+    /// ([`Self::dial_addrs`]): an undialable address a peer publishes (such as `0.0.0.0`) must stay
+    /// visible here, and the configured addresses merged into the dial list are not advertised.
     ///
     /// This node is in its own committee, so `known_peers` contains itself; skip it (as `redial`
     /// does) so the node's own address is not reported as a dial target -- otherwise it would show
@@ -1239,12 +1393,50 @@ impl PeerManager {
     /// Good for dialing: a wrong claim costs a failed handshake. Not good for anything that acts
     /// on the peer id, such as a penalty; use [`Self::bound_auth_to_peer`] for that.
     pub(crate) fn auth_to_peer(&self, bls_key: BlsPublicKey) -> Option<(PeerId, Vec<Multiaddr>)> {
-        if let Some(NetworkInfo { pubkey, multiaddrs, .. }) = self.known_peers.get(&bls_key) {
-            Some((pubkey.clone().into(), multiaddrs.clone()))
+        if let Some(info) = self.known_peers.get(&bls_key) {
+            Some((info.pubkey.clone().into(), self.dial_addrs(&bls_key, info)))
         } else {
             debug!(target: "peer-manager", ?bls_key, "unknown peer for bls key");
             None
         }
+    }
+
+    /// The addresses to dial for the `known_peers` entry `info` of `bls_key`: the entry's own,
+    /// then the configured ones for the same network key, without duplicates. Addresses that can
+    /// only fail are dropped: unspecified IPs (`0.0.0.0`, `::`), which the transport refuses
+    /// locally, and a bare `/p2p/<id>`, which names no transport. When nothing is left, the dial
+    /// fails at once with `NoAddresses`, as dialing one of those addresses would have: the dial
+    /// passes its addresses explicitly, so libp2p does not add any a behaviour knows. A
+    /// configured `/dnsaddr` is added only when the entry has nothing dialable of its own, which
+    /// keeps a relay-reached member's dials on its record's circuits, as before.
+    ///
+    /// The configured addresses are added only when the entry names the network key they were
+    /// configured for. A newer entry naming another key is a rotation; the configured address
+    /// belongs to the old identity, and a dial to it would fail the handshake. The reverse also
+    /// holds: a stored record for the old key outranks a configuration already updated to the new
+    /// one, and the old identity is dialed until the peer's new record arrives. Which side is stale
+    /// cannot be told from here; `rayls clear-kad-records` drops the stored side.
+    fn dial_addrs(&self, bls_key: &BlsPublicKey, info: &NetworkInfo) -> Vec<Multiaddr> {
+        let configured = self
+            .configured_addrs
+            .get(bls_key)
+            .filter(|(pubkey, _)| *pubkey == info.pubkey)
+            .map(|(_, addrs)| addrs.as_slice())
+            .unwrap_or_default();
+        let mut addrs: Vec<Multiaddr> =
+            Vec::with_capacity(info.multiaddrs.len() + configured.len());
+        let dialable = crate::types::is_dialable;
+        // Any `/dnsaddr` in the list sends `DialBls` through a DNS lookup before it dials, so a
+        // configured one is merged only when the entry has nothing dialable of its own.
+        let entry_dialable = info.multiaddrs.iter().any(dialable);
+        let configured =
+            configured.iter().filter(|a| !(entry_dialable && crate::types::is_dnsaddr(a)));
+        for addr in info.multiaddrs.iter().chain(configured) {
+            if dialable(addr) && !addrs.contains(addr) {
+                addrs.push(addr.clone());
+            }
+        }
+        addrs
     }
 
     /// Find the peer id an authority is bound to: the one whose binding to `bls_key` was made
@@ -1360,7 +1552,7 @@ impl PeerManager {
 
             // seed from known_peers when discovery is empty
             if !skip_dial && discovery_peers.is_empty() {
-                for (_bls, info) in &self.known_peers {
+                for (bls_key, info) in &self.known_peers {
                     let peer_id: PeerId = info.pubkey.clone().into();
                     if self.peer_banned(&peer_id) {
                         continue;
@@ -1373,11 +1565,10 @@ impl PeerManager {
                     // tearing down the circuit the proper path just established. Committee members
                     // are re-dialed via `redial_missing_committee`, so seed only concrete
                     // (already-dialable) addresses and drop `/dnsaddr` ones.
-                    let dialable: Vec<Multiaddr> = info
-                        .multiaddrs
-                        .iter()
+                    let dialable: Vec<Multiaddr> = self
+                        .dial_addrs(bls_key, info)
+                        .into_iter()
                         .filter(|a| !crate::types::is_dnsaddr(a))
-                        .cloned()
                         .collect();
                     if !dialable.is_empty() {
                         discovery_peers.insert(peer_id, dialable);

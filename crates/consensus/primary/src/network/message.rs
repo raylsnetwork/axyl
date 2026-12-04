@@ -1,13 +1,18 @@
 //! Messages exchanged between primaries.
 
 use crate::error::{PrimaryNetworkError, PrimaryNetworkResult};
-use rayls_consensus_network::{types::IntoRpcError, PeerExchangeMap, RLMessage};
+use rayls_consensus_network::{
+    admission::{AdmissionClass, ClassValues},
+    types::IntoRpcError,
+    PeerExchangeMap, RLMessage,
+};
+use rayls_infrastructure_config::SyncConfig;
 use rayls_infrastructure_types::{
     error::HeaderError,
     serde::{deserialize_normalized_bounded, roaring_header},
     AuthorityIdentifier, BlockHash, BlsPublicKey, BlsSignature, Certificate, CertificateDigest,
-    ConsensusHeader, DefaultHashFunction, Epoch, EpochCertificate, EpochRecord, EpochVote, Header,
-    Round, Votable, Vote, B256,
+    CertifiedHead, CertifiedTip, ConsensusHeader, Epoch, EpochCertificate, EpochRecord, EpochVote,
+    Header, Round, Vote,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -35,12 +40,6 @@ pub struct ConsensusResult {
     pub signature: BlsSignature,
 }
 
-impl Votable for ConsensusResult {
-    fn voter_id(&self) -> AuthorityIdentifier {
-        self.validator.into()
-    }
-}
-
 impl ConsensusResult {
     /// Return the digest of the data fields (epoch, round, number and hash).
     /// This will be the same for all validadors and is what signature signs
@@ -54,12 +53,7 @@ impl ConsensusResult {
     /// This will be the same for all validadors and is what signature signs
     /// (verifying all the data fields not just the hash).
     pub fn digest_data(epoch: Epoch, round: Round, number: u64, hash: BlockHash) -> BlockHash {
-        let mut hasher = DefaultHashFunction::new();
-        hasher.update(&epoch.to_be_bytes());
-        hasher.update(&round.to_be_bytes());
-        hasher.update(&number.to_be_bytes());
-        hasher.update(hash.as_ref());
-        B256::from_slice(hasher.finalize().as_bytes())
+        CertifiedTip::digest_data(epoch, round, number, hash)
     }
 }
 
@@ -80,6 +74,30 @@ pub(super) enum PrimaryGossip {
     EpochVote(Box<EpochVote>),
 }
 
+/// The classes the primary network admits, with their values from `sync_config`.
+///
+/// Handed to the primary swarm when it is built, so the limits follow the node's network
+/// config file. A new class adds its entry here and the requests it covers in
+/// `PrimaryRequest::admission_class` below.
+pub fn admission_classes(sync_config: &SyncConfig) -> Vec<(AdmissionClass, ClassValues)> {
+    vec![
+        (
+            AdmissionClass::MissingCertificates,
+            ClassValues {
+                jobs_per_peer: sync_config.max_missing_cert_jobs_per_peer,
+                jobs_others: sync_config.max_missing_cert_jobs_others,
+            },
+        ),
+        (
+            AdmissionClass::MissingCertificateResponses,
+            ClassValues {
+                jobs_per_peer: sync_config.max_missing_cert_responses_per_peer,
+                jobs_others: sync_config.max_missing_cert_responses_others,
+            },
+        ),
+    ]
+}
+
 // impl RLMessage trait for types
 impl RLMessage for PrimaryRequest {
     fn peer_exchange_msg(&self) -> Option<PeerExchangeMap> {
@@ -88,10 +106,32 @@ impl RLMessage for PrimaryRequest {
             _ => None,
         }
     }
+
+    fn admission_class(&self) -> Option<AdmissionClass> {
+        match self {
+            Self::MissingCertificates { .. } | Self::MissingCertificatesInEpoch { .. } => {
+                Some(AdmissionClass::MissingCertificates)
+            }
+            _ => None,
+        }
+    }
+
+    fn response_admission_class(&self) -> Option<AdmissionClass> {
+        match self {
+            Self::MissingCertificates { .. } | Self::MissingCertificatesInEpoch { .. } => {
+                Some(AdmissionClass::MissingCertificateResponses)
+            }
+            _ => None,
+        }
+    }
 }
 impl RLMessage for PrimaryResponse {
     fn peer_exchange_msg(&self) -> Option<PeerExchangeMap> {
         None
+    }
+
+    fn busy() -> Option<Self> {
+        Some(Self::Busy)
     }
 }
 
@@ -151,6 +191,12 @@ pub enum PrimaryRequest {
         /// The epoch the request's rounds belong to.
         epoch: Epoch,
     },
+    /// Request the peer's certified head: the newest consensus header it saw f+1 committee members
+    /// sign, or the last header of the newest epoch it holds a certified record for. Appended
+    /// after every older variant for the same reason as
+    /// [`PrimaryRequest::MissingCertificatesInEpoch`]. Sent only once the `CertifiedTipV1`
+    /// fork is active; served regardless.
+    CertifiedHead,
 }
 
 // unit test for this struct in primary::src::tests::network_tests::test_missing_certs_request
@@ -451,6 +497,11 @@ pub enum PrimaryResponse {
         /// The epoch of the proposed header.
         received: Epoch,
     },
+    /// Too many jobs are running, so ask another peer and retry later.
+    /// Appended, so the older variants keep their BCS indexes.
+    Busy,
+    /// The responding peer's certified head, `None` while it has none.
+    CertifiedHead(Option<CertifiedHead>),
 }
 
 impl PrimaryResponse {
@@ -461,6 +512,7 @@ impl PrimaryResponse {
             PrimaryResponse::Error(_)
                 | PrimaryResponse::TooOld { .. }
                 | PrimaryResponse::EpochMismatch { .. }
+                | PrimaryResponse::Busy
         )
     }
 
@@ -491,6 +543,7 @@ impl PrimaryResponse {
             | PrimaryNetworkError::UnavailableEpoch(_)
             | PrimaryNetworkError::UnavailableEpochDigest(_)
             | PrimaryNetworkError::InvalidTopic
+            | PrimaryNetworkError::GossipAuthorMismatch { .. }
             | PrimaryNetworkError::UnknownConsensusHeaderNumber(_)
             | PrimaryNetworkError::UnknownConsensusHeaderDigest(_)
             | PrimaryNetworkError::UnknownConsensusHeaderCert(_)

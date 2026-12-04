@@ -18,12 +18,12 @@ use rayls_infrastructure_config::ConsensusConfig;
 #[cfg(not(feature = "dev-single-node-setup"))]
 use rayls_infrastructure_config::LibP2pConfig;
 use rayls_infrastructure_network_types::{local::LocalNetwork, PrimaryToWorkerClient};
-use rayls_infrastructure_storage::CertificateStore;
+use rayls_infrastructure_storage::{tables::ConsensusBlocks, CertificateStore};
 use rayls_infrastructure_types::{
     Address, AuthorityIdentifier, B256Map, B256Set, Batch, BlockHash, CameFrom, CertifiedBatch,
     CommittedSubDag, Committee, ConsensusHeader, ConsensusOutput, Database, Epoch, Hash as _,
-    Noticer, RaylsReceiver, RaylsSender, Round, TaskKind, TaskManager, TaskSpawner, Timestamp,
-    TimestampSec, B256,
+    Noticer, RaylsReceiver, RaylsSender, ReputationScores, Round, TaskKind, TaskManager,
+    TaskSpawner, Timestamp, TimestampSec, B256, CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS,
 };
 // production-only: signing the consensus result for gossip
 #[cfg(not(feature = "dev-single-node-setup"))]
@@ -195,6 +195,86 @@ pub fn spawn_subscriber<DB: Database>(
     }
 }
 
+/// The last sub dag the catch-up stored, with the digest of its header.
+///
+/// It is the parent of the next output in the normal case, so the catch-up keeps it in memory
+/// instead of reading the parent's row back and decoding it for every output.
+#[derive(Clone, Debug)]
+struct LastCommitted {
+    /// Digest of the stored header.
+    digest: B256,
+    /// The stored sub dag, holding the locally computed scores.
+    sub_dag: Arc<CommittedSubDag>,
+}
+
+/// Recomputes the reputation scores of the sub dag of consensus block `number`, received during
+/// catch-up.
+///
+/// The scores a peer sends are not covered by the consensus block digest or any signature, so a
+/// peer can set them to anything. They are recomputed here instead, from the sub dag's own
+/// certificates and leader plus the previous sub dag, whose stored scores carry over. The previous
+/// sub dag is `last_committed` when its digest is `parent_hash`, otherwise this node's canonical
+/// row at `number - 1` when its digest is `parent_hash`. A parent in an earlier epoch, or the
+/// genesis parent of block 1 (the default header's digest, which no stored row has), starts from
+/// fresh scores, as Bullshark does at the first commit of an epoch.
+///
+/// Any other parent must be one of those two. When it is not, this node's stored chain does not
+/// link, which only a damaged consensus database gives, and scores started from zero would make
+/// the node elect different leaders than the committee once it reads them back. So this returns
+/// [`SubscriberError::CatchupParentMissing`], which stops the node until an operator restores it.
+fn catchup_reputation_score<DB: Database>(
+    db: &DB,
+    committee: &Committee,
+    last_committed: Option<&LastCommitted>,
+    parent_hash: B256,
+    number: u64,
+    sub_dag: &CommittedSubDag,
+    num_sub_dags_per_schedule: u32,
+) -> SubscriberResult<ReputationScores> {
+    let stored;
+    let parent = match last_committed {
+        Some(last) if last.digest == parent_hash => Some(last.sub_dag.as_ref()),
+        _ if number == 1 && parent_hash == ConsensusHeader::default().digest() => None,
+        _ => {
+            stored = canonical_parent(db, parent_hash, number)?;
+            Some(&stored.sub_dag)
+        }
+    };
+    let previous = parent.filter(|previous| previous.leader_epoch() == sub_dag.leader_epoch());
+    Ok(ReputationScores::resolve(
+        committee,
+        previous,
+        &sub_dag.certificates,
+        sub_dag.leader.nonce(),
+        num_sub_dags_per_schedule,
+    ))
+}
+
+/// This node's canonical row at `number - 1`, which must have the digest `parent_hash`.
+///
+/// Read by number, not through the digest index: a save racing with another one can remove the
+/// index entry of a block that was just saved (#400).
+fn canonical_parent<DB: Database>(
+    db: &DB,
+    parent_hash: B256,
+    number: u64,
+) -> SubscriberResult<ConsensusHeader> {
+    let row = match number.checked_sub(1) {
+        Some(parent_number) => db.get::<ConsensusBlocks>(&parent_number).map_err(|e| {
+            e.wrap_err(format!("catch-up: reading the parent of consensus block {number}"))
+        })?,
+        None => None,
+    };
+    match row {
+        Some(row) if row.digest() == parent_hash => Ok(row),
+        row => Err(SubscriberError::CatchupParentMissing {
+            number,
+            parent_hash,
+            stored: row.map(|row| row.digest()),
+        }),
+    }
+}
+
 /// Returns true if `number` is the next consensus header to process.
 ///
 /// Pure predicate: does not advance the watermark, so a header that later fails verification
@@ -297,72 +377,11 @@ impl<DB: Database> Subscriber<DB> {
     /// Max concurrent batch fetches during catchup.
     const MAX_CATCHUP_PIPELINE: usize = 16;
 
-    /// Maximum wait time for committee keys before giving up on a header.
-    const COMMITTEE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-    /// Interval between retries when waiting for committee keys.
-    const COMMITTEE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-
     /// Throttle `try_rejoin_consensus` waiting-gate logs to once per this many headers.
     const REJOIN_LOG_THROTTLE: u64 = 100;
 
     /// Log other-epoch header drops at `info!` once per this many drops.
     const OTHER_EPOCH_LOG_THROTTLE: u64 = 100;
-
-    /// Verify BLS signatures on the consensus header's certificates.
-    ///
-    /// Wait for committee keys if not yet available (triggers epoch record collector).
-    /// Returns the verified header on success, or None if it should be discarded.
-    async fn verify_consensus_certificates(
-        &self,
-        consensus_header: ConsensusHeader,
-        shutdown: &Noticer,
-    ) -> Option<ConsensusHeader> {
-        let leader_epoch = consensus_header.sub_dag.leader_epoch();
-        let number = consensus_header.number;
-
-        // wait for committee keys, polling until available or timeout
-        let deadline = tokio::time::Instant::now() + Self::COMMITTEE_WAIT_TIMEOUT;
-        let keys = loop {
-            if let Some(keys) = self.config.get_committee_keys_for_epoch(leader_epoch) {
-                break keys;
-            }
-            if shutdown.noticed() {
-                return None;
-            }
-            // trigger epoch record collector for the needed epoch
-            self.consensus_bus.requested_missing_epoch().send_if_modified(|current| {
-                if leader_epoch > *current {
-                    *current = leader_epoch;
-                    true
-                } else {
-                    false
-                }
-            });
-            if tokio::time::Instant::now() >= deadline {
-                warn!(
-                    target: "subscriber",
-                    number,
-                    epoch = leader_epoch,
-                    "timed out waiting for committee keys, discarding header"
-                );
-                return None;
-            }
-            tokio::time::sleep(Self::COMMITTEE_POLL_INTERVAL).await;
-        };
-
-        consensus_header
-            .verify_header_with_keys(&keys)
-            .inspect_err(|e| {
-                warn!(
-                    target: "subscriber",
-                    number,
-                    epoch = leader_epoch,
-                    "BLS verification failed, discarding header: {e}"
-                );
-            })
-            .ok()
-    }
 
     /// Catch up to current consensus and then try to rejoin as an active CVV.
     async fn catch_up_rejoin_consensus(
@@ -447,8 +466,41 @@ impl<DB: Database> Subscriber<DB> {
     }
 
     /// Persist a fetched consensus output and forward it to the engine.
-    async fn commit_catchup_output(&self, output: ConsensusOutput) -> SubscriberResult<()> {
-        // persist individual certificates for consensus rejoin (BLS-verified before scheduling)
+    ///
+    /// Outputs arrive here one at a time in commit order, so `last_committed`, set once the output
+    /// is saved, is normally the parent of the next one.
+    async fn commit_catchup_output(
+        &self,
+        mut output: ConsensusOutput,
+        last_committed: &mut Option<LastCommitted>,
+    ) -> SubscriberResult<()> {
+        // Store locally computed reputation scores, never the peer's: a leader schedule rebuilt
+        // from the peer's scores could crash this node or elect different leaders than the rest
+        // of the committee once it rejoins consensus (#377).
+        let local_scores = catchup_reputation_score(
+            self.config.node_storage(),
+            &self.inner.committee,
+            last_committed.as_ref(),
+            output.parent_hash,
+            output.number,
+            &output.sub_dag,
+            CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS,
+        )?;
+        if output.sub_dag.reputation_score != local_scores {
+            warn!(
+                target: "subscriber",
+                number = output.number,
+                received_len = output.sub_dag.reputation_score.total_authorities(),
+                received_final = output.sub_dag.reputation_score.final_of_schedule,
+                local_len = local_scores.total_authorities(),
+                local_final = local_scores.final_of_schedule,
+                "catch-up: peer sent reputation scores that differ from the local computation, storing the local scores"
+            );
+            Arc::make_mut(&mut output.sub_dag).reputation_score = local_scores;
+        }
+
+        // persist individual certificates for consensus rejoin (BLS-verified by the walk before it
+        // stored the header)
         if let Err(e) = self.config.node_storage().write(output.sub_dag.leader.clone()) {
             warn!(target: "subscriber", ?e, "failed to write leader cert to store");
         }
@@ -467,6 +519,10 @@ impl<DB: Database> Subscriber<DB> {
 
         // promote to canonical ConsensusBlocks table
         self.save_and_publish(output.clone())?;
+        *last_committed = Some(LastCommitted {
+            digest: output.consensus_header_hash(),
+            sub_dag: output.sub_dag.clone(),
+        });
 
         let last_round = output.leader_round();
 
@@ -673,6 +729,7 @@ impl<DB: Database> Subscriber<DB> {
         // epoch, the same tracker the live committer drives.
         let mut epoch_cut = EpochCut::default();
         let mut last_committed_number = last_processed_number;
+        let mut last_committed = None;
         let mut other_epoch_drops = 0u64;
         // Arm immediately on post-demote re-entry: Bullshark demoted on
         // MissingParent, local tip already matches last_streamed, and no new
@@ -715,7 +772,7 @@ impl<DB: Database> Subscriber<DB> {
                     let epoch_boundary = self.config.epoch_boundary();
                     match epoch_cut.classify(&output, epoch_boundary) {
                         CutAction::Keep | CutAction::Close => {
-                            self.commit_catchup_output(output).await?;
+                            self.commit_catchup_output(output, &mut last_committed).await?;
                             last_committed_number = number;
                             if rejoin && self.try_rejoin_consensus(number) {
                                 return Ok(());
@@ -786,8 +843,8 @@ impl<DB: Database> Subscriber<DB> {
                                 }
                                 continue;
                             }
-                            // dedup before verifying; the predicate cannot advance the watermark,
-                            // so a header that fails verification cannot skip the honest one.
+                            // dedup; the predicate cannot advance the watermark, so a rejected
+                            // header cannot skip the honest one.
                             if !should_process_consensus_header(number, last_processed_number) {
                                 continue;
                             }
@@ -796,28 +853,22 @@ impl<DB: Database> Subscriber<DB> {
                                 number,
                                 pipeline = waiting.len(),
                                 epoch,
-                                "stream_and_follow: received header, verifying"
+                                "stream_and_follow: received header"
                             );
-                            let Some(verified) = self
-                                .verify_consensus_certificates(consensus_header, &rx_shutdown)
-                                .await
-                            else {
-                                continue;
-                            };
                             // bind position: a commit replayed at a wrong number does not advance,
                             // so reject it before execution. advance the watermark only on accept.
-                            if !accepted_position.advance(&verified.sub_dag) {
+                            if !accepted_position.advance(&consensus_header.sub_dag) {
                                 warn!(
                                     target: "subscriber",
                                     number,
-                                    epoch = verified.sub_dag.leader_epoch(),
-                                    round = verified.sub_dag.leader_round(),
+                                    epoch,
+                                    round = consensus_header.sub_dag.leader_round(),
                                     "rejecting misplaced consensus sub-dag before execution"
                                 );
                                 continue;
                             }
                             last_processed_number = number;
-                            waiting.push_back(self.schedule_catchup_fetch(verified));
+                            waiting.push_back(self.schedule_catchup_fetch(consensus_header));
                         }
                         None => {
                             info!(target: "subscriber", "stream_and_follow: channel closed");
@@ -881,10 +932,18 @@ impl<DB: Database> Subscriber<DB> {
         // before the last shutdown.  We need to execute it now so that everything will be
         // in sync, otherwise we could get out of order execution racing with Bullshark.
         let missing = get_missing_consensus(&self.config, &self.consensus_bus).await?;
-        // Every output now produces at least one block, so replay waits solely on
-        // recently_executed_blocks, which ticks whenever a block is produced.
-        let mut recently_executed_blocks_sub =
-            self.consensus_bus.recently_executed_blocks().subscribe();
+        // Every output produces at least one block, and the engine advances `executed_anchor` to
+        // the output once that block is in. Replay waits on the anchor, not on the
+        // `recently_executed_blocks` tick: `wait_for` reads the current value before it sleeps,
+        // so an anchor the engine advanced before this task subscribed still counts. An output the
+        // engine drops as an already-admitted duplicate is covered too: the anchor reaches it when
+        // the original admission finishes executing, which `wait_for` observes whenever it lands.
+        // The same holds for an output listed as missing by `number` (which can drift) whose
+        // position is already at or below the anchor: the engine drops it as stale, and the
+        // anchor is past it from the start. The tick covered none of these: fired before the
+        // subscribe it was lost, and a dropped duplicate or stale output never ticked, so replay
+        // parked for good and the node stayed on its epoch with SIGTERM unanswered.
+        let mut executed_anchor_sub = self.consensus_bus.executed_anchor().subscribe();
 
         if !missing.is_empty() {
             info!(
@@ -923,15 +982,23 @@ impl<DB: Database> Subscriber<DB> {
                 break;
             }
 
+            let target = AcceptedPosition::from_sub_dag(&consensus_output.sub_dag);
             if let Err(e) = to_engine.send((CameFrom::GetMissingConsensus, consensus_output)).await
             {
                 error!(target: "subscriber", "error broadcasting consensus output for authority {:?}: {}", self.inner.authority_id, e);
                 return Err(SubscriberError::ClosedChannel("consensus_output".to_string()));
             }
-            // wait until execution advances: a block landed (recently_executed_blocks ticks),
-            // or shutdown fires, in which case we bail.
+            // wait until the engine's execution anchor reaches this output (by `(epoch, round)`,
+            // the position the engine dedups on), or shutdown fires, in which case we bail.
             tokio::select! {
-                _ = recently_executed_blocks_sub.changed() => {}
+                reached = executed_anchor_sub
+                    .wait_for(|anchor| AcceptedPosition::from_sub_dag(&anchor.sub_dag) >= target) =>
+                {
+                    if reached.is_err() {
+                        error!(target: "subscriber", "executed_anchor channel closed during replay for authority {:?}", self.inner.authority_id);
+                        return Err(SubscriberError::ClosedChannel("executed_anchor".to_string()));
+                    }
+                }
                 _ = &rx_shutdown => return Ok(()),
             }
         }
@@ -940,9 +1007,17 @@ impl<DB: Database> Subscriber<DB> {
         // so catch-up replay is serialized BEFORE the live relay starts (no dual delivery).
         execution_replay_done.send_replace(());
 
-        // Signal that execution replay is complete. The proposer waits for this before
-        // creating headers, ensuring recently_executed_blocks contains up-to-date execution state
-        // rather than stale MDBX data from before replay. (FIX: XL-C3)
+        // Signal that execution replay is complete. The proposer waits for this before creating
+        // headers, so recently_executed_blocks holds replayed execution state rather than stale
+        // MDBX data from before replay. (FIX: XL-C3)
+        //
+        // The guarantee is "the engine has executed every replayed output", not "the list already
+        // holds the last replayed block": the engine advances `executed_anchor` on its own task,
+        // while the list is pushed by the engine-update task after reth's head notification, so
+        // the list can trail the anchor by a scheduler hop here. That is the same lag the header
+        // builder sees in live operation, and peers tolerate it: a vote refuses a header only for
+        // an anchor whose hash differs from their own block at that number, and a canonical block
+        // one output behind matches.
         self.consensus_bus.execution_replay_complete().send_replace(true);
 
         // It's important to have the futures in ordered fashion as we want
@@ -1539,5 +1614,288 @@ mod tests {
         let mut cut = EpochCut::default();
         let out = output_committed_at(u64::MAX - 1);
         assert_eq!(cut.classify(&out, u64::MAX), CutAction::Keep);
+    }
+}
+
+#[cfg(test)]
+mod catchup_reputation_tests {
+    use super::*;
+    use rayls_consensus_primary::{
+        consensus::{Bullshark, ConsensusMetrics, ConsensusState, LeaderSchedule, LeaderSwapTable},
+        test_utils::{make_certificates_with_epoch, make_certificates_with_slow_nodes},
+    };
+    use rayls_infrastructure_storage::{
+        mem_db::MemDatabase, tables::ConsensusBlockNumbersByDigest,
+    };
+    use rayls_infrastructure_types::{
+        Certificate, DbTxMut as _, DEFAULT_BAD_NODES_STAKE_THRESHOLD,
+    };
+    use rayls_testing_test_utils::CommitteeFixture;
+    use std::collections::BTreeSet;
+
+    /// What a peer can send: no authorities, marked final of schedule (#377).
+    fn poisoned() -> ReputationScores {
+        ReputationScores { scores_per_authority: Default::default(), final_of_schedule: true }
+    }
+
+    /// Save `sub_dag` as the canonical row `number` on top of `parent_hash`, as the catch-up does,
+    /// and return the stored header's digest.
+    fn save_row(
+        db: &MemDatabase,
+        number: u64,
+        parent_hash: B256,
+        sub_dag: CommittedSubDag,
+    ) -> B256 {
+        let output = ConsensusOutput {
+            sub_dag: Arc::new(sub_dag),
+            parent_hash,
+            number,
+            ..Default::default()
+        };
+        save_consensus(db, output, &None).expect("save consensus row").digest()
+    }
+
+    /// Save `sub_dag` as [`save_row`] does and return it as the catch-up loop keeps it in memory.
+    fn commit_row(
+        db: &MemDatabase,
+        number: u64,
+        parent_hash: B256,
+        sub_dag: CommittedSubDag,
+    ) -> LastCommitted {
+        let digest = save_row(db, number, parent_hash, sub_dag.clone());
+        LastCommitted { digest, sub_dag: Arc::new(sub_dag) }
+    }
+
+    /// The scores catch-up computes for `sub_dag` at `number` with `last` in memory, checked equal
+    /// to the ones it computes from the parent row read back from `db`.
+    fn recompute(
+        db: &MemDatabase,
+        committee: &Committee,
+        last: Option<&LastCommitted>,
+        parent_hash: B256,
+        number: u64,
+        sub_dag: &CommittedSubDag,
+        window: u32,
+    ) -> ReputationScores {
+        let in_memory =
+            catchup_reputation_score(db, committee, last, parent_hash, number, sub_dag, window)
+                .expect("parent in memory");
+        let read_back =
+            catchup_reputation_score(db, committee, None, parent_hash, number, sub_dag, window)
+                .expect("parent read back");
+        assert_eq!(in_memory, read_back, "parent in memory and read back differ at {number}");
+        in_memory
+    }
+
+    /// A committed sub dag whose leader commits at `(epoch, round)`, with no certificates.
+    fn subdag_at(epoch: Epoch, round: Round, scores: ReputationScores) -> CommittedSubDag {
+        let mut leader = Certificate::default();
+        leader.header.epoch = epoch;
+        leader.header.round = round;
+        CommittedSubDag::new(vec![], leader, 0, scores, None)
+    }
+
+    /// Bullshark commits a DAG with a slow node, so scores differ between authorities and span
+    /// several schedule windows. Each sub dag then arrives at a catching-up node carrying poisoned
+    /// scores, chained on the rows the node stored before it. The recomputed scores must equal the
+    /// ones Bullshark stored, sub dag by sub dag, whatever the peer sent.
+    #[tokio::test]
+    async fn catchup_scores_match_bullshark_whatever_the_peer_sends() {
+        const WINDOW: u32 = 3;
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let ids: Vec<_> = fixture.authorities().map(|a| a.id()).collect();
+
+        let slow_nodes = [(ids[ids.len() - 1].clone(), 0.5_f64)];
+        let (certificates, _) = make_certificates_with_slow_nodes(
+            &committee,
+            1..=60,
+            Certificate::genesis(&committee),
+            &ids,
+            &slow_nodes,
+        );
+        let metrics = Arc::new(ConsensusMetrics::default());
+        let mut state = ConsensusState::new(metrics.clone(), 50);
+        let mut bullshark = Bullshark::new(
+            committee.clone(),
+            metrics,
+            WINDOW,
+            LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+            DEFAULT_BAD_NODES_STAKE_THRESHOLD,
+        );
+        let mut honest = Vec::new();
+        for certificate in certificates {
+            let (_, committed) = bullshark.process_certificate(&mut state, certificate).unwrap();
+            honest.extend(committed);
+        }
+        assert!(honest.len() > 3 * WINDOW as usize, "the DAG spans several schedule windows");
+        assert!(
+            honest.iter().any(|s| {
+                let mut scores = s.reputation_score.scores_per_authority.values();
+                let first = scores.next().copied();
+                scores.any(|v| Some(*v) != first)
+            }),
+            "precondition: some committed scores differ between authorities"
+        );
+
+        let db = MemDatabase::default();
+        let mut parent_hash = ConsensusHeader::default().digest();
+        let mut last = None;
+        for (i, expected) in honest.iter().enumerate() {
+            let number = i as u64 + 1;
+            let mut received = expected.clone();
+            received.reputation_score = poisoned();
+
+            let local =
+                recompute(&db, &committee, last.as_ref(), parent_hash, number, &received, WINDOW);
+            assert_eq!(local, expected.reputation_score, "sub dag {number}");
+
+            received.reputation_score = local;
+            let stored = commit_row(&db, number, parent_hash, received);
+            parent_hash = stored.digest;
+            last = Some(stored);
+        }
+    }
+
+    /// As above, across an epoch boundary and above epoch 0, where the window position comes from
+    /// the leader nonce (epoch and round). Bullshark starts each epoch with no previous sub dag,
+    /// as `Consensus::spawn` does, while catch-up reads the previous epoch's last row as the
+    /// parent. Epoch 1 ends mid-window, so that row has non-zero scores.
+    #[tokio::test]
+    async fn catchup_scores_match_bullshark_across_an_epoch_boundary() {
+        const WINDOW: u32 = 3;
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let ids: Vec<_> = fixture.authorities().map(|a| a.id()).collect();
+        let db = MemDatabase::default();
+        let mut parent_hash = ConsensusHeader::default().digest();
+        let mut number = 0u64;
+        let mut last = None;
+
+        for epoch in [1, 2] {
+            let committee = fixture.committee().advance_epoch_for_test(epoch);
+            let genesis: BTreeSet<_> =
+                Certificate::genesis(&committee).iter().map(|c| c.digest()).collect();
+            let (certificates, _) =
+                make_certificates_with_epoch(&committee, 1..=23, epoch, &genesis, &ids);
+            let metrics = Arc::new(ConsensusMetrics::default());
+            let mut state = ConsensusState::new(metrics.clone(), 50);
+            let mut bullshark = Bullshark::new(
+                committee.clone(),
+                metrics,
+                WINDOW,
+                LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+                DEFAULT_BAD_NODES_STAKE_THRESHOLD,
+            );
+            for certificate in certificates {
+                let (_, committed) =
+                    bullshark.process_certificate(&mut state, certificate).unwrap();
+                for expected in committed {
+                    number += 1;
+                    let mut received = expected.clone();
+                    received.reputation_score = poisoned();
+                    let local = recompute(
+                        &db,
+                        &committee,
+                        last.as_ref(),
+                        parent_hash,
+                        number,
+                        &received,
+                        WINDOW,
+                    );
+                    assert_eq!(local, expected.reputation_score, "epoch {epoch} sub dag {number}");
+                    received.reputation_score = local;
+                    let stored = commit_row(&db, number, parent_hash, received);
+                    parent_hash = stored.digest;
+                    last = Some(stored);
+                }
+            }
+        }
+        assert!(number > 4 * WINDOW as u64, "both epochs span several windows");
+    }
+
+    /// Scores carry over only from a parent of the same epoch. A parent of an earlier epoch or the
+    /// genesis parent of block 1 start from fresh scores, and a parent that is neither in memory
+    /// nor this node's stored block below stops the catch-up, as does the genesis parent above
+    /// block 1. The parent kept in memory is used only when its digest is the parent hash, and a
+    /// stored parent is found by number even when the digest index lost its entry (#400).
+    #[test]
+    fn catchup_scores_carry_over_only_from_a_matching_same_epoch_parent() {
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let window = CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS;
+        let db = MemDatabase::default();
+        let genesis = ConsensusHeader::default().digest();
+        let score = |last: Option<&LastCommitted>,
+                     parent_hash,
+                     number,
+                     sub_dag: &CommittedSubDag| {
+            catchup_reputation_score(&db, &committee, last, parent_hash, number, sub_dag, window)
+        };
+
+        // Rounds 10 and 12 of epochs 4 and 5 are all mid-window and not final with a 60 window.
+        let mut carried = ReputationScores::new(&committee);
+        for authority in committee.authorities() {
+            carried.add_score(&authority.id(), 7);
+        }
+        let parent = save_row(&db, 1, genesis, subdag_at(4, 10, carried.clone()));
+
+        let same_epoch = subdag_at(4, 12, poisoned());
+        let local = score(None, parent, 2, &same_epoch).expect("stored parent");
+        assert_eq!(local, carried, "same-epoch parent: scores carry over");
+
+        let next_epoch = subdag_at(5, 12, poisoned());
+        let local = score(None, parent, 2, &next_epoch).expect("stored parent");
+        assert_eq!(local, ReputationScores::new(&committee), "earlier-epoch parent: fresh scores");
+
+        let local = score(None, genesis, 1, &same_epoch).expect("genesis parent");
+        assert_eq!(local, ReputationScores::new(&committee), "genesis parent: fresh scores");
+        // Only block 1 has the genesis parent. Above it the catch-up stops.
+        let err = score(None, genesis, 2, &same_epoch).expect_err("genesis parent above block 1");
+        assert!(
+            matches!(
+                err,
+                SubscriberError::CatchupParentMissing { number: 2, parent_hash, stored: Some(stored) }
+                    if parent_hash == genesis && stored == parent
+            ),
+            "{err}"
+        );
+
+        // Row 1 is there but is not this parent: the catch-up stops.
+        let missing = B256::repeat_byte(0xAB);
+        let err = score(None, missing, 2, &same_epoch).expect_err("parent is not the stored row");
+        assert!(
+            matches!(
+                err,
+                SubscriberError::CatchupParentMissing { number: 2, parent_hash, stored: Some(stored) }
+                    if parent_hash == missing && stored == parent
+            ),
+            "{err}"
+        );
+        assert!(!err.is_batch_fetch_error(), "a missing parent must stop the node, not retry");
+        // No row below at all: the catch-up stops too.
+        let err = score(None, missing, 9, &same_epoch).expect_err("no stored row below");
+        assert!(
+            matches!(err, SubscriberError::CatchupParentMissing { number: 9, stored: None, .. }),
+            "{err}"
+        );
+
+        // In memory, with no stored row: used when its digest is the parent hash.
+        let mut other = ReputationScores::new(&committee);
+        for authority in committee.authorities() {
+            other.add_score(&authority.id(), 9);
+        }
+        let in_memory =
+            LastCommitted { digest: missing, sub_dag: Arc::new(subdag_at(4, 10, other.clone())) };
+        let local = score(Some(&in_memory), missing, 50, &same_epoch).expect("parent in memory");
+        assert_eq!(local, other, "parent in memory: scores carry over");
+        // Otherwise ignored, and the stored parent is used.
+        let local = score(Some(&in_memory), parent, 2, &same_epoch).expect("stored parent");
+        assert_eq!(local, carried, "other sub dag in memory: the stored parent is used");
+
+        // The digest index lost the parent's entry (#400): the row is still found by number.
+        db.with_write_txn(|txn| txn.remove::<ConsensusBlockNumbersByDigest>(&parent))
+            .expect("remove the index entry");
+        let local = score(None, parent, 2, &same_epoch).expect("stored parent without index");
+        assert_eq!(local, carried, "parent without an index entry: scores carry over");
     }
 }

@@ -1,15 +1,18 @@
 //! Constants and trait implementations for network compatibility.
 
 use crate::{
-    codec::RLMessage, error::NetworkError, peers::Penalty, GossipMessage, PeerExchangeMap,
+    admission::RequestPermits,
+    codec::{HeldResponse, RLMessage},
+    error::NetworkError,
+    peers::Penalty,
+    GossipMessage, PeerExchangeMap,
 };
 pub use libp2p::gossipsub::MessageId;
 use libp2p::{
     core::transport::ListenerId,
     gossipsub::{PublishError, SubscriptionError, TopicHash},
     multiaddr::Protocol,
-    request_response::ResponseChannel,
-    Multiaddr, PeerId, TransportError,
+    request_response, Multiaddr, PeerId, TransportError,
 };
 use rayls_infrastructure_types::{
     encode, now, BlsPublicKey, BlsSignature, NetworkPublicKey, P2pNode, TimestampSec,
@@ -30,6 +33,42 @@ mod network_types;
 /// The result for network operations.
 pub type NetworkResult<T> = Result<T, NetworkError>;
 
+/// The channel to answer one peer's request on.
+///
+/// For a request whose class bounds its answers, it holds the request's answer-class permits.
+/// Answering moves them into the answer, which keeps them until libp2p is done writing; dropping
+/// the channel unanswered gives them back.
+pub struct ResponseChannel<Res> {
+    /// The libp2p channel.
+    inner: request_response::ResponseChannel<HeldResponse<Res>>,
+    /// The answer-class permits, if the request took any.
+    guard: Option<RequestPermits>,
+}
+
+impl<Res> ResponseChannel<Res> {
+    /// A channel holding `guard` until it is answered or dropped.
+    pub(crate) fn new(
+        inner: request_response::ResponseChannel<HeldResponse<Res>>,
+        guard: Option<RequestPermits>,
+    ) -> Self {
+        Self { inner, guard }
+    }
+
+    /// The libp2p channel, and `response` carrying this channel's permits.
+    pub(crate) fn into_parts(
+        self,
+        response: Res,
+    ) -> (request_response::ResponseChannel<HeldResponse<Res>>, HeldResponse<Res>) {
+        (self.inner, HeldResponse { msg: response, guard: self.guard })
+    }
+}
+
+impl<Res> fmt::Debug for ResponseChannel<Res> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseChannel").field("holds_permits", &self.guard.is_some()).finish()
+    }
+}
+
 /// Returns true when the address contains a `/dnsaddr` component.
 ///
 /// Such an address is advertise-only: it names relay circuits via `_dnsaddr` DNS TXT records,
@@ -37,6 +76,42 @@ pub type NetworkResult<T> = Result<T, NetworkError>;
 /// handler from the literal address shape) - it must be resolved to concrete circuits first.
 pub fn is_dnsaddr(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::Dnsaddr(_)))
+}
+
+/// Returns true when the address names an unspecified IP (`0.0.0.0` or `::`).
+///
+/// Such an address is a listen address, never a destination: the transport refuses to dial it
+/// before any packet leaves the host. A peer publishes one when it advertises the address it
+/// binds to instead of the one it is reached at.
+pub fn is_unspecified_ip(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_unspecified(),
+        Protocol::Ip6(ip) => ip.is_unspecified(),
+        _ => false,
+    })
+}
+
+/// Returns true when the address names a transport destination (an IP or a DNS name), as
+/// opposed to a bare `/p2p/<peer-id>` identity, which names a peer but no way to reach it.
+pub fn has_transport(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| {
+        matches!(
+            p,
+            Protocol::Ip4(_)
+                | Protocol::Ip6(_)
+                | Protocol::Dns(_)
+                | Protocol::Dns4(_)
+                | Protocol::Dns6(_)
+                | Protocol::Dnsaddr(_)
+        )
+    })
+}
+
+/// Returns true when the address is one the node dials: it names a transport and is not an
+/// unspecified IP. The one rule for the dial list (`PeerManager::dial_addrs`) and for anything
+/// that reports on it, so the two cannot drift apart.
+pub fn is_dialable(addr: &Multiaddr) -> bool {
+    has_transport(addr) && !is_unspecified_ip(addr)
 }
 
 /// Extracts the relay server's [`PeerId`] from a circuit address of the form
@@ -313,6 +388,8 @@ pub enum NetworkEvent<Req, Res> {
         channel: ResponseChannel<Res>,
         /// The oneshot channel if the request gets cancelled at the network level.
         cancel: oneshot::Receiver<()>,
+        /// The permits taken for a request with an admission class, to keep until its work ends.
+        permits: Option<RequestPermits>,
     },
     /// Gossip message received and propagation source.
     Gossip(GossipMessage, BlsPublicKey),
@@ -552,6 +629,8 @@ where
     NewEpoch {
         /// The epoch committee.
         committee: HashSet<BlsPublicKey>,
+        /// The previous epoch's committee, whose members may still be finishing it.
+        previous: HashSet<BlsPublicKey>,
         /// Every registered validator (committee, lookahead, and each staked key the registry
         /// knows). Node records are kept in the kad store for these keys only.
         registered: HashSet<BlsPublicKey>,
@@ -794,9 +873,10 @@ where
     pub async fn new_epoch(
         &self,
         committee: HashSet<BlsPublicKey>,
+        previous: HashSet<BlsPublicKey>,
         registered: HashSet<BlsPublicKey>,
     ) -> NetworkResult<()> {
-        self.sender.send(NetworkCommand::NewEpoch { committee, registered }).await?;
+        self.sender.send(NetworkCommand::NewEpoch { committee, previous, registered }).await?;
         Ok(())
     }
 

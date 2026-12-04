@@ -54,8 +54,9 @@ where
             }
             NetworkCommand::AddTrustedPeerAndDial { bls_pubkey, network_pubkey, addr, reply } => {
                 // update peer manager
-                // Configured entries carry timestamp 0: they are hints that any signed record
-                // from the peer must supersede, and `known_peers` keeps the newer of the two.
+                // Configured entries carry timestamp 0: any signed record from the peer supersedes
+                // them in `known_peers`, while the configured address is still dialed alongside
+                // the record's (`PeerManager::dial_addrs`).
                 self.swarm.behaviour_mut().peer_manager.add_trusted_peer_and_dial(
                     bls_pubkey,
                     NetworkInfo { pubkey: network_pubkey, multiaddrs: vec![addr], timestamp: 0 },
@@ -64,7 +65,7 @@ where
             }
             NetworkCommand::AddExplicitPeer { bls_pubkey, network_pubkey, addr, reply } => {
                 // update peer manager
-                self.swarm.behaviour_mut().peer_manager.add_known_peer(
+                self.swarm.behaviour_mut().peer_manager.add_configured_peer(
                     bls_pubkey,
                     NetworkInfo {
                         pubkey: network_pubkey,
@@ -85,7 +86,7 @@ where
                     if crate::types::is_dnsaddr(&info.network_address) {
                         dnsaddrs.push(info.network_address.clone());
                     }
-                    pm.add_known_peer(
+                    pm.add_configured_peer(
                         bls,
                         NetworkInfo {
                             pubkey: info.network_key,
@@ -357,7 +358,15 @@ where
                 }
             }
             NetworkCommand::SendResponse { response, channel, reply } => {
-                let res = self.swarm.behaviour_mut().req_res.send_response(channel, response);
+                let (channel, response) = channel.into_parts(response);
+                // If libp2p refuses the answer (the request is already gone), its place is freed
+                // here and the answer goes back on `reply`; the handle reports it as an error.
+                let res = self
+                    .swarm
+                    .behaviour_mut()
+                    .req_res
+                    .send_response(channel, response)
+                    .map_err(|held| held.msg);
                 send_or_log_error!(reply, res, "SendResponse");
             }
             NetworkCommand::PendingRequestCount { reply } => {
@@ -371,7 +380,10 @@ where
                 if let Some(peer) = self.swarm.behaviour().peer_manager.bound_auth_to_peer(peer) {
                     self.swarm.behaviour_mut().peer_manager.process_penalty(peer, penalty);
                 } else {
-                    warn!(target: "peer-manager", ?peer, "unable to assess penalty for peer");
+                    // debug, not warn: gossip attributed from a registered validator's record
+                    // reaches here once per message for a key with no binding, and a validator
+                    // must not be able to fill the log of every node it is not connected to
+                    debug!(target: "peer-manager", ?peer, "unable to assess penalty for peer");
                 }
             }
             NetworkCommand::DisconnectPeer { peer_id, reply } => {
@@ -383,7 +395,11 @@ where
                 let peers = self.swarm.behaviour_mut().peer_manager.peers_for_exchange();
                 send_or_log_error!(reply, peers, "PeersForExchange");
             }
-            NetworkCommand::NewEpoch { committee, registered } => {
+            NetworkCommand::NewEpoch { committee, previous, registered } => {
+                // Members of this and the previous committee get their own share of each
+                // admitted request class; the previous ones may still be finishing their epoch.
+                let members = committee.union(&previous).copied().collect();
+                self.request_slots = self.request_limits.for_members(&members);
                 // at the start of a new epoch, each node needs to know:
                 // - the current committee, so its members are never banned
                 // - every registered validator, so their node records (and only theirs) are

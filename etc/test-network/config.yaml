@@ -40,6 +40,8 @@ networks:
       EpochCloseSeedV2: never
       CertificateFetchEpochV2: never
       Erc20PrecompileDirectCall: never
+      CertifiedTipV1: never
+      JournalResetAfterFailedTx: never
   local:
     chain_id: 487
     hardforks:
@@ -62,3 +64,5 @@ networks:
       EpochCloseSeedV2: 0
       CertificateFetchEpochV2: 0
       Erc20PrecompileDirectCall: 0
+      CertifiedTipV1: 0
+      JournalResetAfterFailedTx: 0

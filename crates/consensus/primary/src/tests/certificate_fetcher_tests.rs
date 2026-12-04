@@ -1,7 +1,10 @@
 //! Certificate fetcher tests
 
 use crate::{
-    certificate_fetcher::CertificateFetcher,
+    certificate_fetcher::{
+        CertificateFetcher, STALE_SKIP_ROUNDS_CATCHUP_THRESHOLD,
+        STALE_SKIP_ROUNDS_FALLBACK_THRESHOLD,
+    },
     consensus_bus::NodeMode,
     error::CertManagerError,
     network::{PrimaryRequest, PrimaryResponse},
@@ -9,10 +12,15 @@ use crate::{
     ConsensusBus,
 };
 use assert_matches::assert_matches;
-use rayls_consensus_network::types::{NetworkCommand, NetworkHandle};
+use rayls_consensus_network::{
+    error::NetworkError,
+    types::{NetworkCommand, NetworkHandle},
+    OutboundFailure,
+};
 use rayls_infrastructure_storage::{mem_db::MemDatabase, CertificateStore, PayloadStore};
 use rayls_infrastructure_types::{
-    BlsSignature, Certificate, Hash as _, Header, Round, SignatureVerificationState, TaskManager,
+    BlsSignature, Certificate, CommittedSubDag, ConsensusHeader, Epoch, Hash as _, Header,
+    ReputationScores, Round, SignatureVerificationState, TaskManager,
 };
 use rayls_testing_test_utils_committee::CommitteeFixture;
 use std::{collections::BTreeSet, time::Duration};
@@ -443,18 +451,24 @@ fn epoch_stamp_follows_the_fork_at_the_next_block() {
     assert_eq!(epoch_stamp(Some(u64::MAX), u64::MAX, 1), Some(1));
 }
 
+/// The highest round the fetcher under test already has from every authority.
+const STORED_ROUND: Round = 1;
+
 /// A certificate fetcher for the first authority, and the requests it sends.
 struct FetcherUnderTest {
     /// Requests the fetcher sends to peers.
     requests: mpsc::Receiver<NetworkCommand<PrimaryRequest, PrimaryResponse>>,
+    /// The fetcher's bus, to change its node mode.
+    consensus_bus: ConsensusBus,
     /// Keeps the fetcher's tasks running.
     _task_manager: TaskManager,
 }
 
 impl FetcherUnderTest {
-    /// Start a fetcher that already has its low rounds from every authority, plus `extra`.
+    /// Start a fetcher that has round [STORED_ROUND] from every authority, plus `extra`.
     ///
-    /// It then receives a certificate whose parents it lacks, so it starts fetching.
+    /// The network tip is in the node's own epoch, so the node fetches in it. It then receives
+    /// a certificate whose parents it lacks, so it starts fetching.
     async fn start(
         fixture: &CommitteeFixture<MemDatabase>,
         extra: Vec<Certificate>,
@@ -467,6 +481,7 @@ impl FetcherUnderTest {
         let store = primary.consensus_config().node_storage().clone();
         let cb = ConsensusBus::new();
         cb.node_mode().send_replace(mode);
+        publish_network_tip(&cb, fixture.committee().epoch());
         let task_manager = TaskManager::default();
         let synchronizer = StateSynchronizer::new(
             primary.consensus_config(),
@@ -510,7 +525,7 @@ impl FetcherUnderTest {
         let result = synchronizer.process_peer_certificate(trigger).await;
         assert_matches!(result, Err(CertManagerError::Pending(_)));
 
-        Self { requests, _task_manager: task_manager }
+        Self { requests, consensus_bus: cb, _task_manager: task_manager }
     }
 
     /// The next missing-certificates request, with the channel for its answer.
@@ -533,6 +548,96 @@ impl FetcherUnderTest {
             }
         }
     }
+
+    /// Fail if the fetcher asks for certificates within `period`, or has stopped.
+    async fn assert_no_fetch(&mut self, period: Duration) {
+        sleep(period).await;
+        loop {
+            let command = match self.requests.try_recv() {
+                Ok(command) => command,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => panic!("fetcher stopped"),
+            };
+            if let NetworkCommand::SendRequest { request, .. } = command {
+                assert!(
+                    !matches!(
+                        request,
+                        PrimaryRequest::MissingCertificates { .. }
+                            | PrimaryRequest::MissingCertificatesInEpoch { .. }
+                    ),
+                    "fetched certificates in an epoch the network has left"
+                );
+            }
+        }
+    }
+
+    /// Publish a network tip whose leader is in `epoch`, as the state-sync walk does.
+    fn set_network_tip(&self, epoch: Epoch) {
+        publish_network_tip(&self.consensus_bus, epoch);
+    }
+}
+
+/// Publish a network tip whose leader is in `epoch` on `consensus_bus`.
+fn publish_network_tip(consensus_bus: &ConsensusBus, epoch: Epoch) {
+    let mut leader = Certificate::default();
+    leader.header.epoch = epoch;
+    let sub_dag = CommittedSubDag::new(vec![], leader, 1, ReputationScores::default(), None);
+    let tip = ConsensusHeader { sub_dag, number: 1, ..Default::default() };
+    consensus_bus.last_consensus_header().send_replace(tip);
+}
+
+/// Long enough for several periodic probes while catching up.
+const SEVERAL_PROBES: Duration = Duration::from_secs(60);
+
+/// A node catching up does not fetch certificates in an epoch the network has left.
+///
+/// It replays that epoch from consensus headers and cannot rejoin in it. Peers would only
+/// send the epoch's kept tail, whose oldest parents no one holds, again on every fetch.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_catching_up_node_does_not_fetch_in_an_epoch_the_network_left() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let epoch = fixture.committee().epoch();
+    let peers = fixture.committee().size() - 1;
+
+    let mut fetcher = FetcherUnderTest::start(&fixture, vec![], NodeMode::CvvInactive).await;
+    // a tip in the node's own epoch does not stop it; a catching-up node asks every peer at once
+    let mut replies = vec![];
+    for _ in 0..peers {
+        let (_, reply) = tokio::time::timeout(SEVERAL_PROBES, fetcher.next_request())
+            .await
+            .expect("the node did not fetch in its own epoch");
+        replies.push(reply);
+    }
+
+    // the network moves on while the node is still catching up in this epoch
+    fetcher.set_network_tip(epoch + 1);
+    for reply in replies {
+        let _ = reply.send(Ok(PrimaryResponse::RequestedCertificates(vec![])));
+    }
+    fetcher.assert_no_fetch(SEVERAL_PROBES).await;
+}
+
+/// An active validator still finishing an epoch the network has left keeps fetching.
+///
+/// Peers keep the closed epoch's tail for it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_active_node_fetches_in_an_epoch_the_network_left() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let epoch = fixture.committee().epoch();
+    let peers = fixture.committee().size() - 1;
+
+    let mut fetcher = FetcherUnderTest::start(&fixture, vec![], NodeMode::CvvActive).await;
+    // the network moves on; an active node asks one peer at a time, none has anything
+    fetcher.set_network_tip(epoch + 1);
+    for _ in 0..peers {
+        let (_, reply) = fetcher.next_request().await;
+        let _ = reply.send(Ok(PrimaryResponse::RequestedCertificates(vec![])));
+    }
+
+    // a later fetch, which goes through the epoch check, still asks
+    tokio::time::timeout(SEVERAL_PROBES, fetcher.next_request())
+        .await
+        .expect("the active node stopped fetching");
 }
 
 /// A request names only committee members, even when the store holds other origins.
@@ -554,4 +659,170 @@ async fn fetch_request_names_only_committee_members() {
     let committee = fixture.committee();
     assert_eq!(skip_rounds.len(), committee.size());
     assert!(skip_rounds.keys().all(|origin| committee.is_authority(origin)));
+}
+
+/// Busy peers are not failures, so the fetcher keeps its skip rounds.
+///
+/// Repeated failures make the fetcher drop its skip rounds and ask for everything.
+/// Doing that because peers are busy would only add to their load.
+/// An active node asks one peer at a time, and a catching-up node asks every peer at once.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn busy_peers_do_not_trigger_the_stale_session_fallback() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let peers = fixture.committee().size() - 1;
+    // Answer busy for more fetch rounds than the fallback needs, in either node mode.
+    let threshold = STALE_SKIP_ROUNDS_FALLBACK_THRESHOLD.max(STALE_SKIP_ROUNDS_CATCHUP_THRESHOLD);
+    let busy_answers = (threshold as usize + 1) * peers;
+
+    for mode in [NodeMode::CvvActive, NodeMode::CvvInactive] {
+        let mut fetcher = FetcherUnderTest::start(&fixture, vec![], mode).await;
+        for _ in 0..busy_answers {
+            let (request, reply) = fetcher.next_request().await;
+            let (lower_bound, _) = request.get_bounds(max_skip_rounds(), |_| true).unwrap();
+            assert_eq!(lower_bound, STORED_ROUND, "{mode:?}: busy answers dropped the skip rounds");
+            let _ = reply.send(Ok(PrimaryResponse::Busy));
+        }
+    }
+}
+
+/// Busy rounds slow an active node down, as failed rounds do.
+///
+/// Otherwise one member that always answers busy would stop it from backing off.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn busy_rounds_grow_the_backoff() {
+    // Enough rounds for the backoff to outlast one fetch round.
+    const ROUNDS: usize = 12;
+
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let peers = fixture.committee().size() - 1;
+    let mut fetcher = FetcherUnderTest::start(&fixture, vec![], NodeMode::CvvActive).await;
+
+    // When each fetch round sends its first request.
+    let mut starts = vec![];
+    for _ in 0..ROUNDS {
+        for peer in 0..peers {
+            let (_, reply) = fetcher.next_request().await;
+            if peer == 0 {
+                starts.push(tokio::time::Instant::now());
+            }
+            let _ = reply.send(Ok(PrimaryResponse::Busy));
+        }
+    }
+    let gaps: Vec<_> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(gaps.last() > gaps.first(), "busy rounds did not grow the backoff: {gaps:?}");
+    let metrics = &fetcher.consensus_bus.primary_metrics().node_metrics;
+    assert!(metrics.certificate_fetcher_consecutive_busy.get() > 0, "busy rounds not shown");
+}
+
+/// Busy rounds while catching up do not delay the first fetch once active.
+///
+/// Catching up never backs off, so those rounds must not count once active.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn busy_rounds_while_catching_up_do_not_delay_the_active_node() {
+    // Enough rounds to reach the backoff cap, had they counted.
+    const ROUNDS: usize = 20;
+    // Well under the backoff cap, and above one fetch round.
+    const FIRST_FETCH_WITHIN: Duration = Duration::from_secs(20);
+
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let peers = fixture.committee().size() - 1;
+    let mut fetcher = FetcherUnderTest::start(&fixture, vec![], NodeMode::CvvInactive).await;
+    let busy = || Ok(PrimaryResponse::Busy);
+
+    // A catching-up node asks every peer at once, and every peer is busy.
+    for _ in 0..ROUNDS * peers {
+        let (_, reply) = fetcher.next_request().await;
+        let _ = reply.send(busy());
+    }
+
+    // The node becomes active, e.g. from certificates it got by gossip.
+    fetcher.consensus_bus.node_mode().send_replace(NodeMode::CvvActive);
+    let switched = tokio::time::Instant::now();
+    let _ = fetcher.next_request().await;
+    let waited = switched.elapsed();
+    assert!(waited < FIRST_FETCH_WITHIN, "first active fetch waited {waited:?}");
+}
+
+/// One busy peer does not hide that the other peers sent nothing usable.
+///
+/// Peers that have nothing to send is the case the stale-session fallback is for.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn one_busy_peer_does_not_hide_empty_answers() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let peers = fixture.committee().size() - 1;
+
+    // The other peers send an empty answer, or one we cannot decode.
+    for malformed in [false, true] {
+        let mut fetcher = FetcherUnderTest::start(&fixture, vec![], NodeMode::CvvInactive).await;
+
+        // A catching-up node asks every peer at once, so each fetch round is `peers` requests.
+        // The first peer of each round is busy.
+        // Nothing is garbage collected in this test, so the fallback asks from round 0.
+        let gc_round = 0;
+        'rounds: for fetch_round in 0..=STALE_SKIP_ROUNDS_CATCHUP_THRESHOLD {
+            for peer in 0..peers {
+                let (request, reply) = fetcher.next_request().await;
+                let (lower_bound, _) = request.get_bounds(max_skip_rounds(), |_| true).unwrap();
+                if fetch_round == STALE_SKIP_ROUNDS_CATCHUP_THRESHOLD {
+                    assert_eq!(lower_bound, gc_round, "no fallback, malformed {malformed}");
+                    break 'rounds;
+                }
+                assert_eq!(lower_bound, STORED_ROUND);
+                let answer = if peer == 0 {
+                    Ok(PrimaryResponse::Busy)
+                } else if malformed {
+                    let io = std::io::Error::new(std::io::ErrorKind::InvalidData, "bad answer");
+                    Err(NetworkError::Outbound(OutboundFailure::Io(io)))
+                } else {
+                    Ok(PrimaryResponse::RequestedCertificates(vec![]))
+                };
+                let _ = reply.send(answer);
+            }
+        }
+    }
+}
+
+/// An unreachable peer or a local send error does not hide busy answers.
+///
+/// One validator down is common, often while the others are busy.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_unreachable_peer_does_not_hide_busy_answers() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let peers = fixture.committee().size() - 1;
+    let threshold = STALE_SKIP_ROUNDS_FALLBACK_THRESHOLD.max(STALE_SKIP_ROUNDS_CATCHUP_THRESHOLD);
+
+    // How the first peer fails: no error means it never answers.
+    type Failure = fn() -> Option<NetworkError>;
+    let failures: [(&str, Failure); 6] = [
+        ("disconnected", || Some(NetworkError::Disconnected)),
+        ("dial", || Some(NetworkError::Dial("refused".into()))),
+        ("channel closed", || Some(NetworkError::ChannelSender("closed".into()))),
+        ("queue overflow", || Some(NetworkError::RequestQueueOverflow)),
+        ("ack closed", || Some(NetworkError::AckChannelClosed("dropped".into()))),
+        ("silent", || None),
+    ];
+
+    for mode in [NodeMode::CvvActive, NodeMode::CvvInactive] {
+        for (case, failure) in failures {
+            let mut fetcher = FetcherUnderTest::start(&fixture, vec![], mode).await;
+            // Requests the silent peer never answers, kept open so they time out.
+            let mut unanswered = vec![];
+            // In each fetch round the first peer is unreachable and the rest busy.
+            for _ in 0..=threshold {
+                for peer in 0..peers {
+                    let (request, reply) = fetcher.next_request().await;
+                    let (lower_bound, _) = request.get_bounds(max_skip_rounds(), |_| true).unwrap();
+                    assert_eq!(lower_bound, STORED_ROUND, "{mode:?}, {case}");
+                    if peer > 0 {
+                        let busy = PrimaryResponse::Busy;
+                        let _ = reply.send(Ok(busy));
+                    } else if let Some(error) = failure() {
+                        let _ = reply.send(Err(error));
+                    } else {
+                        unanswered.push(reply);
+                    }
+                }
+            }
+        }
+    }
 }

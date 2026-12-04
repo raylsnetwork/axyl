@@ -85,13 +85,17 @@ pub struct RaylsEvm<DB: Database, I = NoOpInspector, PRECOMPILE = PrecompilesMap
         EthFrame,
     >,
     inspect: bool,
+    /// Whether the journal is reset after a transaction that fails (the
+    /// `JournalResetAfterFailedTx` fork, read for this EVM's block). See [`Evm::transact_raw`].
+    reset_journal_after_failed_tx: bool,
 }
 
 impl<DB: Database, I, PRECOMPILE> RaylsEvm<DB, I, PRECOMPILE> {
     /// Creates a new Ethereum EVM instance.
     ///
     /// The `inspect` argument determines whether the configured [`Inspector`] of the given
-    /// [`RevmEvm`] should be invoked on [`Evm::transact`].
+    /// [`RevmEvm`] should be invoked on [`Evm::transact`]. `reset_journal_after_failed_tx` is
+    /// whether the `JournalResetAfterFailedTx` fork is active at the EVM's block.
     pub const fn new(
         evm: RevmEvm<
             RaylsEvmContext<DB>,
@@ -101,8 +105,9 @@ impl<DB: Database, I, PRECOMPILE> RaylsEvm<DB, I, PRECOMPILE> {
             EthFrame,
         >,
         inspect: bool,
+        reset_journal_after_failed_tx: bool,
     ) -> Self {
-        Self { inner: evm, inspect }
+        Self { inner: evm, inspect, reset_journal_after_failed_tx }
     }
 
     /// Consumes self and return the inner EVM instance.
@@ -169,6 +174,18 @@ where
         self.cfg.chain_id
     }
 
+    /// Run one transaction and take its state changes out of the journal.
+    ///
+    /// A transaction that fails here (not valid: a used nonce, not enough balance, ...) leaves
+    /// no state changes: revm discards them and raises the journal's transaction id. Before the
+    /// `JournalResetAfterFailedTx` fork the journal is left like that, and the next transaction
+    /// that succeeds in the same block runs with transaction id 1. revm 34 gives an account it
+    /// loads as missing the id of the first such load in the process, normally 0, so the second
+    /// access to such an address in that transaction counts as cold again. Two effects: it costs
+    /// 2,500 gas more, and an account the transaction created loses the mark "created in this
+    /// transaction", so a `SELFDESTRUCT` in the same transaction does not remove it. From the
+    /// fork on, the journal is reset after a failed transaction too, which is what revm's own
+    /// `transact` does.
     fn transact_raw(&mut self, mut tx: Self::Tx) -> Result<ResultAndState, Self::Error> {
         let simulating = self.cfg.disable_base_fee;
         let rls = match rls_gas(&mut tx, self.cfg.chain_id, self.block.basefee, simulating) {
@@ -186,18 +203,25 @@ where
         }
 
         let mut handler = RaylsEvmHandler::with_rls(rls);
-        let res = if self.inspect {
-            self.inner.ctx.set_tx(tx);
-            handler.inspect_run(&mut self.inner).map(|result| {
-                let state = self.ctx_mut().journal_mut().finalize();
-                ResultAndState::new(result, state)
-            })
+        self.inner.ctx.set_tx(tx);
+        let result = if self.inspect {
+            handler.inspect_run(&mut self.inner)
         } else {
-            self.inner.ctx.set_tx(tx);
-            handler.run(&mut self.inner).map(|result| {
+            handler.run(&mut self.inner)
+        };
+        let res = match result {
+            Ok(result) => {
                 let state = self.ctx_mut().journal_mut().finalize();
-                ResultAndState::new(result, state)
-            })
+                Ok(ResultAndState::new(result, state))
+            }
+            Err(error) => {
+                if self.reset_journal_after_failed_tx {
+                    // revm has reverted the transaction already; what is left are accounts it
+                    // loaded, with no changes
+                    let _ = self.ctx_mut().journal_mut().finalize();
+                }
+                Err(error)
+            }
         };
 
         if rls.is_some() {

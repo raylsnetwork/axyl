@@ -86,6 +86,20 @@ pub struct NetworkMetrics {
     /// to and has had a circuit through; a `registered` that grows on its own is the signature
     /// of a peer id being granted relay status without a circuit.
     pub relay_peer_addr_set_size: IntGaugeVec,
+    /// Gossip messages dropped by `verify_gossip` because the author was not on the topic's
+    /// publisher list or had no peer id to BLS binding, per `(topic, kad_type)`. Neither
+    /// forwarded nor penalized. On a node behind a committee rotation this is the sign that it
+    /// is dropping its new committee's traffic; on a node under attack it counts the forged
+    /// messages that reached it.
+    pub gossip_ignored: IntCounterVec,
+    /// Requests refused by admission because too many jobs were running, by class, by the limit
+    /// that refused them, and by swarm (primary/worker).
+    pub request_admission_busy: IntCounterVec,
+    /// Inbound connections refused because the peer already held its share of connections, by
+    /// tier (`important` for validators and trusted peers, `other` for the rest) and by
+    /// swarm (primary/worker). An `important` refusal on an honest network means the share is
+    /// too small for its topology.
+    pub connections_refused_over_limit: IntCounterVec,
 }
 
 impl NetworkMetrics {
@@ -209,6 +223,24 @@ impl NetworkMetrics {
                 "relay_peer_addr_set_size",
                 "Size of the peer manager's relay peer addr sets (registered, configured, pending, circuits)",
                 &["set", "swarm"],
+                registry
+            )?,
+            gossip_ignored: register_int_counter_vec_with_registry!(
+                "gossip_ignored",
+                "Gossip dropped without forwarding or penalty: author not on the topic's publisher list or unbound",
+                &["topic", "kad_type"],
+                registry
+            )?,
+            request_admission_busy: register_int_counter_vec_with_registry!(
+                "request_admission_busy",
+                "Requests refused by admission because too many jobs were running",
+                &["class", "limit", "swarm"],
+                registry
+            )?,
+            connections_refused_over_limit: register_int_counter_vec_with_registry!(
+                "connections_refused_over_limit",
+                "Inbound connections refused because the peer already held its share of connections",
+                &["tier", "swarm"],
                 registry
             )?,
         })

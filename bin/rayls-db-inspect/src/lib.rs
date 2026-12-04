@@ -92,5 +92,6 @@ pub fn run(cli: &Cli) -> eyre::Result<Report> {
             Report::StateRootCheck(report::state_root::state_root_check(&dbs)?)
         }
         Command::Summary { .. } => Report::Summary(report::summary::summary(&open_all()?)?),
+        Command::KadRecords { .. } => Report::KadRecords(report::kad::kad_records(&open_all()?)?),
     })
 }

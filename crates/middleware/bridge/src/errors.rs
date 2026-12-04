@@ -136,6 +136,27 @@ pub enum SubscriberError {
     /// are behaving correctly and may indicate either a worker bug or data corruption.
     #[error("A fetched batch is missing from the collection.")]
     MissingFetchedBatch(BlockHash),
+
+    /// A consensus block received during catch-up does not link to this node's stored chain: its
+    /// parent is neither the block caught up just before it nor this node's stored block one
+    /// number below it.
+    ///
+    /// The node cannot compute the block's reputation scores without its parent, and scores
+    /// started from zero would make it elect different leaders than the committee once it reads
+    /// them back. Only a damaged consensus database gives a stored chain that does not link, so
+    /// this stops the node until an operator restores it.
+    #[error(
+        "consensus block {number} has parent {parent_hash}, but the stored block below it is {}. Restore this node's chain data from a snapshot or resync it from genesis",
+        .stored.map_or_else(|| "missing".to_string(), |hash| hash.to_string())
+    )]
+    CatchupParentMissing {
+        /// The number of the block received during catch-up.
+        number: u64,
+        /// The parent hash the block names.
+        parent_hash: BlockHash,
+        /// The digest of this node's stored block at `number - 1`, if it has one.
+        stored: Option<BlockHash>,
+    },
 }
 
 impl SubscriberError {

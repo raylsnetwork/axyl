@@ -31,14 +31,15 @@ const SEED: u64 = 0x5eed;
 /// How long the subscriber gets to take a commit or to stop.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// A commit at `number` whose leader is `author`'s certificate of `(epoch, round)`, carrying
-/// `batch`.
+/// A commit at `number` on `parent_hash` whose leader is `author`'s certificate of
+/// `(epoch, round)`, carrying `batch`.
 fn commit(
     fixture: &CommitteeFixture<MemDatabase>,
     author: &AuthorityIdentifier,
     epoch: Epoch,
     round: Round,
     number: u64,
+    parent_hash: B256,
     batch: Batch,
 ) -> ConsensusHeader {
     let header = HeaderBuilder::default()
@@ -52,7 +53,7 @@ fn commit(
     let leader = fixture.certificate(&header);
     let sub_dag =
         CommittedSubDag::new(vec![leader.clone()], leader, 0, ReputationScores::default(), None);
-    ConsensusHeader { parent_hash: B256::default(), sub_dag, number, extra: B256::default() }
+    ConsensusHeader { parent_hash, sub_dag, number, extra: B256::default() }
 }
 
 /// The two fixtures: epoch 0 with four validators, and epoch 1 where a fifth one joined.
@@ -98,7 +99,7 @@ fn batches(count: usize) -> Vec<Batch> {
 }
 
 /// Spawns the subscriber of the node with `config` on `consensus_bus`, served `batches` by peers.
-fn spawn(
+pub(crate) fn spawn(
     config: &ConsensusConfig<MemDatabase>,
     mode: NodeMode,
     batches: &[Batch],
@@ -141,7 +142,7 @@ fn spawn(
 }
 
 /// Resends `headers` until the subscriber outputs one: a broadcast with no listener is lost.
-async fn send_until_taken(
+pub(crate) async fn send_until_taken(
     consensus_bus: &ConsensusBus,
     outputs: &mut impl RaylsReceiver<ConsensusOutput>,
     headers: Vec<ConsensusHeader>,
@@ -163,7 +164,7 @@ async fn send_until_taken(
 }
 
 /// Stops the subscriber and checks that commit `number` is stored from the `expected` leader.
-async fn assert_stored(
+pub(crate) async fn assert_stored(
     mode: NodeMode,
     config: &ConsensusConfig<MemDatabase>,
     mut task_manager: TaskManager,
@@ -203,9 +204,10 @@ async fn sync_across_validator_join(mode: NodeMode, next_epoch_keys: bool) -> ey
 
     // 1: an epoch-0 commit; 2: the new validator's first epoch-1 commit; 2 again: an epoch-0 one.
     let batches = batches(3);
-    let control = commit(&before, &old_member, 0, 2, 1, batches[0].clone());
-    let joined_commit = commit(&after, &joined, 1, 2, 2, batches[1].clone());
-    let same_number = commit(&before, &old_member, 0, 4, 2, batches[2].clone());
+    let genesis = ConsensusHeader::default().digest();
+    let control = commit(&before, &old_member, 0, 2, 1, genesis, batches[0].clone());
+    let joined_commit = commit(&after, &joined, 1, 2, 2, control.digest(), batches[1].clone());
+    let same_number = commit(&before, &old_member, 0, 4, 2, control.digest(), batches[2].clone());
     assert_eq!(joined_commit.sub_dag.leader_epoch(), 1);
 
     let consensus_bus = ConsensusBus::new();
@@ -271,8 +273,10 @@ async fn earlier_epoch_commit_is_dropped() -> eyre::Result<()> {
 
     // 1: a signed epoch-0 straggler past the anchor; 1 again: the epoch-1 commit.
     let batches = batches(2);
-    let straggler = commit(&before, &old_member, 0, 10, 1, batches[0].clone());
-    let current = commit(&after, &after.first_authority().id(), 1, 2, 1, batches[1].clone());
+    let genesis = ConsensusHeader::default().digest();
+    let straggler = commit(&before, &old_member, 0, 10, 1, genesis, batches[0].clone());
+    let current =
+        commit(&after, &after.first_authority().id(), 1, 2, 1, genesis, batches[1].clone());
     let expected = current.sub_dag.leader.digest();
 
     let consensus_bus = ConsensusBus::new();

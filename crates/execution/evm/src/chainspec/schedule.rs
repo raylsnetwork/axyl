@@ -63,6 +63,13 @@ impl RaylsHardFork {
             // delegate frames into 0x0400, so replaying pre-activation history must keep accepting
             // them.
             ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Never),
+            // Never until SRE schedules an activation block, any one after every node runs a
+            // release that serves its certified tip.
+            ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
+            // Never until SRE schedules an activation block: changes the gas and the state of the
+            // first transaction that succeeds after a skipped one, so every node must run a
+            // release that knows the fork before it activates.
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
 
@@ -87,14 +94,21 @@ impl RaylsHardFork {
             ScheduledFork::new(Self::OutputSeqNormalization, ForkCondition::Block(17_300_000)),
             ScheduledFork::new(Self::SenderAffinityLoadBalancing, ForkCondition::Block(17_300_000)),
             ScheduledFork::new(Self::Eip161EmptyAccountGuard, ForkCondition::Block(22_075_500)),
-            // Never until SRE schedules an activation block: changes epoch-closing block hashes.
-            ScheduledFork::new(Self::EpochCloseSeedV2, ForkCondition::Never),
-            // Never until SRE schedules an activation block: switches a network request format,
-            // and nodes that have not upgraded cannot decode the new one.
-            ScheduledFork::new(Self::CertificateFetchEpochV2, ForkCondition::Never),
-            // Never until SRE schedules an activation block: changes the state transition for
-            // delegate frames into 0x0400 (see devnet note).
-            ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Never),
+            // v1.5.2 forks. Every node must run a release carrying this schedule before this
+            // block: EpochCloseSeedV2 changes epoch-closing block hashes, CertificateFetchEpochV2
+            // switches to a request format older nodes cannot decode, and
+            // Erc20PrecompileDirectCall changes the state transition for delegate frames
+            // into 0x0400.
+            ScheduledFork::new(Self::EpochCloseSeedV2, ForkCondition::Block(24_525_000)),
+            ScheduledFork::new(Self::CertificateFetchEpochV2, ForkCondition::Block(24_525_000)),
+            ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Block(24_525_000)),
+            // Never until SRE schedules an activation block, any one after every node runs a
+            // release that serves its certified tip.
+            ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
+            // Never until SRE schedules an activation block: changes the gas and the state of the
+            // first transaction that succeeds after a skipped one, so every node must run a
+            // release that knows the fork before it activates.
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
 
@@ -119,14 +133,21 @@ impl RaylsHardFork {
             ScheduledFork::new(Self::OutputSeqNormalization, ForkCondition::Block(12_231_705)),
             ScheduledFork::new(Self::SenderAffinityLoadBalancing, ForkCondition::Block(12_231_705)),
             ScheduledFork::new(Self::Eip161EmptyAccountGuard, ForkCondition::Block(13_832_605)),
-            // Never until SRE schedules an activation block: changes epoch-closing block hashes.
-            ScheduledFork::new(Self::EpochCloseSeedV2, ForkCondition::Never),
-            // Never until SRE schedules an activation block: switches a network request format,
-            // and nodes that have not upgraded cannot decode the new one.
-            ScheduledFork::new(Self::CertificateFetchEpochV2, ForkCondition::Never),
-            // Never until SRE schedules an activation block: changes the state transition for
-            // delegate frames into 0x0400 (see devnet note).
-            ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Never),
+            // v1.5.2 forks. Every node must run a release carrying this schedule before this
+            // block: EpochCloseSeedV2 changes epoch-closing block hashes, CertificateFetchEpochV2
+            // switches to a request format older nodes cannot decode, and
+            // Erc20PrecompileDirectCall changes the state transition for delegate frames
+            // into 0x0400.
+            ScheduledFork::new(Self::EpochCloseSeedV2, ForkCondition::Block(15_572_000)),
+            ScheduledFork::new(Self::CertificateFetchEpochV2, ForkCondition::Block(15_572_000)),
+            ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Block(15_572_000)),
+            // Never until SRE schedules an activation block, any one after every node runs a
+            // release that serves its certified tip.
+            ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
+            // Never until SRE schedules an activation block: changes the gas and the state of the
+            // first transaction that succeeds after a skipped one, so every node must run a
+            // release that knows the fork before it activates.
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
 
@@ -163,6 +184,8 @@ impl RaylsHardFork {
             ScheduledFork::new(Self::CertificateFetchEpochV2, ForkCondition::Block(0)),
             // Local is ephemeral: activate from genesis so the direct-call guard is exercised.
             ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Block(0)),
+            ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Block(0)),
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Block(0)),
         ]
     }
 

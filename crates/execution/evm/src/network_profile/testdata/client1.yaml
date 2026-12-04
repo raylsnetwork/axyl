@@ -25,6 +25,8 @@ networks:
       EpochCloseSeedV2: never
       CertificateFetchEpochV2: never
       Erc20PrecompileDirectCall: never
+      CertifiedTipV1: never
+      JournalResetAfterFailedTx: never
   testnet:
     chain_id: 7295799
     hardforks:
@@ -47,3 +49,5 @@ networks:
       EpochCloseSeedV2: never
       CertificateFetchEpochV2: never
       Erc20PrecompileDirectCall: never
+      CertifiedTipV1: never
+      JournalResetAfterFailedTx: never

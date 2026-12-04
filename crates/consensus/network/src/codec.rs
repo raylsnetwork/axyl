@@ -1,6 +1,9 @@
 //! Codec for encoding/decoding consensus network messages.
 
-use crate::PeerExchangeMap;
+use crate::{
+    admission::{AdmissionClass, RequestPermits},
+    PeerExchangeMap,
+};
 use async_trait::async_trait;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::{request_response::Codec, StreamProtocol};
@@ -24,6 +27,60 @@ pub trait RLMessage:
     /// Function to intercept peer exchange messages at the network layer before passing to the
     /// application layer. Only the network layer needs peer exchange messages.
     fn peer_exchange_msg(&self) -> Option<PeerExchangeMap>;
+
+    /// The admission class of this message, for a request the network limits per peer.
+    ///
+    /// Such a request takes a permit in the swarm loop before it is forwarded, and the
+    /// application keeps the permit until the work behind the request ends. Requests
+    /// without a class are forwarded as they come.
+    fn admission_class(&self) -> Option<AdmissionClass> {
+        None
+    }
+
+    /// The admission class bounding our answer to this request, for an answer the network
+    /// limits per peer while it is written.
+    ///
+    /// Such a request takes this class's permits in the swarm loop, before its
+    /// [`admission_class`](Self::admission_class) permits. They go with the answer until libp2p
+    /// is done writing it, so a peer that does not read holds them until its request times out.
+    fn response_admission_class(&self) -> Option<AdmissionClass> {
+        None
+    }
+
+    /// The answer to a request refused by admission, for a response type that has one.
+    ///
+    /// A request whose class is declared but whose response type has no busy answer is
+    /// dropped on refusal, which the requester sees as a failed request.
+    fn busy() -> Option<Self> {
+        None
+    }
+}
+
+/// A response on its way to or from a peer.
+///
+/// An answer this node sends carries the permits of its request's answer class
+/// ([`RLMessage::response_admission_class`]). libp2p hands it to [`RLCodec`] to write and drops it
+/// when the write ends, however it ends, which gives the permits back. A response read from a peer
+/// holds none.
+#[derive(Debug)]
+pub struct HeldResponse<Res> {
+    /// The response itself.
+    pub(crate) msg: Res,
+    /// The answer-class permits, kept until the write ends.
+    pub(crate) guard: Option<RequestPermits>,
+}
+
+impl<Res> HeldResponse<Res> {
+    /// The response, giving back any permits it held.
+    pub fn into_inner(self) -> Res {
+        self.msg
+    }
+}
+
+impl<Res> From<Res> for HeldResponse<Res> {
+    fn from(msg: Res) -> Self {
+        Self { msg, guard: None }
+    }
 }
 
 /// The Rayls Network request/response codec for consensus messages between peers.
@@ -178,7 +235,7 @@ where
 {
     type Protocol = StreamProtocol;
     type Request = Req;
-    type Response = Res;
+    type Response = HeldResponse<Res>;
 
     async fn read_request<T>(
         &mut self,
@@ -199,7 +256,7 @@ where
     where
         T: AsyncRead + Unpin + Send,
     {
-        self.decode_message(io).await
+        self.decode_message::<T, Res>(io).await.map(HeldResponse::from)
     }
 
     async fn write_request<T>(
@@ -223,6 +280,8 @@ where
     where
         T: AsyncWrite + Unpin + Send,
     {
-        self.encode_message(io, res).await
+        // The guard lives until this write ends, written, failed or dropped with the future.
+        let HeldResponse { msg, guard: _guard } = res;
+        self.encode_message(io, msg).await
     }
 }

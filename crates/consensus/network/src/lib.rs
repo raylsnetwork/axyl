@@ -3,6 +3,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
+pub mod admission;
 mod codec;
 mod consensus;
 pub mod error;
@@ -12,16 +13,17 @@ mod peers;
 pub mod types;
 
 // export types
-pub use codec::{RLCodec, RLMessage};
+pub use codec::{HeldResponse, RLCodec, RLMessage};
 pub use consensus::ConsensusNetwork;
 pub use metrics::*;
 pub use peers::{PeerExchangeMap, Penalty};
+pub use types::ResponseChannel;
 
 // re-export specific libp2p types
 pub use libp2p::{
     gossipsub::{Message as GossipMessage, TopicHash},
     identity::PeerId,
-    request_response::ResponseChannel,
+    request_response::OutboundFailure,
     Multiaddr,
 };
 #[cfg(test)]

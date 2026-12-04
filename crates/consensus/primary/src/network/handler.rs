@@ -16,30 +16,31 @@ use crate::{
     ConsensusBus, NodeMode, RecentlyExecutedBlocks,
 };
 use parking_lot::Mutex;
-use rayls_consensus_network::GossipMessage;
+use rayls_consensus_network::{admission::RequestPermits, GossipMessage};
 use rayls_infrastructure_config::{ConsensusConfig, LibP2pConfig};
 use rayls_infrastructure_storage::{
-    tables::ConsensusBlocks, CertScope, CertificateStore, ConsensusStore, EpochStore,
-    ProposerStore, VoteDigestStore,
+    tables::{
+        CertifiedTips, ConsensusBlockNumbersByDigest, ConsensusBlocks, EpochCerts, EpochRecords,
+    },
+    CertScope, CertificateStore, ConsensusStore, EpochStore, ProposerStore, VoteDigestStore,
 };
 use rayls_infrastructure_types::{
     ensure,
     error::{CertificateError, HeaderError, HeaderResult},
-    now, to_intent_message, try_decode, AuthorityIdentifier, B256Map, BlockHash, BlockNumHash,
-    BlsPublicKey, Certificate, CertificateDigest, ConsensusHeader, Database, Epoch,
-    EpochCertificate, EpochRecord, Hash as _, Header, ProtocolSignature, RaylsSender as _, Round,
-    SignatureVerificationState, Vote, VotesAggregator,
+    now, to_intent_message, try_decode, AuthorityIdentifier, BlockHash, BlockNumHash, BlsPublicKey,
+    BlsSignature, Certificate, CertificateDigest, CertifiedHead, CertifiedTip, ConsensusHeader,
+    Database, Epoch, EpochCertificate, EpochRecord, Hash as _, Header, ProtocolSignature,
+    RaylsSender as _, Round, SignatureVerificationState, Vote, B256,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::oneshot, time::Instant};
+use tokio::time::Instant;
 use tracing::{debug, error, info, trace, warn};
 
 const MAX_AUTH_LAST_VOTE_ENTRIES: usize = 1000;
-const MAX_CONSENSUS_CERTS_ENTRIES: usize = 100;
 /// How long `committed_round` must stay flat, while verdicts keep saying behind, before demoting
 /// to `CvvInactive`. Any commit advance resets the clock, so a node catching up or mid epoch/mode
 /// transition never trips it; only one stuck for the whole window does.
@@ -98,6 +99,83 @@ impl BehindTracker {
     }
 }
 
+/// The highest-numbered verified consensus results of each signer, counted toward the f+1 gossip
+/// quorum.
+///
+/// Each signer keeps only its own `per_signer` highest-numbered results (the
+/// `consensus_votes_per_signer` parameter): how far, in headers, one quorum member's gossip can
+/// trail another's before the quorum for a header stops forming while new headers keep coming.
+/// They are kept by header number rather than arrival, as gossip can deliver one signer's results
+/// out of order and a late lower one must not push out a higher one still forming its quorum. A
+/// member that signs invented digests pushes out its own older results, never another signer's,
+/// so it cannot wipe the honest partial count for the real header. More than one per signer, so a
+/// signer that has moved on to the next header still counts toward the previous one while that
+/// quorum forms. Holds at most that many results per key it has counted.
+#[derive(Debug)]
+struct ConsensusVotes {
+    per_signer: usize,
+    by_signer: HashMap<BlsPublicKey, Vec<(B256, ConsensusResult)>>,
+}
+
+impl ConsensusVotes {
+    /// Keep `per_signer` results per signer, at least one: with none no quorum could form.
+    fn new(per_signer: usize) -> Self {
+        Self { per_signer: per_signer.max(1), by_signer: HashMap::new() }
+    }
+
+    /// Record `result`, already verified, with its `digest` under its signer. True only on the
+    /// result that brings that digest to `quorum` signers, so later votes for the same header do
+    /// not act on it again. That is once each time the count climbs to `quorum`: a signer that
+    /// pushes the digest out of its window and sends it again before the quorum is pruned can
+    /// bring the count back to it. That costs one more pass through the quorum: a certified-tip
+    /// save that keeps a higher stored tip, and a `behind_consensus` call. Neither tip can move
+    /// back. A repeat of a result the signer already holds counts nothing, and so does one
+    /// numbered at or below all of a full window.
+    fn add(&mut self, digest: B256, result: ConsensusResult, quorum: usize) -> bool {
+        let held = self.by_signer.entry(result.validator).or_default();
+        if held.iter().any(|(d, _)| *d == digest) {
+            return false;
+        }
+        if held.len() == self.per_signer {
+            let lowest = held
+                .iter()
+                .enumerate()
+                .map(|(at, (_, held))| (at, held.number))
+                .min_by_key(|(_, number)| *number);
+            if let Some((at, number)) = lowest {
+                if result.number <= number {
+                    return false;
+                }
+                held.swap_remove(at);
+            }
+        }
+        held.push((digest, result));
+        self.by_signer.values().filter(|held| held.iter().any(|(d, _)| *d == digest)).count()
+            == quorum
+    }
+
+    /// The signer and signature of every held result for `digest`.
+    fn signatures(&self, digest: &B256) -> Vec<(BlsPublicKey, BlsSignature)> {
+        self.by_signer
+            .values()
+            .filter_map(|held| held.iter().find(|(d, _)| d == digest))
+            .map(|(_, result)| (result.validator, result.signature))
+            .collect()
+    }
+
+    /// Drop every result at or below `number`: the gossip tip has reached it.
+    fn prune_through(&mut self, number: u64) {
+        self.by_signer.retain(|_, held| {
+            held.retain(|(_, result)| result.number > number);
+            !held.is_empty()
+        });
+    }
+
+    fn clear(&mut self) {
+        self.by_signer.clear();
+    }
+}
+
 /// Handle request types received from peers.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestHandler<DB> {
@@ -108,10 +186,59 @@ pub(crate) struct RequestHandler<DB> {
     requested_parents: Arc<Mutex<BTreeMap<(Round, CertificateDigest), AuthorityIdentifier>>>,
     /// Per-authority vote state for equivocation detection and caching.
     auth_last_vote: Arc<Mutex<AuthEquivocationMap>>,
-    /// Consensus result signers per digest.
-    consensus_certs: Arc<Mutex<B256Map<VotesAggregator<ConsensusResult>>>>,
+    /// The latest consensus results per signer, for the f+1 gossip quorum.
+    consensus_votes: Arc<Mutex<ConsensusVotes>>,
     /// Commit-progress tracker gating demotion to `CvvInactive` (see [`behind_consensus`]).
     behind_tracker: Arc<Mutex<BehindTracker>>,
+    /// Signers whose epoch vote was already queued, per epoch: one vote per signer and epoch
+    /// reaches the collector. Not pruned: a claim is only taken for an epoch whose record is
+    /// pending, so the map is bounded by the pending table, and the handler is rebuilt with it
+    /// at every epoch.
+    epoch_votes_seen: Arc<Mutex<BTreeMap<Epoch, HashSet<BlsPublicKey>>>>,
+    /// The pending (uncertified) epoch records by digest, as last read from the table.
+    pending_records: Arc<Mutex<PendingRecordCache>>,
+    /// Epoch and number of the stored certified tip, seeded from the table. Checked and moved
+    /// in one step with the write, so two quorums completing at once cannot store the lower one
+    /// last.
+    certified_tip_saved: Arc<Mutex<Option<(Epoch, u64)>>>,
+}
+
+/// Whether a tip certified at `epoch` and `number` replaces the stored one, `saved` as its epoch
+/// and number: only when it is from `floor` or later, and from a later epoch or higher in the
+/// same one. `floor` holds while nothing is stored yet. The epoch comes first: honest numbers
+/// rise across epochs, so a later epoch always wins. A header forged by f+1 retired keys of an
+/// earlier epoch does not get here: the gossip path drops a quorum from a closed epoch unless it
+/// names the header this node holds at that number.
+pub(super) fn replaces_certified_tip(
+    saved: Option<(Epoch, u64)>,
+    floor: Epoch,
+    epoch: Epoch,
+    number: u64,
+) -> bool {
+    epoch >= floor
+        && saved
+            .is_none_or(|(saved_epoch, saved_number)| (epoch, number) > (saved_epoch, saved_number))
+}
+
+/// The gossip handler's view of the pending epoch record table.
+///
+/// Reading the table decodes every row's committees, so it is done only when the epoch manager
+/// has written a row since the last read (`pending_epoch_records_changed` on the bus). A vote
+/// for any other digest, which is what a flood of invented digests is, costs one map lookup.
+/// Certification removes a row without bumping the counter, so a hit is confirmed against the
+/// certified records before it is trusted; hits are bounded by the dedup, so that is cheap.
+///
+/// At a normal close the row is written after the epoch's network has been torn down and before
+/// the next one starts, so the handler reads the table once, on its first vote. The counter
+/// matters for the other writer: `recover_partial_transition`, after a crash mid-transition,
+/// writes the row while this epoch's handler is already running, and the bump is what makes
+/// that handler see it.
+#[derive(Debug, Default)]
+struct PendingRecordCache {
+    /// Value of `pending_epoch_records_changed` the map was read at.
+    version: Option<u64>,
+    /// Epoch and committee of each pending record, by digest.
+    by_digest: HashMap<B256, (Epoch, Vec<BlsPublicKey>)>,
 }
 
 impl<DB> RequestHandler<DB>
@@ -125,6 +252,8 @@ where
         rayls_consensus_state_sync: StateSynchronizer<DB>,
     ) -> Self {
         let committee_size = largest_committee_size(&consensus_config);
+        let consensus_votes =
+            ConsensusVotes::new(consensus_config.parameters().consensus_votes_per_signer);
         if committee_size > MAX_SKIP_ROUND_AUTHORITIES {
             error!(
                 target: "primary::handler",
@@ -133,14 +262,61 @@ where
                 "committee is larger than a missing-certificates request may name, so missing-certificates requests between members will be refused"
             );
         }
+        let certified_tip_saved = match consensus_config.node_storage().get::<CertifiedTips>(&0) {
+            Ok(tip) => tip.map(|tip| (tip.epoch, tip.number)),
+            Err(e) => {
+                warn!(
+                    target: "primary::handler",
+                    %e,
+                    "failed to read the certified tip, only the epoch floor guards the next one"
+                );
+                None
+            }
+        };
         Self {
+            certified_tip_saved: Arc::new(Mutex::new(certified_tip_saved)),
             consensus_config,
             consensus_bus,
             rayls_consensus_state_sync,
             requested_parents: Default::default(),
             auth_last_vote: Default::default(),
-            consensus_certs: Default::default(),
+            consensus_votes: Arc::new(Mutex::new(consensus_votes)),
             behind_tracker: Default::default(),
+            epoch_votes_seen: Default::default(),
+            pending_records: Default::default(),
+        }
+    }
+
+    /// The epoch of the pending record with `digest`, and whether `signer` is in its committee,
+    /// from the cached table.
+    fn pending_record(&self, digest: &B256, signer: &BlsPublicKey) -> Option<(Epoch, bool)> {
+        let version = *self.consensus_bus.pending_epoch_records_changed().borrow();
+        let mut cache = self.pending_records.lock();
+        // `<`, not `!=`: a reader that read the counter earlier must not undo a newer read.
+        if cache.version.is_none_or(|read| read < version) {
+            cache.by_digest = self
+                .consensus_config
+                .node_storage()
+                .pending_epoch_records()
+                .into_iter()
+                .map(|record| (record.digest(), (record.epoch, record.committee)))
+                .collect();
+            cache.version = Some(version);
+        }
+        cache.by_digest.get(digest).map(|(epoch, committee)| (*epoch, committee.contains(signer)))
+    }
+
+    /// Claim the one admission a vote by `signer` for `epoch` gets; `false` when it is taken.
+    /// Check and claim in one step, since every gossip message runs on its own task.
+    fn claim_epoch_vote(&self, epoch: Epoch, signer: BlsPublicKey) -> bool {
+        self.epoch_votes_seen.lock().entry(epoch).or_default().insert(signer)
+    }
+
+    /// Give back the admission claimed by [`Self::claim_epoch_vote`]: the queue refused the
+    /// vote, so a republished copy must get another chance.
+    fn release_epoch_vote(&self, epoch: Epoch, signer: &BlsPublicKey) {
+        if let Some(signers) = self.epoch_votes_seen.lock().get_mut(&epoch) {
+            signers.remove(signer);
         }
     }
 
@@ -232,7 +408,16 @@ where
     }
 
     /// Process gossip from the committee.
-    pub(super) async fn process_gossip(&self, msg: &GossipMessage) -> PrimaryNetworkResult<()> {
+    ///
+    /// `author` is the BLS key of the peer that published the message, resolved by the network
+    /// layer from the signed gossipsub frame. A consensus result or epoch vote must name that
+    /// same key as its signer: honest nodes publish only their own, so a mismatch is a forgery
+    /// by the publisher and is rejected before any signature work.
+    pub(super) async fn process_gossip(
+        &self,
+        msg: &GossipMessage,
+        author: BlsPublicKey,
+    ) -> PrimaryNetworkResult<()> {
         let GossipMessage { data, topic, .. } = msg;
         let gossip = try_decode(data)?;
 
@@ -290,12 +475,35 @@ where
                 let consensus_result_hash = result.digest();
                 let ConsensusResult { epoch, round, number, hash, validator: key, signature } =
                     *result;
+                // A result from an epoch this node has closed is not counted. The node holds
+                // every header it names, and it says nothing about where the network is now: f+1
+                // of them would set the gossip tip, which the epoch switch reset to 0, back to an
+                // old-epoch header that the rejoin check reads as the network head, and reset the
+                // demotion stall clock. A closed epoch's last header is served from its certified
+                // record instead (see `retrieve_certified_head`). After the switch that record is
+                // the only source of it, which adds no dependency: a node that did not run the next
+                // epoch reads that epoch's committee from the same certified record.
+                if epoch < self.consensus_config.committee().epoch() {
+                    return Ok(());
+                }
                 let (old_number, old_hash) =
                     *self.consensus_bus.last_published_consensus_num_hash().borrow();
                 if hash == old_hash || old_number >= number {
                     // We have already dealt with this hash or we are past this output.
                     return Ok(());
                 }
+                // The signer must be the publisher. Checked before the committee lookup and the
+                // BLS verify: a peer naming another validator's key would otherwise cost every
+                // receiver a verify for a Mild penalty. Kept after the dedup above on purpose:
+                // a forged result with an old number is dropped for free rather than penalized,
+                // and the dedup is the cheaper check.
+                ensure!(
+                    key == author,
+                    PrimaryNetworkError::GossipAuthorMismatch {
+                        author: Box::new(author),
+                        claimed: Box::new(key)
+                    }
+                );
                 if let Some(committee) = self.get_committee(epoch) {
                     ensure!(
                         committee.contains(&key),
@@ -305,32 +513,32 @@ where
                         signature.verify_secure(&to_intent_message(consensus_result_hash), &key),
                         PrimaryNetworkError::UnknownConsensusHeaderCert(hash)
                     );
-                    // per-digest signer tracking prevents single-validator inflation
-                    let enough_sigs = (committee.len() / 3) + 1;
-                    let quorum = {
-                        let mut cache = self.consensus_certs.lock();
-                        if cache.len() > MAX_CONSENSUS_CERTS_ENTRIES
-                            && !cache.contains_key(&consensus_result_hash)
-                        {
-                            cache.clear();
-                        }
-                        let aggregator = cache
-                            .entry(consensus_result_hash)
-                            .or_insert_with(|| VotesAggregator::new(enough_sigs as u64));
-                        match aggregator.append(*result, 1) {
-                            Ok(reached) => reached,
-                            Err(_) => return Ok(()),
-                        }
+                    let quorum = (committee.len() / 3) + 1;
+                    let signatures = {
+                        let mut votes = self.consensus_votes.lock();
+                        // the signatures that reached it, read under the lock that counted them
+                        votes
+                            .add(consensus_result_hash, *result, quorum)
+                            .then(|| votes.signatures(&consensus_result_hash))
                     };
-                    if quorum {
+                    if let Some(signatures) = signatures {
+                        self.save_certified_tip(epoch, round, number, hash, signatures);
                         if self.behind_consensus(epoch, round, Some(number)).await {
-                            self.consensus_certs.lock().clear();
+                            self.consensus_votes.lock().clear();
                             return Ok(());
                         }
-                        self.consensus_bus
-                            .last_published_consensus_num_hash()
-                            .send_replace((number, hash));
-                        self.consensus_certs.lock().clear();
+                        // Each gossip message runs in its own task, so a quorum for a lower header
+                        // can get here after a higher one has been published: never go back.
+                        self.consensus_bus.last_published_consensus_num_hash().send_if_modified(
+                            |tip| {
+                                let higher = number > tip.0;
+                                if higher {
+                                    *tip = (number, hash);
+                                }
+                                higher
+                            },
+                        );
+                        self.consensus_votes.lock().prune_through(number);
                     }
                 } else {
                     self.consensus_bus.requested_missing_epoch().send_if_modified(|current| {
@@ -355,12 +563,78 @@ where
                     topic.to_string().eq(&LibP2pConfig::epoch_vote_topic()),
                     PrimaryNetworkError::InvalidTopic
                 );
-                let (tx, rx) = oneshot::channel();
-                let _ = self.consensus_bus.new_epoch_votes().send((*vote, tx)).await;
-                match rx.await {
-                    Ok(res) => res?,
-                    // do not punish peer for an internal channel issue
-                    Err(e) => error!(target: "primary", "error waiting on epoch vote result: {e}"),
+                // The signer must be the publisher: `vote.public_key` is what the committee
+                // check below reads, and the publisher writes it.
+                ensure!(
+                    vote.public_key == author,
+                    PrimaryNetworkError::GossipAuthorMismatch {
+                        author: Box::new(author),
+                        claimed: Box::new(vote.public_key)
+                    }
+                );
+                // A vote is admitted here or dropped here; nothing waits on the collector. What
+                // reaches the queue is a verified committee signature over the digest of a
+                // record this node holds uncertified, one per signer and epoch, so the queue
+                // holds at most a committee's worth of votes per pending epoch and a flood of
+                // invented digests or repeated copies never gets past this point. A vote that
+                // arrives before this node has built the record is dropped too: the author
+                // republishes at each fallback while it collects and, once certified, at 1, 2
+                // and 4 s after its quorum; a node that missed those asks a peer for the
+                // certificate once its vote count stops moving across a fallback.
+                //
+                // An uncertified record lives in the pending table (one row per epoch still
+                // being certified, normally one) until its certificate is written, which
+                // removes the row in the same transaction: not pending means unknown here or
+                // already certified, and either way the vote is of no use. The table is read
+                // through a cache (see `PendingRecordCache`), so this is a map lookup.
+                // A registered validator outside the committee can send votes for invented
+                // digests at no penalty; each costs a decode, a lock and this lookup.
+                let Some((epoch, is_member)) = self.pending_record(&vote.epoch_hash, &author)
+                else {
+                    debug!(target: "primary", signer = ?author, digest = %vote.epoch_hash, "dropping epoch vote for a record this node does not hold pending");
+                    return Ok(());
+                };
+                ensure!(
+                    is_member,
+                    PrimaryNetworkError::InvalidHeader(HeaderError::UnknownAuthority(format!(
+                        "{author} not in the committee for epoch {epoch}"
+                    )))
+                );
+                // One admission per signer and epoch. The claim is taken before the signature
+                // check and kept on a bad signature: only the signer itself can publish a vote
+                // naming it, so a bad copy spends its own admission, and that caps what a
+                // member can cost this node at one failed verify per epoch. A refused send
+                // gives the claim back so a republished copy is admitted.
+                if !self.claim_epoch_vote(epoch, author) {
+                    debug!(target: "primary", signer = ?author, epoch, "dropping a repeated epoch vote");
+                    return Ok(());
+                }
+                // The cache can lag certification (the row is removed without bumping the
+                // counter), so a hit is confirmed against the certified records, by epoch: the
+                // record certified for it may be another node's, not the one voted for here.
+                // Checked after the claim, so it runs once per signer and epoch, and before the
+                // signature, so a node that is already done pays no verify for the republishes
+                // of members still collecting.
+                if self
+                    .consensus_config
+                    .node_storage()
+                    .get_epoch_by_number(epoch)
+                    .is_some_and(|(_, cert)| cert.is_some())
+                {
+                    debug!(target: "primary", signer = ?author, epoch, "dropping epoch vote for an epoch certified since the table was read");
+                    return Ok(());
+                }
+                ensure!(
+                    vote.check_signature(),
+                    PrimaryNetworkError::InvalidHeader(HeaderError::PeerNotAuthor)
+                );
+                match self.consensus_bus.new_epoch_votes().try_send(*vote) {
+                    Ok(()) => {}
+                    // bounded by committee x pending epochs, so this is a bug, not load
+                    Err(e) => {
+                        self.release_epoch_vote(epoch, &author);
+                        error!(target: "primary", ?e, epoch, "epoch vote queue refused a vote")
+                    }
                 }
             }
         }
@@ -555,9 +829,10 @@ where
 
         // A vote attests to data availability and structure, not execution state, so it does not
         // wait for execution (waiting only stalls a behind node; fork safety holds because the
-        // commit path re-checks execution and the subscriber BLS-verifies before execution). The
-        // one kept check is a non-blocking breaker: refuse to vote if our own executed block at the
-        // anchor already diverges, so a quorum cannot certify a forked anchor.
+        // commit path re-checks execution and catch-up executes only headers BLS-verified before
+        // they were stored). The one kept check is a non-blocking breaker: refuse to vote if our
+        // own executed block at the anchor already diverges, so a quorum cannot certify a forked
+        // anchor.
         let target = header.latest_execution_block;
         let anchor_forked = anchor_diverges_from_executed(
             &self.consensus_bus.recently_executed_blocks().borrow(),
@@ -835,32 +1110,45 @@ where
     /// Retrieve missing certificates, bounded by time and chunk size.
     /// MDBX reads are offloaded to `spawn_blocking`.
     ///
+    /// A request we cannot serve is answered empty.
     /// The request is checked for size before any bitmap decoding or storage read.
+    /// `permits` were taken by the network, which limits how many of these jobs run
+    /// at once, per peer and in total. The blocking job holds them until it ends,
+    /// even if the request is cancelled.
     pub(crate) async fn retrieve_missing_certs(
         &self,
         request: MissingCertificatesRequest,
         requested_epoch: Option<Epoch>,
+        permits: RequestPermits,
     ) -> PrimaryNetworkResult<PrimaryResponse> {
         // The epoch the request is served from decides which committee its list is sized for.
-        let scope = fetch_scope(requested_epoch, self.consensus_config.committee().epoch());
-        // A request outside our epoch and the kept tail is answered empty, so its size is not
-        // checked. A peer already in the next epoch names that epoch's committee, which may
-        // be larger.
-        if let Some(scope) = scope {
-            let limit = if requested_epoch.is_none() {
-                unstamped_authority_limit(&self.consensus_config)
-            } else {
-                requested_authority_limit(&self.consensus_config, scope)
-            };
-            let named = request.skip_rounds.named();
-            if named > limit {
-                debug!(target: "primary::handler", authorities = named, limit, "missing-certificates request names too many authorities");
-                return Err(PrimaryNetworkError::TooManyAuthorities(named, limit));
-            }
+        let our_epoch = self.consensus_config.committee().epoch();
+        let Some(scope) = fetch_scope(requested_epoch, our_epoch) else {
+            // We do not serve this epoch, so the requester tries another peer.
+            // The size is not checked, since a next-epoch committee may be larger.
+            // Debug level, since any peer can send this for free.
+            debug!(
+                target: "cert-collector",
+                requested_epoch = ?requested_epoch,
+                our_epoch,
+                "missing-certificates request outside our epoch and the kept tail; answering empty"
+            );
+            return Ok(PrimaryResponse::RequestedCertificates(vec![]));
+        };
+        let limit = if requested_epoch.is_none() {
+            unstamped_authority_limit(&self.consensus_config)
+        } else {
+            requested_authority_limit(&self.consensus_config, scope)
+        };
+        let named = request.skip_rounds.named();
+        if named > limit {
+            debug!(target: "primary::handler", authorities = named, limit, "missing-certificates request names too many authorities");
+            return Err(PrimaryNetworkError::TooManyAuthorities(named, limit));
         }
         let consensus_config = self.consensus_config.clone();
         tokio::task::spawn_blocking(move || {
-            collect_missing_certs_blocking(request, requested_epoch, scope, consensus_config)
+            let _permits = permits;
+            collect_missing_certs_blocking(request, scope, consensus_config)
         })
         .await
         .map_err(|e| PrimaryNetworkError::Internal(format!("cert-collector join error: {e}")))?
@@ -879,6 +1167,96 @@ where
         };
 
         Ok(PrimaryResponse::ConsensusHeader(Arc::new(header)))
+    }
+
+    /// Keep the f+1 signatures that just certified a header as this node's certified tip, the
+    /// head it serves to peers. A higher stored tip is kept: gossip only moves forward, but a
+    /// restarted node can hear a lower header reach f+1 before it catches up. So is one from a
+    /// later epoch, and nothing from before the previous epoch is stored even when no row is:
+    /// the row outlives restarts, so f+1 keys of a retired committee could otherwise pin a
+    /// forged high number from their epoch for good. Results from an epoch this node has closed
+    /// never get here, so the floor only weighs a row stored before the switch; that epoch's last
+    /// header is served from its certified record instead (see [`Self::retrieve_certified_head`]).
+    ///
+    /// The bitmap indexes the committee the epoch ran with, the one followers verify against,
+    /// never the lookahead the gossip check may have used: a key ejected since the lookahead was
+    /// read would shift every index after it and leave a tip nobody can verify. Nothing is
+    /// stored until that committee is settled.
+    fn save_certified_tip(
+        &self,
+        epoch: Epoch,
+        round: Round,
+        number: u64,
+        hash: BlockHash,
+        signatures: Vec<(BlsPublicKey, BlsSignature)>,
+    ) {
+        let Some(committee) = self.consensus_config.get_settled_committee_keys_for_epoch(epoch)
+        else {
+            return;
+        };
+        let Some(tip) =
+            CertifiedTip::from_signatures(epoch, round, number, hash, &committee, signatures)
+        else {
+            return;
+        };
+        let floor = self.consensus_config.committee().epoch().saturating_sub(1);
+        let mut saved = self.certified_tip_saved.lock();
+        if !replaces_certified_tip(*saved, floor, epoch, number) {
+            return;
+        }
+        match self.consensus_config.node_storage().insert::<CertifiedTips>(&0, &tip) {
+            Ok(()) => *saved = Some((epoch, number)),
+            Err(e) => warn!(
+                target: "primary::consensus_result",
+                number,
+                %e,
+                "failed to save the certified tip"
+            ),
+        }
+    }
+
+    /// Retrieve this node's certified head, `None` while it has none: the higher of the f+1 tip it
+    /// stored from gossip and the last header of the newest epoch it holds a certified record for
+    /// (see [`CertifiedHead::rank`]).
+    pub(super) async fn retrieve_certified_head(&self) -> PrimaryNetworkResult<PrimaryResponse> {
+        let tip = self
+            .consensus_config
+            .node_storage()
+            .get::<CertifiedTips>(&0)
+            .map_err(|e| PrimaryNetworkError::Internal(format!("certified tip read: {e}")))?
+            .map(CertifiedHead::Quorum);
+        let end = self.certified_epoch_end(tip.as_ref().map_or(0, CertifiedHead::epoch));
+        let head = tip.into_iter().chain(end).max_by_key(CertifiedHead::rank);
+        Ok(PrimaryResponse::CertifiedHead(head))
+    }
+
+    /// The last header of the newest epoch this node holds a record for, as a head a peer can catch
+    /// up to, when that epoch is not below `from`: a stored tip from a later epoch outranks it.
+    /// `None` when that record is not certified yet (the epoch-0 placeholder never is), or the
+    /// header it names has no entry in the digest index. The index also covers headers only cached,
+    /// so a node catching up, whose newest record can be ahead of what it has executed, may serve
+    /// that end too: it is certified, and the number is the one its digest commits to. A newest
+    /// record without an index entry leaves the stored tip alone; no older record is tried.
+    ///
+    /// An epoch's last results can reach f+1 on neither side of the epoch switch: they can split
+    /// between the handler that stops and the one that starts, and the new one does not count them.
+    /// So no f+1 tip may name the header an epoch ends on, and a chain halted there could not be
+    /// found from one. The record names it, signed by a super-quorum of the same committee. Its
+    /// number is read from the digest index: not signed, only a hint for the peer.
+    fn certified_epoch_end(&self, from: Epoch) -> Option<CertifiedHead> {
+        let db = self.consensus_config.node_storage();
+        let (epoch, record) = db.last_record::<EpochRecords>()?;
+        if epoch < from {
+            return None;
+        }
+        let certificate =
+            read_or_warn(epoch, "epoch certificate", db.get::<EpochCerts>(&record.digest()))?;
+        let number = read_or_warn(
+            epoch,
+            "epoch end's number",
+            db.get::<ConsensusBlockNumbersByDigest>(&record.parent_consensus),
+        )?;
+        Some(CertifiedHead::EpochEnd { number, record, certificate })
     }
 
     /// Retrieve an epoch record from local storage.
@@ -1037,23 +1415,9 @@ const _: () = assert!(MIN_REQUESTED_AUTHORITIES <= MAX_SKIP_ROUND_AUTHORITIES);
 /// Run the cert-collector synchronously inside `spawn_blocking`.
 fn collect_missing_certs_blocking<DB: Database>(
     request: MissingCertificatesRequest,
-    requested_epoch: Option<Epoch>,
-    scope: Option<CertScope>,
+    scope: CertScope,
     consensus_config: ConsensusConfig<DB>,
 ) -> PrimaryNetworkResult<PrimaryResponse> {
-    let our_epoch = consensus_config.committee().epoch();
-    let Some(scope) = scope else {
-        // Either the requester is ahead of us (it closed an epoch we are still finishing, routine
-        // around every boundary) or it asks for an epoch older than the one we kept the tail of.
-        // Neither is served from here; the requester moves on to the next peer.
-        info!(
-            target: "cert-collector",
-            requested_epoch = ?requested_epoch,
-            our_epoch,
-            "missing-certificates request outside our epoch and the kept tail; answering empty"
-        );
-        return Ok(PrimaryResponse::RequestedCertificates(vec![]));
-    };
     let mut collector = CertificateCollector::new(request, consensus_config, scope)?;
 
     let mut missing = Vec::new();
@@ -1137,11 +1501,22 @@ fn evict_oldest_completed(cache: &mut AuthEquivocationMap, max_entries: usize) {
     trace!(target: "primary::handler", removed = keys.len(), remaining = cache.len(), "evicted old vote cache entries");
 }
 
+/// `result`'s value, with a read error logged and taken as none, for a value whose absence only
+/// means there is less to serve.
+fn read_or_warn<T>(epoch: Epoch, what: &str, result: eyre::Result<Option<T>>) -> Option<T> {
+    result
+        .inspect_err(|e| warn!(target: "primary::handler", epoch, %e, "failed to read the {what}"))
+        .ok()
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{anchor_diverges_from_executed, BehindTracker};
-    use crate::RecentlyExecutedBlocks;
-    use rayls_infrastructure_types::{BlockNumHash, ExecHeader, SealedHeader, B256};
+    use super::{anchor_diverges_from_executed, BehindTracker, ConsensusVotes};
+    use crate::{network::message::ConsensusResult, RecentlyExecutedBlocks};
+    use rand::{rngs::StdRng, SeedableRng};
+    use rayls_infrastructure_config::DEFAULT_CONSENSUS_VOTES_PER_SIGNER;
+    use rayls_infrastructure_types::{BlockNumHash, BlsKeypair, ExecHeader, SealedHeader, B256};
     use std::time::Duration;
 
     fn sealed_at(number: u64) -> SealedHeader {
@@ -1168,6 +1543,58 @@ mod tests {
 
         // anchor ahead of our execution (block 9 not executed): not evidence, vote without waiting.
         assert!(!anchor_diverges_from_executed(&recent, sealed_at(9).num_hash()));
+    }
+
+    /// A digest's quorum is reported once, on the result that reaches it; a repeat counts nothing.
+    #[test]
+    fn consensus_votes_report_each_quorum_once() {
+        let mut rng = StdRng::seed_from_u64(428);
+        let result = |_| ConsensusResult {
+            number: 5,
+            hash: B256::repeat_byte(5),
+            validator: *BlsKeypair::generate(&mut rng).public(),
+            ..Default::default()
+        };
+        let [first, second, third] = [(); 3].map(result);
+        let digest = first.digest();
+        let mut votes = ConsensusVotes::new(DEFAULT_CONSENSUS_VOTES_PER_SIGNER);
+        assert!(!votes.add(digest, first, 2));
+        assert!(!votes.add(digest, first, 2), "a repeat does not count");
+        assert!(votes.add(digest, second, 2), "the second signer reaches the quorum");
+        assert!(!votes.add(digest, third, 2), "a later signer does not report it again");
+    }
+
+    /// A full window drops the signer's lowest number, whatever order its results arrive in, and
+    /// ignores one lower than all it holds. Pruning drops the published number and keeps the next.
+    #[test]
+    fn consensus_votes_keep_each_signers_highest_numbers() {
+        let mut rng = StdRng::seed_from_u64(435);
+        let [late, other, third] = [(); 3].map(|_| *BlsKeypair::generate(&mut rng).public());
+        let vote = |votes: &mut ConsensusVotes, validator, number: u64, quorum| {
+            let result = ConsensusResult {
+                number,
+                hash: B256::repeat_byte(number as u8),
+                validator,
+                ..Default::default()
+            };
+            votes.add(result.digest(), result, quorum)
+        };
+        let top = DEFAULT_CONSENSUS_VOTES_PER_SIGNER as u64 + 2;
+        let mut votes = ConsensusVotes::new(DEFAULT_CONSENSUS_VOTES_PER_SIGNER);
+        // `late` sends the top header first, then 2.. up to a full window, then the one it skipped
+        vote(&mut votes, late, top, 2);
+        for number in 2..top - 1 {
+            vote(&mut votes, late, number, 2);
+        }
+        vote(&mut votes, late, top - 1, 2);
+        vote(&mut votes, late, 1, 2);
+        assert!(vote(&mut votes, other, top, 2), "the first received, but highest, is kept");
+        assert!(!vote(&mut votes, other, 2, 2), "the lowest was dropped for the late one");
+        assert!(!vote(&mut votes, other, 1, 2), "one below the full window was ignored");
+
+        votes.prune_through(top - 1);
+        assert!(!vote(&mut votes, third, top - 1, 2), "the published number is pruned");
+        assert!(vote(&mut votes, third, top, 3), "the next one is kept");
     }
 
     // Tests drive the window argument rather than a real clock: a zero window means "any flat

@@ -9,7 +9,6 @@ mod state;
 mod transition;
 mod types;
 mod utils;
-mod vote_triage;
 mod worker;
 
 #[cfg(feature = "cold-storage")]
@@ -35,3 +34,6 @@ pub(crate) use state::{hydrate_prev_epoch_record, resolve_local_prev_epoch_recor
 
 #[cfg(test)]
 pub(crate) use transition::select_recovery_checkpoint;
+
+#[cfg(test)]
+pub(crate) use primary::gossip_publisher_lists;
