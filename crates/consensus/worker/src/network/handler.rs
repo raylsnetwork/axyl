@@ -105,9 +105,9 @@ where
                     let committee = self.consensus_config.committee();
                     let authorities = committee.authorities();
                     // Slot liveness is the committee members this node is connected to (own slot
-                    // always live), so a down owner's senders redirect to a live validator instead
-                    // of stranding. Views are per-node and can briefly disagree; the worst case is
-                    // duplicate inclusion, resolved by the nonce check at execution.
+                    // always live). Gossip is admitted only before sender affinity, where ownership
+                    // is exact, so the liveness view is not read; failover belongs to sender
+                    // affinity, under which transactions are no longer gossiped.
                     let connected = self
                         .network_handle
                         .inner_handle()

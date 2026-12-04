@@ -163,7 +163,9 @@ impl WorkerNetworkHandle {
     /// Once sender affinity is active no honest node publishes on the topic, so this node leaves
     /// it: peers stop sending it the topic's messages, and it validates and forwards none. The
     /// choice is made at epoch start, so a node that crosses the fork mid-epoch leaves the topic
-    /// at the next epoch.
+    /// at the next epoch. Until then, as for a node syncing from below the fork, the topic stays
+    /// open to any publisher and exempt from the gossip size cap; only the `submit_batch_if_mine`
+    /// gate drops what arrives.
     pub async fn sync_txn_topic(&self, open: bool) -> NetworkResult<()> {
         let topic = LibP2pConfig::worker_txn_topic();
         if open {

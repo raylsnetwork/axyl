@@ -284,7 +284,8 @@ pub trait BatchValidation: Send + Sync + Debug {
     async fn validate_batch(&self, b: &SealedBatch) -> Result<(), BatchValidationError>;
 
     /// Submits encoded transactions to this node's pool, but only before sender affinity is active
-    /// and when the first transaction's sender maps to a slot this validator covers.
+    /// and when the first transaction maps to this validator's own slot (exact ownership, no
+    /// failover).
     fn submit_batch_if_mine(
         &self,
         tx_bytes: &[Bytes],
