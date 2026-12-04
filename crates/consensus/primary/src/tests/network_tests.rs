@@ -11,7 +11,9 @@ use crate::{
     ConsensusBus,
 };
 use assert_matches::assert_matches;
-use rayls_consensus_network::{GossipMessage, Penalty, TopicHash};
+use rayls_consensus_network::{
+    admission::AdmissionClass, GossipMessage, PeerExchangeMap, Penalty, RLMessage as _, TopicHash,
+};
 use rayls_consensus_primary::test_utils::make_optimal_signed_certificates;
 use rayls_infrastructure_config::{ConsensusConfig, LibP2pConfig};
 use rayls_infrastructure_storage::{mem_db::MemDatabase, CertScope, CertificateStore as _};
@@ -44,6 +46,47 @@ fn test_missing_certs_request() {
         missing_req.get_bounds(max_skip_rounds(), |_| true).expect("decode missing bounds");
     assert_eq!(expected_gc_round, decoded_gc_round);
     assert_eq!(expected_skip_rounds, decoded_skip_rounds);
+}
+
+/// Both missing-certificates requests take a job permit and a response permit, so the swarm
+/// bounds their storage scans and their unread answers. Every other request takes neither: a
+/// request that lost its mapping would run unbounded, and one that gained it would be refused
+/// busy for no reason.
+#[test]
+fn test_request_admission_classes() {
+    let inner = MissingCertificatesRequest::default();
+    let admitted = [
+        PrimaryRequest::MissingCertificates { inner: inner.clone() },
+        PrimaryRequest::MissingCertificatesInEpoch { inner, epoch: 1 },
+    ];
+    for request in admitted {
+        assert_eq!(
+            request.admission_class(),
+            Some(AdmissionClass::MissingCertificates),
+            "{request:?} must take a job permit"
+        );
+        assert_eq!(
+            request.response_admission_class(),
+            Some(AdmissionClass::MissingCertificateResponses),
+            "{request:?} must take a response permit"
+        );
+    }
+
+    let unbounded = [
+        PrimaryRequest::Vote { header: Default::default(), parents: vec![] },
+        PrimaryRequest::ConsensusHeader { number: None, hash: None },
+        PrimaryRequest::PeerExchange { peers: PeerExchangeMap::default() },
+        PrimaryRequest::EpochRecord { epoch: None, hash: None },
+        PrimaryRequest::CertifiedHead,
+    ];
+    for request in unbounded {
+        assert_eq!(request.admission_class(), None, "{request:?} takes no job permit");
+        assert_eq!(
+            request.response_admission_class(),
+            None,
+            "{request:?} takes no response permit"
+        );
+    }
 }
 
 /// A crafted request whose lower bound plus a skip delta exceeds `Round::MAX` is rejected
