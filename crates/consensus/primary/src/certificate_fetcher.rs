@@ -132,10 +132,6 @@ pub enum CertificateFetcherCommand {
     Ancestors(Arc<Certificate>),
     /// Fetch once from a random primary.
     Kick,
-    /// Ask peers for any certificate missing locally, as the periodic probe does. Sent by the
-    /// proposer when its max header delay expires without a quorum of parents: a certificate
-    /// that never arrived by gossip would otherwise wait for the idle probe, once a minute.
-    Probe,
 }
 
 /// The CertificateFetcher is responsible for fetching certificates that this primary is missing
@@ -262,27 +258,23 @@ impl<DB: Database> CertificateFetcher<DB> {
                 Some(command) = rx_certificate_fetcher.recv() => {
                     let certificate = match command {
                         CertificateFetcherCommand::Ancestors(certificate) => certificate,
-                        CertificateFetcherCommand::Probe => {
-                            // a running fetch already asks peers; `probe` applies the failure backoff
-                            if self.fetch_certificates_task.is_empty() {
-                                self.probe().await;
-                            }
-                            continue;
-                        }
                         CertificateFetcherCommand::Kick => {
-                            // Kick start a fetch task if there is no other task running.
-                            if self.fetch_certificates_task.is_empty() {
-                                info!(
+                            // probe even without targets, unless fetching or in mismatch backoff
+                            let mismatch =
+                                self.epoch_mismatch_until.is_some_and(|end| end > Instant::now());
+                            if self.fetch_certificates_task.is_empty() && !mismatch {
+                                debug!(
                                     target: "primary::cert_fetcher",
                                     targets = self.targets.len(),
-                                    "GC kick received, attempting kickstart"
+                                    "kick received, probing peers"
                                 );
-                                self.kickstart().await;
+                                self.probe().await;
                             } else {
-                                info!(
+                                debug!(
                                     target: "primary::cert_fetcher",
                                     fetch_tasks = self.fetch_certificates_task.len(),
-                                    "GC kick received but fetch task already running"
+                                    mismatch,
+                                    "kick skipped: fetch running or epoch mismatch backoff"
                                 );
                             }
                             continue;

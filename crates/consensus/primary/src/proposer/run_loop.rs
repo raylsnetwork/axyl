@@ -267,6 +267,11 @@ impl<DB: Database> Proposer<DB> {
                 max_delay_timed_out = false;
                 min_delay_timed_out = false;
             } else if should_repropose_header {
+                // no quorum of parents after the max header delay: ask peers for missing ones
+                let _ = self
+                    .consensus_bus
+                    .certificate_fetcher()
+                    .try_send(CertificateFetcherCommand::Kick);
                 if let Ok(Some(last_proposed)) = self.proposer_store.get_last_proposed() {
                     // Only re-propose a header that is still current; a stale one livelocks
                     // certification (see `last_proposed_is_stale`). Skip it and wait to build a
@@ -300,16 +305,6 @@ impl<DB: Database> Proposer<DB> {
                         min_delay_timed_out = false;
                     } else {
                         warn!(target: "primary::proposer", interval=?self.max_delay_interval.period(), self_round = self.round, self_epoch = self.committee.epoch(), last_proposed_round = last_proposed.round(), last_proposed_epoch = last_proposed.epoch(), last_proposed_digest = ?last_proposed.digest(), "re-proposing last header after max delay interval expired");
-                        // No quorum of parents after the max header delay. Either a certificate
-                        // of the round exists but never reached us (lost gossip), which only a
-                        // fetch recovers, or the round's headers are still short of votes, and
-                        // the probe finds nothing (its failure backoff spaces later ones). Ask
-                        // peers now instead of waiting for the fetcher's idle probe. A full
-                        // channel means fetcher work is already queued.
-                        let _ = self
-                            .consensus_bus
-                            .certificate_fetcher()
-                            .try_send(CertificateFetcherCommand::Probe);
                         let (tx, rx) = oneshot::channel();
                         let consensus_bus = self.consensus_bus.clone();
                         let proposer_store = self.proposer_store.clone();
