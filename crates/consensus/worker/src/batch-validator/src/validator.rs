@@ -113,7 +113,8 @@ impl BatchValidation for BatchValidator {
         Ok(())
     }
 
-    /// Admit a gossiped transaction message to the pool when this node owns its committee slot.
+    /// Admit a gossiped transaction message to the pool when this node owns its committee slot,
+    /// and only while transaction gossip is open (before sender affinity).
     ///
     /// The message's first transaction decides the owner slot, so a forwarder must keep one
     /// sender's run in a single message. A node without a pool ignores every message.
@@ -122,6 +123,13 @@ impl BatchValidation for BatchValidator {
         txs_bytes: &[Bytes],
         slots: &CommitteeSlots,
     ) -> Result<(), SubmitBatchError> {
+        // one tip read for the gate, the digest and the ownership check, so a message is judged
+        // wholly before or wholly after the fork even if the tip crosses it meanwhile
+        let next_block = self.next_block();
+        // forwarders submit directly under sender affinity; one behind the fork re-sends when due
+        if self.sender_affinity_active_at(next_block) {
+            return Ok(());
+        }
         if let Some(tx_pool) = &self.tx_pool {
             if let Some(tx) = txs_bytes.iter().next() {
                 if tx.len() < 8 {
@@ -133,15 +141,9 @@ impl BatchValidation for BatchValidator {
                 if slots.size() == 0 {
                     return Ok(());
                 }
-                let owner = self.slot_digest(tx) % slots.size();
-                // Under sender-affinity a down owner's senders fail over to the next live slot on
-                // the ring; pre-fork ownership is exact, with no failover.
-                let mine = if self.sender_affinity_active() {
-                    slots.covers(owner)
-                } else {
-                    owner == slots.own_slot
-                };
-                if !mine {
+                let owner = self.slot_digest(tx, next_block) % slots.size();
+                // past the gate sender affinity is off, so ownership is exact, with no failover
+                if owner != slots.own_slot {
                     return Ok(());
                 }
                 trace!(target: "worker::validator", ?owner, "tx accepted as committee owner");
@@ -326,13 +328,12 @@ impl BatchValidator {
     ///
     /// The algorithm follows the hardforks active at the next block: [`legacy_slot_digest`] of
     /// the bytes, then [`fxhash_slot_digest`] of the bytes under `TransactionLoadBalancing`, then
-    /// [`fxhash_slot_digest`] of the recovered sender under `SenderAffinityLoadBalancing`. The
-    /// gate reads the local canonical tip, so validators can briefly disagree across a fork block;
-    /// the worst case is a duplicate inclusion that fails nonce-too-low at execution, never a
-    /// consensus fork.
-    fn slot_digest(&self, tx: &[u8]) -> u64 {
+    /// [`fxhash_slot_digest`] of the recovered sender under `SenderAffinityLoadBalancing`.
+    /// `next_block` comes from the local canonical tip ([`Self::next_block`]), so validators can
+    /// briefly disagree across a fork block; the worst case is a duplicate inclusion that fails
+    /// nonce-too-low at execution, never a consensus fork.
+    fn slot_digest(&self, tx: &[u8], next_block: u64) -> u64 {
         let chain_spec = self.reth_env.rayls_chain_spec();
-        let next_block = self.reth_env.canonical_tip().number + 1;
         if chain_spec.is_sender_affinity_load_balancing_active_at_block(next_block) {
             // Key the slot on the sender so one validator owns a sender's whole nonce chain instead
             // of consecutive ranges scattering across pools and parking nonce-gapped.
@@ -347,10 +348,14 @@ impl BatchValidator {
         }
     }
 
-    /// Whether sender-affinity dispatch (and its live-successor failover) is active for the next
-    /// block. Reads the local canonical tip, so validators can briefly disagree across the fork.
-    fn sender_affinity_active(&self) -> bool {
-        let next_block = self.reth_env.canonical_tip().number + 1;
+    /// The block after the local canonical tip, the one every fork check is made against.
+    /// Validators read their own tips, so they can briefly disagree across a fork block.
+    fn next_block(&self) -> u64 {
+        self.reth_env.canonical_tip().number + 1
+    }
+
+    /// Whether sender-affinity dispatch is active at `next_block`.
+    fn sender_affinity_active_at(&self, next_block: u64) -> bool {
         self.reth_env
             .rayls_chain_spec()
             .is_sender_affinity_load_balancing_active_at_block(next_block)
@@ -434,7 +439,7 @@ mod tests {
         U256,
     };
     use serial_test::serial;
-    use std::{path::Path, str::FromStr, sync::Arc};
+    use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
     use tempfile::TempDir;
 
     // Pinned-mapping tests for committee-slot dispatch. If rustc-hash changes
@@ -495,7 +500,7 @@ mod tests {
         let task_manager = TaskManager::default();
         let TestTools { validator, .. } = test_tools(tmp_dir.path(), &task_manager).await;
 
-        let digest = validator.slot_digest(&FIXED_TX_BYTES);
+        let digest = validator.slot_digest(&FIXED_TX_BYTES, validator.next_block());
         assert_eq!(digest, legacy_slot_digest(&FIXED_TX_BYTES));
         assert_ne!(digest, fxhash_slot_digest(&FIXED_TX_BYTES));
     }
@@ -533,7 +538,7 @@ mod tests {
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
         );
 
-        let digest = validator.slot_digest(&FIXED_TX_BYTES);
+        let digest = validator.slot_digest(&FIXED_TX_BYTES, validator.next_block());
         assert_eq!(digest, fxhash_slot_digest(&FIXED_TX_BYTES));
         assert_ne!(digest, legacy_slot_digest(&FIXED_TX_BYTES));
     }
@@ -628,6 +633,92 @@ mod tests {
         let txs = vec![Bytes::from(vec![0u8; 4])];
         assert_matches!(
             validator.submit_batch_if_mine(&txs, &CommitteeSlots::all_live(4, 0)),
+            Ok(())
+        );
+    }
+
+    /// A funded transfer from the default [`TransactionFactory`] sender, and the slot it maps to.
+    fn owned_transfer(
+        validator: &BatchValidator,
+        committee_size: usize,
+    ) -> (B256, Bytes, CommitteeSlots) {
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let gas_price = validator.reth_env.get_gas_price().unwrap();
+        let tx = TransactionFactory::new().create_eip1559(
+            chain,
+            None,
+            gas_price,
+            Some(Address::ZERO),
+            U256::from(1),
+            Bytes::new(),
+        );
+        let tx_bytes = Bytes::from(tx.encoded_2718());
+        let own_slot =
+            validator.slot_digest(&tx_bytes, validator.next_block()) % committee_size as u64;
+        (*tx.hash(), tx_bytes, CommitteeSlots::all_live(committee_size, own_slot))
+    }
+
+    /// Before sender affinity transaction gossip is the forwarding path, so a gossiped transaction
+    /// for this node's slot reaches the pool.
+    #[serial]
+    #[tokio::test]
+    async fn submit_batch_if_mine_admits_txn_gossip_before_sender_affinity() {
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let TestTools { validator, .. } = test_tools(tmp_dir.path(), &task_manager).await;
+        let mut pending = validator.tx_pool.as_ref().unwrap().pending_transactions_listener();
+        let (hash, tx_bytes, slots) = owned_transfer(&validator, 4);
+
+        assert_matches!(validator.submit_batch_if_mine(&[tx_bytes], &slots), Ok(()));
+        let admitted = tokio::time::timeout(Duration::from_secs(5), pending.recv()).await;
+        assert_eq!(admitted.expect("gossiped transaction was not admitted"), Some(hash));
+    }
+
+    /// Under sender affinity honest forwarders submit directly, so a gossiped transaction message
+    /// is dropped before it is examined.
+    #[serial]
+    #[tokio::test]
+    async fn submit_batch_if_mine_ignores_txn_gossip_under_sender_affinity() {
+        use rayls_execution_evm::RaylsChainSpec;
+        use rayls_infrastructure_types::RaylsNetwork;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        // Local activates SenderAffinityLoadBalancing at block 0.
+        let rayls_chain_spec = Arc::new(
+            RaylsChainSpec::builder(chain.clone())
+                .add_rayls_hardforks_by_type(RaylsNetwork::Local)
+                .build(),
+        );
+        let reth_env = RethEnv::new_for_temp_chain_with_rayls_spec(
+            chain,
+            rayls_chain_spec,
+            tmp_dir.path(),
+            &task_manager,
+            None,
+        )
+        .await
+        .unwrap();
+        let tx_pool = reth_env.init_txn_pool().unwrap();
+        let validator = BatchValidator::new(
+            reth_env,
+            Some(tx_pool),
+            0,
+            BaseFeeContainer::default(),
+            0,
+            ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+        );
+
+        // INVARIANT: under sender affinity a gossip message is dropped before it is examined.
+        // PRE-FIX: a message too short to be a transaction is InvalidTransactionBytes. Admission
+        // runs on a spawned task, so the return value is the check: a pool lookup here
+        // would pass even without the gate.
+        assert_matches!(
+            validator.submit_batch_if_mine(
+                &[Bytes::from(vec![0u8; 4])],
+                &CommitteeSlots::all_live(4, 0)
+            ),
             Ok(())
         );
     }
@@ -1142,11 +1233,17 @@ mod tests {
         // the two encodings genuinely differ (different nonces)...
         assert_ne!(fxhash_slot_digest(&tx0), fxhash_slot_digest(&tx1));
         // ...yet sender-affinity keys the slot on the shared sender, so both route to one owner
-        assert_eq!(validator.slot_digest(&tx0), validator.slot_digest(&tx1));
+        assert_eq!(
+            validator.slot_digest(&tx0, validator.next_block()),
+            validator.slot_digest(&tx1, validator.next_block())
+        );
 
         // and that slot is exactly the fxhash of the sender address, not of the tx bytes
         let sender = recover_pooled_transaction(&tx0).unwrap().sender();
-        assert_eq!(validator.slot_digest(&tx0), fxhash_slot_digest(sender.as_slice()));
+        assert_eq!(
+            validator.slot_digest(&tx0, validator.next_block()),
+            fxhash_slot_digest(sender.as_slice())
+        );
     }
 
     #[serial]

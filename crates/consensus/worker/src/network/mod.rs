@@ -157,6 +157,27 @@ impl WorkerNetworkHandle {
         Ok(())
     }
 
+    /// Subscribe to the transaction topic while transaction gossip is `open` (before sender
+    /// affinity), and unsubscribe from it once it is closed.
+    ///
+    /// Once sender affinity is active no honest node publishes on the topic, so this node leaves
+    /// it: peers stop sending it the topic's messages, and it validates and forwards none. The
+    /// choice is made at epoch start against the canonical tip. An epoch transition first waits
+    /// for the closing output to execute, so a node that crosses the fork mid-epoch leaves the
+    /// topic at the next epoch. On the first epoch after a restart the tip is the one on disk,
+    /// before replay, so a node whose disk is below the fork stays until an epoch start past it.
+    /// Until it leaves, the topic stays open to any publisher and exempt from the gossip size cap;
+    /// only the `submit_batch_if_mine` gate drops what arrives.
+    pub async fn sync_txn_topic(&self, open: bool) -> NetworkResult<()> {
+        let topic = LibP2pConfig::worker_txn_topic();
+        if open {
+            self.handle.subscribe(topic).await?;
+        } else {
+            self.handle.unsubscribe(topic).await?;
+        }
+        Ok(())
+    }
+
     /// Report a new batch to a peer.
     async fn report_batch(
         &self,
@@ -721,5 +742,35 @@ mod tests {
             peak <= MAX_CONCURRENT_BATCH_REQUESTS,
             "peak concurrent outbound batch requests {peak} exceeded cap {MAX_CONCURRENT_BATCH_REQUESTS}"
         );
+    }
+
+    /// While transaction gossip is open the worker subscribes to the transaction topic with no
+    /// publisher list; once it is closed the worker unsubscribes instead.
+    #[tokio::test]
+    async fn sync_txn_topic_unsubscribes_once_closed() {
+        let (tx, mut commands) = tokio::sync::mpsc::channel::<NetworkCommand<Req, Res>>(4);
+        let task_manager = TaskManager::default();
+        let handle =
+            WorkerNetworkHandle::new(NetworkHandle::new(tx), task_manager.get_spawner(), 1024);
+
+        for open in [true, false] {
+            let sync = handle.sync_txn_topic(open);
+            let answer = async {
+                match commands.recv().await.expect("a command") {
+                    NetworkCommand::Subscribe { topic, publishers, reply } if open => {
+                        assert_eq!(topic, LibP2pConfig::worker_txn_topic());
+                        assert_eq!(publishers, None);
+                        reply.send(Ok(true)).expect("reply sent");
+                    }
+                    NetworkCommand::Unsubscribe { topic, reply } if !open => {
+                        assert_eq!(topic, LibP2pConfig::worker_txn_topic());
+                        reply.send(true).expect("reply sent");
+                    }
+                    _ => panic!("wrong command for open={open}"),
+                }
+            };
+            let (synced, ()) = tokio::join!(sync, answer);
+            synced.expect("synced");
+        }
     }
 }
