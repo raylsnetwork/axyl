@@ -18,7 +18,7 @@ use eyre::eyre;
 use futures::StreamExt as _;
 use libp2p::{
     core::transport::ListenerId,
-    gossipsub::{Message as GossipMessage, TopicHash},
+    gossipsub::{Message as GossipMessage, PublishError, TopicHash},
     kad::{self, store::RecordStore, ProviderRecord, RecordKey},
     multiaddr::Protocol,
     swarm::SwarmEvent,
@@ -3464,9 +3464,11 @@ async fn test_open_txn_topic_accepts_oversized_gossip_from_any_publisher() -> ey
     Ok(())
 }
 
-/// Once a node unsubscribes from the transaction topic (under sender affinity) nothing published
-/// there reaches it, whatever the size or the publisher, and the publisher is not penalized. The
-/// same message was delivered while the node was subscribed.
+/// Once a node unsubscribes from the transaction topic (under sender affinity) its peers learn it
+/// has left, so a publisher with no other subscriber has nobody to send to: its publish fails,
+/// whatever the size, nothing reaches the node, and the publisher is not penalized. The same
+/// message was delivered while the node was subscribed. A modified client that pushes frames
+/// anyway is dropped inside gossipsub, neither delivered nor forwarded; not covered here.
 #[tokio::test]
 async fn test_unsubscribed_txn_topic_delivers_nothing() -> eyre::Result<()> {
     let TestTypes { peer1, peer2, .. } =
@@ -3510,10 +3512,15 @@ async fn test_unsubscribed_txn_topic_delivers_nothing() -> eyre::Result<()> {
     assert!(!receiver.unsubscribe(GOSSIP_TOPIC_TXN.into()).await?);
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // INVARIANT: nothing on the txn topic is delivered after the unsubscribe. The publisher may
-    // fail to publish at all, since no peer is subscribed any more.
-    let _ = publisher.publish(GOSSIP_TOPIC_TXN.into(), vec![0xAB_u8; 2 * 1024 * 1024 - 1024]).await;
-    let _ = publisher.publish(GOSSIP_TOPIC_TXN.into(), in_cap).await;
+    // INVARIANT: once the node has left, the publisher has no subscriber on the txn topic, so its
+    // publish fails whatever the size and nothing goes out
+    for data in [vec![0xAB_u8; 2 * 1024 * 1024 - 1024], in_cap] {
+        assert_matches!(
+            publisher.publish(GOSSIP_TOPIC_TXN.into(), data).await,
+            Err(NetworkError::Publish(PublishError::NoPeersSubscribedToTopic)),
+            "the publisher still sees a subscriber on the txn topic"
+        );
+    }
     // published last on the same connection, so it arrives after anything the txn topic let in
     let marker = vec![0xEF_u8; 32];
     publisher.publish(TEST_TOPIC.into(), marker.clone()).await?;
