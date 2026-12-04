@@ -578,7 +578,7 @@ async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
     use rayls_infrastructure_types::Hash as _;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     };
     use tokio::{sync::mpsc, time::Instant};
 
@@ -620,10 +620,10 @@ async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
 
     // Peers: nothing to give before round 1 forms, then the lost certificate on every request.
     let round_1_formed = Arc::new(AtomicBool::new(false));
-    let fetches = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+    let first_fetch = Arc::new(OnceLock::<Instant>::new());
     {
         let round_1_formed = round_1_formed.clone();
-        let fetches = fetches.clone();
+        let first_fetch = first_fetch.clone();
         let lost = lost.clone();
         tokio::spawn(async move {
             while let Some(command) = requests.recv().await {
@@ -634,7 +634,7 @@ async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
                 } = command
                 {
                     let certs = if round_1_formed.load(Ordering::SeqCst) {
-                        fetches.lock().unwrap().push(Instant::now());
+                        let _ = first_fetch.set(Instant::now());
                         vec![lost.clone()]
                     } else {
                         vec![]
@@ -677,7 +677,7 @@ async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
     .await
     .expect("the lost certificate is never fetched");
     let waited = start.elapsed();
-    let first_fetch = fetches.lock().unwrap().first().map(|at| at.duration_since(start));
+    let first_fetch = first_fetch.get().map(|at| at.duration_since(start));
     assert!(store.contains(&lost.digest()).expect("store read"), "lost certificate fetched");
     assert_eq!(round_2.round(), 2);
     assert!(
