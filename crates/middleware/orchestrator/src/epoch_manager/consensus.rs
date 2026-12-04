@@ -123,26 +123,18 @@ where
         }
         self.registered_validators.extend(next_vals.iter().copied());
 
+        let chain_spec = engine.get_reth_env().await.rayls_chain_spec().clone();
         // the certificate fetcher gates the request variant it sends on this fork, against the
         // executed tip it already tracks
-        let certificate_fetch_epoch_v2_block = engine
-            .get_reth_env()
-            .await
-            .rayls_chain_spec()
-            .rayls_fork_activation_block(RaylsHardFork::CertificateFetchEpochV2);
+        let certificate_fetch_epoch_v2_block =
+            chain_spec.rayls_fork_activation_block(RaylsHardFork::CertificateFetchEpochV2);
         // state-sync picks how it finds the network head on this fork, against the
         // executed tip
-        let certified_tip_v1_block = engine
-            .get_reth_env()
-            .await
-            .rayls_chain_spec()
-            .rayls_fork_activation_block(RaylsHardFork::CertifiedTipV1);
+        let certified_tip_v1_block =
+            chain_spec.rayls_fork_activation_block(RaylsHardFork::CertifiedTipV1);
         // the worker leaves the transaction gossip topic on this fork, against the executed tip
-        let sender_affinity_block = engine
-            .get_reth_env()
-            .await
-            .rayls_chain_spec()
-            .rayls_fork_activation_block(RaylsHardFork::SenderAffinityLoadBalancing);
+        let sender_affinity_block =
+            chain_spec.rayls_fork_activation_block(RaylsHardFork::SenderAffinityLoadBalancing);
 
         // create config for consensus
         let consensus_config = ConsensusConfig::new_for_epoch(

@@ -198,8 +198,12 @@ where
         // log worker gossipsub mesh state after subscribing
         let worker_connected =
             network_handle.inner_handle().connected_peer_count().await.unwrap_or(0);
-        let mesh_txn =
-            network_handle.inner_handle().mesh_peers(txn_topic).await.map(|p| p.len()).unwrap_or(0);
+        // past the fork the node has left the txn topic, so its mesh is empty by design
+        let mesh_txn = if txn_gossip_open {
+            network_handle.inner_handle().mesh_peers(txn_topic).await.map(|p| p.len()).unwrap_or(0)
+        } else {
+            0
+        };
         let mesh_batch = network_handle
             .inner_handle()
             .mesh_peers(batch_topic)
@@ -208,6 +212,7 @@ where
             .unwrap_or(0);
         info!(target: "epoch-manager::gossipsub",
             worker_connected,
+            txn_gossip_open,
             mesh_txn,
             mesh_batch,
             "worker gossipsub mesh state after subscriptions"
@@ -252,7 +257,7 @@ where
 /// `activation` is the fork's block, `None` while it is `Never`. Once the fork is active every
 /// forwarder submits directly to a committee member, so no honest node publishes on the topic.
 fn txn_gossip_open(activation: Option<u64>, executed_tip: u64) -> bool {
-    !activation.is_some_and(|block| executed_tip.saturating_add(1) >= block)
+    activation.is_none_or(|block| executed_tip.saturating_add(1) < block)
 }
 
 #[cfg(test)]

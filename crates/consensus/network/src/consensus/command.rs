@@ -263,7 +263,11 @@ where
                 let sub: IdentTopic = Topic::new(&topic);
                 let was_subscribed = self.swarm.behaviour_mut().gossipsub.unsubscribe(&sub);
                 self.authorized_publishers.remove(&topic);
-                info!(target: "network::gossipsub", ?topic, was_subscribed, "UNSUBSCRIBE from topic");
+                if was_subscribed {
+                    info!(target: "network::gossipsub", ?topic, "UNSUBSCRIBE from topic");
+                } else {
+                    debug!(target: "network::gossipsub", ?topic, "UNSUBSCRIBE from a topic not subscribed");
+                }
                 send_or_log_error!(reply, was_subscribed, "Unsubscribe");
             }
             NetworkCommand::ConnectedPeerIds { reply } => {
