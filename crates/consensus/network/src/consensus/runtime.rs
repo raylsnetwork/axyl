@@ -332,8 +332,10 @@ where
                         .connections_refused_over_limit
                         .with_label_values(&[exceeded.tier(), self.network_label])
                         .inc();
+                    // Debug, not warn: a committee member can be refused in a loop at will, and
+                    // the `important` tier of the counter already raises the alert.
                     if exceeded.important {
-                        warn!(target: "network", ?peer_id, %exceeded, "refused a connection from an important peer");
+                        debug!(target: "network", ?peer_id, %exceeded, "refused a connection from an important peer");
                     }
                 }
             }

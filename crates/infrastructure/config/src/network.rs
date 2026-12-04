@@ -253,9 +253,10 @@ pub struct SyncConfig {
     #[serde(default = "SyncConfig::default_max_missing_cert_responses_per_peer")]
     pub max_missing_cert_responses_per_peer: NonZeroUsize,
     /// Missing-certificate responses a node holds at once, in total, for all peers outside the
-    /// current and previous committees, at one per peer. Above the number of such peers that
-    /// can be connected at once, so peers that do not read cannot fill it. Older config files
-    /// lack it, so it falls back to the default.
+    /// current and previous committees, at one per peer. Above the number of such peers usually
+    /// connected at once, so peers that do not read do not fill it in the usual case; a full
+    /// pool only delays outside peers, never the committee. Older config files lack it, so it
+    /// falls back to the default.
     #[serde(default = "SyncConfig::default_max_missing_cert_responses_others")]
     pub max_missing_cert_responses_others: NonZeroUsize,
 }
@@ -266,8 +267,8 @@ impl SyncConfig {
         NonZeroUsize::new(2).expect("2 is not zero")
     }
 
-    /// More than the peers outside the committee that can be connected at once (39 by
-    /// default), so they cannot fill it.
+    /// More than the 39 peers the inbound gate admits by default, so outside peers usually
+    /// cannot fill it; peers this node dials itself can add a few more.
     fn default_max_missing_cert_responses_others() -> NonZeroUsize {
         NonZeroUsize::new(64).expect("64 is not zero")
     }

@@ -58,8 +58,8 @@ pub enum AdmissionClass {
     /// thread.
     MissingCertificates,
     /// The responses to missing-certificates requests, from the request's admission until libp2p
-    /// is done writing the answer. Each one holds up to the largest response in memory, for as
-    /// long as the requester leaves it unread.
+    /// is done writing the answer. Each one holds up to the largest response in memory while the
+    /// requester leaves it unread, at most until its request times out.
     MissingCertificateResponses,
 }
 

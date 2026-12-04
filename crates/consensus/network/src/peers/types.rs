@@ -97,7 +97,7 @@ pub enum Penalty {
 /// The cause of the `ConnectionDenied`, so the swarm loop can count it by tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConnectionLimitExceeded {
-    /// Whether the peer was a validator, trusted peer or relay.
+    /// Whether the peer was a validator or trusted peer.
     pub(crate) important: bool,
     /// The connections the peer may hold.
     pub(crate) limit: usize,

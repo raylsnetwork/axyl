@@ -96,7 +96,7 @@ pub struct NetworkMetrics {
     /// that refused them, and by swarm (primary/worker).
     pub request_admission_busy: IntCounterVec,
     /// Inbound connections refused because the peer already held its share of connections, by
-    /// tier (`important` for validators, trusted peers and relays, `other` for the rest) and by
+    /// tier (`important` for validators and trusted peers, `other` for the rest) and by
     /// swarm (primary/worker). An `important` refusal on an honest network means the share is
     /// too small for its topology.
     pub connections_refused_over_limit: IntCounterVec,

@@ -359,7 +359,8 @@ where
             }
             NetworkCommand::SendResponse { response, channel, reply } => {
                 let (channel, response) = channel.into_parts(response);
-                // A refused answer is dropped here with its place.
+                // If libp2p refuses the answer (the request is already gone), its place is freed
+                // here and the answer goes back on `reply`; the handle reports it as an error.
                 let res = self
                     .swarm
                     .behaviour_mut()
