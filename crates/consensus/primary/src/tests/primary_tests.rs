@@ -1011,10 +1011,11 @@ async fn test_missing_certs_request_with_too_many_authorities_is_rejected() {
     // The sender gets the refusal back, with both numbers.
     let mut wire = Vec::new();
     codec
-        .write_response(&protocol, &mut wire, Err::<PrimaryResponse, _>(err).into_response())
+        .write_response(&protocol, &mut wire, Err::<PrimaryResponse, _>(err).into_response().into())
         .await
         .expect("send the refusal");
-    let answer = codec.read_response(&protocol, &mut wire.as_slice()).await.expect("answer");
+    let answer =
+        codec.read_response(&protocol, &mut wire.as_slice()).await.expect("answer").into_inner();
     let PrimaryResponse::Error(reason) = answer else {
         panic!("the sender did not get an error: {answer:?}");
     };

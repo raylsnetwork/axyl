@@ -10,5 +10,5 @@ mod score;
 mod status;
 mod types;
 pub(crate) use manager::PeerManager;
-pub(crate) use types::PeerEvent;
+pub(crate) use types::{ConnectionLimitExceeded, PeerEvent};
 pub use types::{PeerExchangeMap, Penalty};

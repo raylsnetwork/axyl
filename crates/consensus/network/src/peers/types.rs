@@ -92,6 +92,36 @@ pub enum Penalty {
     Fatal,
 }
 
+/// Why an inbound connection was refused: the peer already holds its share of connections.
+///
+/// The cause of the `ConnectionDenied`, so the swarm loop can count it by tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectionLimitExceeded {
+    /// Whether the peer was a validator or trusted peer.
+    pub(crate) important: bool,
+    /// The connections the peer may hold.
+    pub(crate) limit: usize,
+}
+
+impl ConnectionLimitExceeded {
+    /// The label of the peer's tier in the refusal metric.
+    pub(crate) fn tier(&self) -> &'static str {
+        if self.important {
+            "important"
+        } else {
+            "other"
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} peer already holds {} connections", self.tier(), self.limit)
+    }
+}
+
+impl std::error::Error for ConnectionLimitExceeded {}
+
 /// Request for dialing peers.
 #[derive(Debug)]
 pub(crate) struct DialRequest {

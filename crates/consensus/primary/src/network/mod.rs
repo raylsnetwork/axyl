@@ -474,7 +474,8 @@ where
     ///
     /// The network took `permits` for this request before forwarding it. The job keeps
     /// them until its storage scan ends, so a cancelled request still holds its slots
-    /// while the scan runs.
+    /// while the scan runs. The `channel` carries the request's response permits: a cancel
+    /// drops it and gives them back at once, and an answer takes them into libp2p's write.
     fn process_request_for_missing_certs(
         &self,
         peer: BlsPublicKey,

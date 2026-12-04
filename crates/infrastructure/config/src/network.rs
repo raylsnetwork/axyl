@@ -246,9 +246,33 @@ pub struct SyncConfig {
     /// the current and previous committees. At 1, a single such peer can take them all.
     #[serde(default = "SyncConfig::default_max_missing_cert_jobs_others")]
     pub max_missing_cert_jobs_others: NonZeroUsize,
+    /// Missing-certificate responses a node holds at once for one committee member, from the
+    /// request's admission until the answer is written. A member that does not read its answers
+    /// holds at most this many in memory. Older config files lack it, so it falls back to the
+    /// default.
+    #[serde(default = "SyncConfig::default_max_missing_cert_responses_per_peer")]
+    pub max_missing_cert_responses_per_peer: NonZeroUsize,
+    /// Missing-certificate responses a node holds at once, in total, for all peers outside the
+    /// current and previous committees, at one per peer. Above the number of such peers usually
+    /// connected at once, so peers that do not read do not fill it in the usual case; a full
+    /// pool only delays outside peers, never the committee. Older config files lack it, so it
+    /// falls back to the default.
+    #[serde(default = "SyncConfig::default_max_missing_cert_responses_others")]
+    pub max_missing_cert_responses_others: NonZeroUsize,
 }
 
 impl SyncConfig {
+    /// One answer being written while the next request is served.
+    fn default_max_missing_cert_responses_per_peer() -> NonZeroUsize {
+        NonZeroUsize::new(2).expect("2 is not zero")
+    }
+
+    /// More than the 39 peers the inbound gate admits by default, so outside peers usually
+    /// cannot fill it; peers this node dials itself can add a few more.
+    fn default_max_missing_cert_responses_others() -> NonZeroUsize {
+        NonZeroUsize::new(64).expect("64 is not zero")
+    }
+
     /// One live lookup per member, plus one it gave up on that is still running.
     fn default_max_missing_cert_jobs_per_peer() -> NonZeroUsize {
         NonZeroUsize::new(2).expect("2 is not zero")
@@ -274,6 +298,10 @@ impl Default for SyncConfig {
             certificate_verification_chunk_size: 50,
             max_missing_cert_jobs_per_peer: SyncConfig::default_max_missing_cert_jobs_per_peer(),
             max_missing_cert_jobs_others: SyncConfig::default_max_missing_cert_jobs_others(),
+            max_missing_cert_responses_per_peer:
+                SyncConfig::default_max_missing_cert_responses_per_peer(),
+            max_missing_cert_responses_others:
+                SyncConfig::default_max_missing_cert_responses_others(),
         }
     }
 }
@@ -378,6 +406,26 @@ pub struct PeerConfig {
     pub max_disconnected_peers: usize,
     /// The config for scoring peers.
     pub score_config: ScoreConfig,
+    /// Connections one validator or trusted peer may hold with this node at once.
+    ///
+    /// Counts connections in both directions, this node's own dials included; only an inbound
+    /// connection over the share is refused.
+    ///
+    /// An honest peer holds one, two during a simultaneous dial or a reconnect; the rest is
+    /// slack so an important peer is never refused. Older config files lack it, so it falls
+    /// back to the default.
+    #[serde(default = "PeerConfig::default_max_connections_per_important_peer")]
+    pub max_connections_per_important_peer: NonZeroUsize,
+    /// Connections any other peer may hold with this node at once.
+    ///
+    /// Counts connections in both directions, this node's own dials included; only an inbound
+    /// connection over the share is refused.
+    ///
+    /// Each connection can hold up to the QUIC send window of answers the peer has not
+    /// acknowledged, so this bounds what one peer can pin. Older config files lack it, so it
+    /// falls back to the default.
+    #[serde(default = "PeerConfig::default_max_connections_per_peer")]
+    pub max_connections_per_peer: NonZeroUsize,
 }
 
 impl Default for PeerConfig {
@@ -397,11 +445,24 @@ impl Default for PeerConfig {
             max_banned_peers: 100,
             max_disconnected_peers: 100,
             score_config: ScoreConfig::default(),
+            max_connections_per_important_peer:
+                PeerConfig::default_max_connections_per_important_peer(),
+            max_connections_per_peer: PeerConfig::default_max_connections_per_peer(),
         }
     }
 }
 
 impl PeerConfig {
+    /// Room for reconnect races and relay circuits, with slack.
+    fn default_max_connections_per_important_peer() -> NonZeroUsize {
+        NonZeroUsize::new(8).expect("8 is not zero")
+    }
+
+    /// A direct connection, a relay circuit and one reconnect race.
+    fn default_max_connections_per_peer() -> NonZeroUsize {
+        NonZeroUsize::new(3).expect("3 is not zero")
+    }
+
     /// The maximum number of peers allowed to connect to this node.
     pub fn max_peers(&self) -> usize {
         (self.target_num_peers as f32 * (1.0 + self.peer_excess_factor)).ceil() as usize
@@ -588,5 +649,55 @@ mod tests {
         assert_eq!(config.sync_config().max_missing_cert_jobs_others.get(), 6);
         assert!(with("max_missing_cert_jobs_per_peer", 2, 0).is_err(), "0 must be refused");
         assert!(with("max_missing_cert_jobs_others", 4, 0).is_err(), "0 must be refused");
+    }
+
+    #[test]
+    fn network_config_without_response_and_connection_limits_uses_the_defaults() {
+        // Every node already has a network-config file written before these fields.
+        let fields = [
+            "max_missing_cert_responses_per_peer",
+            "max_missing_cert_responses_others",
+            "max_connections_per_important_peer",
+            "max_connections_per_peer",
+        ];
+        let yaml = serde_yaml::to_string(&NetworkConfig::default()).expect("serializes");
+        let old_file: String = yaml
+            .lines()
+            .filter(|line| !fields.iter().any(|field| line.contains(&format!("{field}:"))))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(old_file.lines().count() + 4, yaml.lines().count(), "all fields removed");
+        let config: NetworkConfig = serde_yaml::from_str(&old_file).expect("parses an old file");
+        assert_eq!(config.sync_config().max_missing_cert_responses_per_peer.get(), 2);
+        assert_eq!(config.sync_config().max_missing_cert_responses_others.get(), 64);
+        assert_eq!(config.peer_config().max_connections_per_important_peer.get(), 8);
+        assert_eq!(config.peer_config().max_connections_per_peer.get(), 3);
+    }
+
+    #[test]
+    fn network_config_reads_response_and_connection_limits_and_refuses_zero() {
+        let yaml = serde_yaml::to_string(&NetworkConfig::default()).expect("serializes");
+        let with = |field: &str, default: usize, value: usize| {
+            let file =
+                yaml.replace(&format!("{field}: {default}\n"), &format!("{field}: {value}\n"));
+            assert_ne!(file, yaml, "{field} must be in the file");
+            serde_yaml::from_str::<NetworkConfig>(&file)
+        };
+        let config = with("max_missing_cert_responses_per_peer", 2, 3).expect("parses 3");
+        assert_eq!(config.sync_config().max_missing_cert_responses_per_peer.get(), 3);
+        let config = with("max_missing_cert_responses_others", 64, 80).expect("parses 80");
+        assert_eq!(config.sync_config().max_missing_cert_responses_others.get(), 80);
+        let config = with("max_connections_per_important_peer", 8, 10).expect("parses 10");
+        assert_eq!(config.peer_config().max_connections_per_important_peer.get(), 10);
+        let config = with("max_connections_per_peer", 3, 2).expect("parses 2");
+        assert_eq!(config.peer_config().max_connections_per_peer.get(), 2);
+        for (field, default) in [
+            ("max_missing_cert_responses_per_peer", 2),
+            ("max_missing_cert_responses_others", 64),
+            ("max_connections_per_important_peer", 8),
+            ("max_connections_per_peer", 3),
+        ] {
+            assert!(with(field, default, 0).is_err(), "{field}: 0 must be refused");
+        }
     }
 }

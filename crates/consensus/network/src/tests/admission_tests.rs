@@ -305,3 +305,37 @@ fn classes_draw_on_their_own_pools_and_count_refusals() {
     assert_eq!(refused("undeclared"), 1);
     assert!(undeclared.class(CERTS).is_none());
 }
+
+/// A missing-certificates request also takes the permits of its answer class, which has its own
+/// pools: a member's unread answers do not take its job permits, and its jobs do not take its
+/// answer places.
+#[test]
+fn missing_certificates_responses_have_their_own_class() {
+    const CERTS: AdmissionClass = AdmissionClass::MissingCertificates;
+    const RESPONSES: AdmissionClass = AdmissionClass::MissingCertificateResponses;
+
+    let one = NonZeroUsize::MIN;
+    let values = ClassValues { jobs_per_peer: one, jobs_others: one };
+    let metrics = Arc::new(NetworkMetrics::default());
+    let limits =
+        RequestLimits::new([(CERTS, values), (RESPONSES, values)], metrics.clone(), "test");
+    let slots = limits.for_members(&committee(0, 2));
+    let member = key(0);
+
+    // An unread answer holds its answer place, not the member's job.
+    let unread = slots.acquire(RESPONSES, member).expect("an answer place");
+    let job = slots.acquire(CERTS, member).expect("a job beside the unread answer");
+    let next = slots.acquire(RESPONSES, member);
+    assert!(matches!(next, Err(BusyLimit::Member)), "got {next:?}");
+    let refused = metrics
+        .request_admission_busy
+        .with_label_values(&["missing_certificate_responses", "member", "test"])
+        .get();
+    assert_eq!(refused, 1, "the refusal was not counted under the answer class");
+
+    // The job ending does not free the answer place; the answer ending does.
+    drop(job);
+    assert!(slots.acquire(RESPONSES, member).is_err(), "the unread answer still holds it");
+    drop(unread);
+    slots.acquire(RESPONSES, member).expect("the written answer frees its place");
+}

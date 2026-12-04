@@ -153,10 +153,11 @@ where
 /// refuses a mapped class it has no values for.
 fn roomy_admission() -> Vec<(AdmissionClass, ClassValues)> {
     let roomy = NonZeroUsize::new(64).expect("non-zero");
-    vec![(
-        AdmissionClass::MissingCertificates,
-        ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
-    )]
+    let values = ClassValues { jobs_per_peer: roomy, jobs_others: roomy };
+    vec![
+        (AdmissionClass::MissingCertificates, values),
+        (AdmissionClass::MissingCertificateResponses, values),
+    ]
 }
 
 /// Like [create_test_types], with peer2's swarm admitting `admission` and peer1 roomy values.
@@ -310,12 +311,19 @@ async fn test_valid_req_restt() -> eyre::Result<()> {
 #[tokio::test]
 async fn test_admitted_request_is_refused_busy_at_the_swarm() -> eyre::Result<()> {
     let one = NonZeroUsize::MIN;
-    // Peer2 admits one missing-batches job per outside peer, one in total.
-    let TestTypes { peer1, peer2, .. } =
-        create_test_types_with_admission::<TestWorkerRequest, TestWorkerResponse>(vec![(
-            AdmissionClass::MissingCertificates,
-            ClassValues { jobs_per_peer: one, jobs_others: one },
-        )]);
+    let roomy = NonZeroUsize::new(64).expect("non-zero");
+    // Peer2 admits one missing-batches job per outside peer, one in total, and has room for
+    // the answers.
+    let TestTypes { peer1, peer2, .. } = create_test_types_with_admission::<
+        TestWorkerRequest,
+        TestWorkerResponse,
+    >(vec![
+        (AdmissionClass::MissingCertificates, ClassValues { jobs_per_peer: one, jobs_others: one }),
+        (
+            AdmissionClass::MissingCertificateResponses,
+            ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+        ),
+    ]);
     let NetworkPeer { config: config_1, network_handle: peer1, network, .. } = peer1;
     tokio::spawn(async move {
         network.run().await.expect("network run failed!");
@@ -355,15 +363,17 @@ async fn test_admitted_request_is_refused_busy_at_the_swarm() -> eyre::Result<()
         panic!("admitted request forwarded without permits: {first_event:?}");
     };
 
-    // While the application holds that job, a second request is refused in the swarm loop.
+    // While the application holds that request, a second one is refused in the swarm loop. An
+    // outside peer has one answer place, taken before its job permit, so the answer class
+    // refuses it.
     let second = peer1.send_request(batch_req.clone(), peer2_bls).await?;
     let refused = timeout(max_time, second).await?.expect("outbound id recv")?;
     assert_eq!(refused, TestWorkerResponse::Busy);
-    let refusals = metrics_2
-        .request_admission_busy
-        .with_label_values(&["missing_certificates", "outsider", "primary"])
-        .get();
-    assert_eq!(refusals, 1, "the refusal was not counted");
+    let refusals = |class: &str| {
+        metrics_2.request_admission_busy.with_label_values(&[class, "outsider", "primary"]).get()
+    };
+    assert_eq!(refusals("missing_certificate_responses"), 1, "the refusal was not counted");
+    assert_eq!(refusals("missing_certificates"), 0, "refused before taking a job permit");
 
     // A request of no admitted class is forwarded as it comes, without permits.
     let _new_batch =
@@ -384,6 +394,293 @@ async fn test_admitted_request_is_refused_busy_at_the_swarm() -> eyre::Result<()
     peer2.send_response(batch_res.clone(), channel).await?;
     let response = timeout(max_time, third).await?.expect("outbound id recv")?;
     assert_eq!(response, batch_res);
+
+    Ok(())
+}
+
+/// The job class still refuses at the swarm when the peer's answer place is free: a job that
+/// outlives its channel (the application gave up answering but the scan still runs) keeps the
+/// peer's job permit, so the next request is refused by the job class, and the answer place it
+/// took on the way is given back.
+#[tokio::test]
+async fn test_running_job_refuses_busy_with_a_free_answer_place() -> eyre::Result<()> {
+    let roomy = NonZeroUsize::new(64).expect("non-zero");
+    // Peer2 has room for any number of jobs and answers in total; an outside peer runs one job
+    // and holds one answer at a time.
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types_with_admission::<TestWorkerRequest, TestWorkerResponse>(vec![
+            (
+                AdmissionClass::MissingCertificates,
+                ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+            ),
+            (
+                AdmissionClass::MissingCertificateResponses,
+                ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+            ),
+        ]);
+    let NetworkPeer { config: config_1, network_handle: peer1, network, .. } = peer1;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    let NetworkPeer {
+        config: config_2,
+        network_handle: peer2,
+        network_events: mut network_events_2,
+        network,
+        network_metrics: metrics_2,
+    } = peer2;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    peer1.start_listening(config_1.primary_address()).await?;
+    peer2.start_listening(config_2.primary_address()).await?;
+    peer1
+        .add_explicit_peer(
+            config_2.key_config().primary_public_key(),
+            config_2.primary_networkkey(),
+            config_2.primary_address(),
+        )
+        .await?;
+    peer1.dial_by_bls(config_2.key_config().primary_public_key()).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let max_time = Duration::from_secs(5);
+    let missing_block = fixture_batch_with_transactions(3).seal_slow();
+    let batch_req = TestWorkerRequest::MissingBatches(vec![missing_block.digest()]);
+    let peer2_bls = config_2.key_config().primary_public_key();
+    let refusals = |class: &str| {
+        metrics_2.request_admission_busy.with_label_values(&[class, "outsider", "primary"]).get()
+    };
+
+    // The first request is admitted. The application drops its channel, which gives the answer
+    // place back, but keeps the job permits, as a scan that outlives its request does.
+    let _first = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let event = timeout(max_time, network_events_2.recv()).await?.expect("first event");
+    let NetworkEvent::Request { channel, permits: Some(job), .. } = event else {
+        panic!("admitted request forwarded without permits: {event:?}");
+    };
+    drop(channel);
+
+    // The next request finds the answer place free and the job permit taken: the job class
+    // refuses it.
+    let second = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let refused = timeout(max_time, second).await?.expect("outbound id recv")?;
+    assert_eq!(refused, TestWorkerResponse::Busy);
+    assert_eq!(refusals("missing_certificates"), 1, "the job class refused it");
+    assert_eq!(refusals("missing_certificate_responses"), 0, "the answer place was free");
+
+    // Once the job ends, the peer is admitted again: the refused request did not keep the
+    // answer place it took before the job class refused it.
+    drop(job);
+    let _third = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let event = timeout(max_time, network_events_2.recv()).await?.expect("third event");
+    let NetworkEvent::Request { request, permits: Some(_), .. } = event else {
+        panic!("the request after the ended job was not admitted: {event:?}");
+    };
+    assert_eq!(request, batch_req);
+    assert_eq!(refusals("missing_certificate_responses"), 0, "no answer place was leaked");
+
+    Ok(())
+}
+
+/// A peer that already holds its share of connections is refused another one at the swarm, and
+/// the refusal is counted under its tier. Two nodes sharing one identity each dial the target
+/// once, so the target sees a second inbound connection from the same peer id.
+#[tokio::test]
+async fn test_inbound_connection_over_the_share_is_counted() -> eyre::Result<()> {
+    // Every node allows one connection per ordinary peer.
+    let mut network_config = NetworkConfig::default();
+    network_config.peer_config_mut().heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
+    network_config.peer_config_mut().max_connections_per_peer = NonZeroUsize::MIN;
+    let all_nodes =
+        CommitteeFixture::builder(MemDatabase::default).with_network_config(network_config).build();
+    let mut authorities = all_nodes.authorities();
+    let config_1 = authorities.next().expect("first authority").consensus_config();
+    let config_2 = authorities.next().expect("second authority").consensus_config();
+    let task_manager = TaskManager::default();
+
+    // Builds a node from `config`'s keys, spawns it, and returns its handle and metrics.
+    let spawn_node = |config: &ConsensusConfig<MemDatabase>| {
+        let (events, events_rx) = mpsc::channel(100);
+        let metrics = Arc::new(NetworkMetrics::default());
+        let network = ConsensusNetwork::<
+            TestWorkerRequest,
+            TestWorkerResponse,
+            MemDatabase,
+            mpsc::Sender<NetworkEvent<TestWorkerRequest, TestWorkerResponse>>,
+        >::new(
+            config.network_config(),
+            events,
+            config.key_config().clone(),
+            config.key_config().primary_network_keypair().clone(),
+            MemDatabase::default(),
+            task_manager.get_spawner(),
+            KadStoreType::Primary,
+            config.primary_address(),
+            metrics.clone(),
+            roomy_admission(),
+        )
+        .expect("network created");
+        let handle = network.network_handle();
+        tokio::spawn(async move {
+            network.run().await.expect("network run failed!");
+        });
+        (handle, metrics, events_rx)
+    };
+    let (target, target_metrics, _target_events) = spawn_node(&config_2);
+    let (first, _, _first_events) = spawn_node(&config_1);
+    let (twin, _, _twin_events) = spawn_node(&config_1);
+    target.start_listening(config_2.primary_address()).await?;
+
+    let target_bls = config_2.key_config().primary_public_key();
+    let refusals = |tier: &str| {
+        target_metrics.connections_refused_over_limit.with_label_values(&[tier, "primary"]).get()
+    };
+
+    // The first node's connection fills the peer id's share.
+    first
+        .add_explicit_peer(target_bls, config_2.primary_networkkey(), config_2.primary_address())
+        .await?;
+    // A heartbeat redial of the added peer can already be in flight, so a dial that finds it
+    // dialing is fine: the test waits for the connection either way.
+    let _ = first.dial_by_bls(target_bls).await;
+    timeout(Duration::from_secs(5), async {
+        while first.connected_peer_count().await.expect("connected peers") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first node connected");
+    assert_eq!(refusals("other"), 0, "the first connection is within the share");
+
+    // The twin dials as the same peer id: the target refuses it and counts the refusal.
+    twin.add_explicit_peer(target_bls, config_2.primary_networkkey(), config_2.primary_address())
+        .await?;
+    let _ = twin.dial_by_bls(target_bls).await;
+    timeout(Duration::from_secs(5), async {
+        while refusals("other") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the refusal was not counted");
+    assert_eq!(refusals("other"), 1);
+    assert_eq!(refusals("important"), 0, "the peer is not important to the target");
+
+    Ok(())
+}
+
+/// An admitted request holds its answer-class permits until its answer is written, not only
+/// while the work runs: with the job permits dropped and the answer not yet sent, the next
+/// request is refused busy, and once the answer is written the peer is admitted again.
+#[tokio::test]
+async fn test_unwritten_answer_holds_the_peer_share() -> eyre::Result<()> {
+    let roomy = NonZeroUsize::new(64).expect("non-zero");
+    // Peer2 has room for any number of jobs and answers in total; an outside peer holds one
+    // answer at a time.
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types_with_admission::<TestWorkerRequest, TestWorkerResponse>(vec![
+            (
+                AdmissionClass::MissingCertificates,
+                ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+            ),
+            (
+                AdmissionClass::MissingCertificateResponses,
+                ClassValues { jobs_per_peer: roomy, jobs_others: roomy },
+            ),
+        ]);
+    let NetworkPeer { config: config_1, network_handle: peer1, network, .. } = peer1;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    let NetworkPeer {
+        config: config_2,
+        network_handle: peer2,
+        network_events: mut network_events_2,
+        network,
+        network_metrics: metrics_2,
+    } = peer2;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    peer1.start_listening(config_1.primary_address()).await?;
+    peer2.start_listening(config_2.primary_address()).await?;
+    peer1
+        .add_explicit_peer(
+            config_2.key_config().primary_public_key(),
+            config_2.primary_networkkey(),
+            config_2.primary_address(),
+        )
+        .await?;
+    peer1.dial_by_bls(config_2.key_config().primary_public_key()).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let max_time = Duration::from_secs(5);
+    let missing_block = fixture_batch_with_transactions(3).seal_slow();
+    let batch_req = TestWorkerRequest::MissingBatches(vec![missing_block.digest()]);
+    let batch_res = TestWorkerResponse::MissingBatches { batches: vec![missing_block] };
+    let peer2_bls = config_2.key_config().primary_public_key();
+
+    // The first request is admitted. Its work ends (the permits are dropped), but its answer is
+    // not written yet.
+    let first = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let event = timeout(max_time, network_events_2.recv()).await?.expect("first event");
+    let NetworkEvent::Request { channel, permits: Some(permits), .. } = event else {
+        panic!("admitted request forwarded without permits: {event:?}");
+    };
+    drop(permits);
+
+    // The unwritten answer still holds the peer's share, so the next request is refused.
+    let second = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let refused = timeout(max_time, second).await?.expect("outbound id recv")?;
+    assert_eq!(refused, TestWorkerResponse::Busy);
+    let refusals = metrics_2
+        .request_admission_busy
+        .with_label_values(&["missing_certificate_responses", "outsider", "primary"])
+        .get();
+    assert_eq!(refusals, 1, "the refusal was not counted under its limit");
+
+    // Writing the answer frees the share.
+    peer2.send_response(batch_res.clone(), channel).await?;
+    let response = timeout(max_time, first).await?.expect("outbound id recv")?;
+    assert_eq!(response, batch_res);
+
+    // The place is back before the requester can see the answer: the guard drops when
+    // `write_response` returns, and only then does libp2p close the stream, which is what ends
+    // the requester's read. So the next request is admitted at once, never refused busy.
+    let next = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let (admitted, channel) = timeout(max_time, async {
+        tokio::select! {
+            event = network_events_2.recv() => {
+                let event = event.expect("network events open");
+                let NetworkEvent::Request { request, channel, .. } = event else {
+                    panic!("unexpected network event: {event:?}");
+                };
+                eyre::Ok((request, channel))
+            }
+            answer = next => panic!("the request after the written answer was refused: {answer:?}"),
+        }
+    })
+    .await??;
+    assert_eq!(admitted, batch_req);
+
+    // Answering moves the channel's permits into the answer libp2p writes: none are dropped on
+    // the way, so while that answer is held the peer is still refused.
+    let (_libp2p_channel, answer) = channel.into_parts(batch_res);
+    assert!(answer.guard.is_some(), "the answer carries the channel's permits");
+    let next = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let refused = timeout(max_time, next).await?.expect("outbound id recv")?;
+    assert_eq!(refused, TestWorkerResponse::Busy, "the held answer keeps the peer's place");
+
+    // Dropping the answer, as libp2p does when its write ends, gives the place back.
+    drop(answer);
+    let next = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let event = timeout(max_time, network_events_2.recv()).await?.expect("next event");
+    let NetworkEvent::Request { request, .. } = event else {
+        panic!("the request after the dropped answer was not admitted: {event:?}");
+    };
+    assert_eq!(request, batch_req);
+    drop(next);
 
     Ok(())
 }
