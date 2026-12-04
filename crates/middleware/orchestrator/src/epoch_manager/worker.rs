@@ -66,10 +66,17 @@ where
         let validator = engine
             .new_batch_validator(&worker_id, base_fee, consensus_config.committee().epoch())
             .await;
+        // open until sender affinity is active for the next block, as in `direct_submit`
+        let reth_env = engine.get_reth_env().await;
+        let next_block = reth_env.canonical_tip().number + 1;
+        let txn_gossip_open = !reth_env
+            .rayls_chain_spec()
+            .is_sender_affinity_load_balancing_active_at_block(next_block);
         self.spawn_worker_network_for_epoch(
             consensus_config,
             &worker_id,
             validator.clone(),
+            txn_gossip_open,
             epoch_task_spawner,
             &network_handle,
         )
@@ -87,6 +94,7 @@ where
         consensus_config: &ConsensusConfig<DB>,
         worker_id: &u16,
         validator: Arc<dyn BatchValidation>,
+        txn_gossip_open: bool,
         epoch_task_spawner: TaskSpawner,
         network_handle: &WorkerNetworkHandle,
     ) -> eyre::Result<()> {
@@ -172,7 +180,6 @@ where
         // subscribe to the txn topic while transaction gossip is open; once sender affinity is
         // active nobody honest publishes there, so leave it
         let txn_topic = LibP2pConfig::worker_txn_topic();
-        let txn_gossip_open = validator.txn_gossip_open();
         info!(
             target: "epoch-manager::gossipsub",
             ?txn_topic,

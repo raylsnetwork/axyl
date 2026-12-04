@@ -283,21 +283,13 @@ pub trait BatchValidation: Send + Sync + Debug {
     /// Determines whether this batch can be voted on.
     async fn validate_batch(&self, b: &SealedBatch) -> Result<(), BatchValidationError>;
 
-    /// Submits encoded transactions to this node's pool, but only while [`Self::txn_gossip_open`]
+    /// Submits encoded transactions to this node's pool, but only before sender affinity is active
     /// and when the first transaction's sender maps to a slot this validator covers.
     fn submit_batch_if_mine(
         &self,
         tx_bytes: &[Bytes],
         slots: &CommitteeSlots,
     ) -> Result<(), SubmitBatchError>;
-
-    /// Whether this node still admits gossiped transactions for the next block. Once sender
-    /// affinity is active every forwarder submits directly to a committee member, so no honest node
-    /// gossips transactions. [`Self::submit_batch_if_mine`] reads it per message; the worker reads
-    /// it at each epoch start to subscribe to the transaction topic or leave it.
-    fn txn_gossip_open(&self) -> bool {
-        true
-    }
 
     /// Admits transactions forwarded directly by an observer, returning the hashes rejected as
     /// stale (already executed) so the sender stops re-forwarding them.

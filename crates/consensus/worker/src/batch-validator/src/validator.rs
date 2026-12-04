@@ -126,7 +126,7 @@ impl BatchValidation for BatchValidator {
         // Under sender affinity honest forwarders submit directly, so drop gossiped transactions
         // before any decode or recovery. A forwarder still behind the fork block re-sends its run
         // directly once it catches up.
-        if !self.txn_gossip_open() {
+        if self.sender_affinity_active() {
             return Ok(());
         }
         if let Some(tx_pool) = &self.tx_pool {
@@ -207,13 +207,6 @@ impl BatchValidation for BatchValidator {
         }
 
         Ok(())
-    }
-
-    /// The same fork predicate as the forwarder's `direct_submit`, but each node reads its own
-    /// tip, so a forwarder still behind the fork block may briefly gossip; its transactions are
-    /// dropped here and re-sent directly once it catches up.
-    fn txn_gossip_open(&self) -> bool {
-        !self.sender_affinity_active()
     }
 
     async fn submit_forwarded_txns(&self, tx_bytes: Vec<Bytes>) -> Vec<BlockHash> {
