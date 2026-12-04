@@ -139,8 +139,8 @@ fn test_state(user_rls: U256) -> State<CacheDB<EmptyDBTyped<Infallible>>> {
 }
 
 /// Runs `txs` in order on one EVM (as a block does), committing each result like
-/// `RaylsBlockExecutor::commit_transaction`, and returns each result or error. Uses the `local`
-/// schedule, where `JournalResetAfterFailedTx` is active from genesis.
+/// `RaylsBlockExecutor::commit_transaction`, and returns each result or error. Runs with
+/// `JournalResetAfterFailedTx` active from genesis.
 fn run_all(
     state: &mut State<CacheDB<EmptyDBTyped<Infallible>>>,
     txs: Vec<TxEnv>,
