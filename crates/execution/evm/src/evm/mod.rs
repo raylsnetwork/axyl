@@ -140,10 +140,12 @@ where
     /// A transaction that fails here (not valid: a used nonce, not enough balance, ...) leaves
     /// no state changes: revm discards them and raises the journal's transaction id. Before the
     /// `JournalResetAfterFailedTx` fork the journal is left like that, and the next transaction
-    /// that succeeds in the same block runs with transaction id 1. revm 34 gives an account that
-    /// does not exist the id 0, so a second access to such an address counts as cold again and
-    /// costs 2,500 gas more. From the fork on, the journal is reset after a failed transaction
-    /// too, which is what revm's own `transact` does.
+    /// that succeeds in the same block runs with transaction id 1. revm 34 gives an account it
+    /// loads as missing the id 0, so the second access to such an address in that transaction
+    /// counts as cold again. Two effects: it costs 2,500 gas more, and an account the
+    /// transaction created loses the mark "created in this transaction", so a `SELFDESTRUCT`
+    /// in the same transaction does not remove it. From the fork on, the journal is reset after
+    /// a failed transaction too, which is what revm's own `transact` does.
     fn transact_raw(&mut self, tx: Self::Tx) -> Result<ResultAndState, Self::Error> {
         let mut handler = RaylsEvmHandler::default();
         self.inner.ctx.set_tx(tx);

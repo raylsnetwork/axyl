@@ -127,9 +127,9 @@ mod schedule {
     }
 
     /// The version byte reports the highest version byte among the forks *active* at the
-    /// block, not the most recently crossed block. JournalResetAfterFailedTx (0x15) is genesis-active on
-    /// local, so it owns the byte across every later activation (HybridRewards at 0x0d
-    /// included). On real networks it is Never, so there the highest
+    /// block, not the most recently crossed block. JournalResetAfterFailedTx (0x15) is
+    /// genesis-active on local, so it owns the byte across every later activation
+    /// (HybridRewards at 0x0d included). On real networks it is Never, so there the highest
     /// active fork still advances the byte normally.
     #[test]
     fn version_byte_is_the_max_active_fork_code() {
@@ -141,7 +141,7 @@ mod schedule {
         assert_eq!(hardforks.version_byte_at_block(1_000_000), Some(0x15));
     }
 
-    /// Every network schedule lists all 20 hardforks in variant order.
+    /// Every network schedule lists all 21 hardforks in variant order.
     #[test]
     fn schedule_contains_all_hardforks_in_order_for_all_networks() {
         for network in [
@@ -263,8 +263,8 @@ mod hardforks {
     fn local_network_version_byte_at_block_0() {
         let hardforks = RaylsChainHardforks::local();
         let version = hardforks.version_byte_at_block(0);
-        // JournalResetAfterFailedTx (0x15) activates at block 0 on local and is the highest such fork, so it
-        // owns the version byte from block 0.
+        // JournalResetAfterFailedTx (0x15) activates at block 0 on local and is the highest such
+        // fork, so it owns the version byte from block 0.
         assert_eq!(version, Some(0x15));
     }
 

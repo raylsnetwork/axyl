@@ -1978,3 +1978,99 @@ async fn the_journal_reset_starts_at_the_fork_block() -> eyre::Result<()> {
     assert_eq!(after_skip[2].1, plain[2].1, "block 3 is after the fork");
     Ok(())
 }
+
+/// One block: a transfer, then a call to a factory that creates a child contract and calls it.
+/// The child destroys itself in that call. With `with_skipped`, a transaction with a used nonce
+/// sits between the two; the block builder skips it. Returns the block gas, and whether the
+/// child still has code after the block.
+async fn create_then_call_after_skip(
+    with_skipped: bool,
+    fork_block: Option<u64>,
+) -> eyre::Result<(u64, bool)> {
+    use crate::NetworkProfile;
+    use reth_chainspec::EthChainSpec as _;
+    use reth_revm::Database as _;
+
+    // child runtime: CALLER SELFDESTRUCT. child init code returns it.
+    // factory: CREATE the child, CALL it, store its address in slot 0.
+    const FACTORY: Address = Address::new([0x55u8; 20]);
+    const CODE: [u8; 39] = [
+        0x6a, 0x61, 0x33, 0xff, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x1e, 0xf3, // PUSH11 init
+        0x60, 0x00, 0x52, // MSTORE at 0 (init sits in bytes 21..32)
+        0x60, 0x0b, 0x60, 0x15, 0x60, 0x00, 0xf0, // CREATE(value 0, offset 21, size 11)
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x85, 0x5a, 0xf1, // CALL
+        0x50, 0x60, 0x00, 0x55, // POP, SSTORE(0, child)
+    ];
+    let genesis = rayls_infrastructure_types::test_genesis().extend_accounts([(
+        FACTORY,
+        GenesisAccount { code: Some(Bytes::from_static(&CODE)), ..Default::default() },
+    )]);
+    let chain: Arc<RethChainSpec> = Arc::new(genesis.into());
+    let hardforks = fork_block
+        .map(|block| format!("\nhardforks:\n  JournalResetAfterFailedTx: {block}"))
+        .unwrap_or_default();
+    let profile: NetworkProfile =
+        serde_yaml::from_str(&format!("chain_id: {}{hardforks}\n", chain.chain().id()))?;
+    let tmp_dir = TempDir::new()?;
+    let task_manager = TaskManager::new("Test Task Manager");
+    let reth_env = RethEnv::new_for_temp_chain_with_profile(
+        chain.clone(),
+        tmp_dir.path(),
+        &task_manager,
+        None,
+        &profile,
+    )
+    .await?;
+    let mut factory = TransactionFactory::new();
+    let gas_price = reth_env.get_gas_price()?;
+    let mut tx = |nonce: u64, to: Address| {
+        factory.set_nonce(nonce);
+        factory.create_eip1559_encoded(
+            chain.clone(),
+            None,
+            gas_price,
+            Some(to),
+            U256::ZERO,
+            Bytes::new(),
+        )
+    };
+    let mut txs = vec![tx(0, Address::repeat_byte(0x01))];
+    if with_skipped {
+        txs.push(tx(0, Address::repeat_byte(0x02)));
+    }
+    txs.push(tx(1, FACTORY));
+    let mut consensus_output = consensus_output_for_tests(2, 0, 1);
+    consensus_output.close_epoch = false;
+    let payload = RLPayload::new_for_test(chain.sealed_genesis_header(), &consensus_output);
+    let block = execute_payload_and_update_canonical_chain(&reth_env, payload, txs).await?;
+    assert_eq!(block.recovered_block.body().transactions.len(), 2);
+
+    let mut state = StateProviderDatabase::new(reth_env.latest()?);
+    let child = Address::from_word(B256::from(state.storage(FACTORY, U256::ZERO)?));
+    assert_ne!(child, Address::ZERO, "the factory must have created a child");
+    let has_code = state
+        .basic(child)?
+        .is_some_and(|info| info.code_hash != alloy::primitives::KECCAK256_EMPTY);
+    Ok((block.recovered_block.gas_used, has_code))
+}
+
+/// A contract that is created and called in one transaction, right after a skipped one.
+///
+/// This is the common way to meet the missing journal reset: deploy and call in one
+/// transaction. Before the `JournalResetAfterFailedTx` fork the call to the new contract counts
+/// as a cold access again (2,500 gas more), and the contract loses the mark "created in this
+/// transaction", so its `SELFDESTRUCT` does not remove it: the state differs, not only the gas.
+/// From the fork on, a skipped transaction changes neither.
+#[tokio::test]
+async fn a_contract_created_and_called_after_a_skipped_tx() -> eyre::Result<()> {
+    // without a skipped transaction the child is removed, with and without the fork
+    let (gas, child_has_code) = create_then_call_after_skip(false, None).await?;
+    assert!(!child_has_code, "created and destroyed in one transaction");
+    assert_eq!(create_then_call_after_skip(false, Some(0)).await?, (gas, false));
+
+    // before the fork: 2,500 gas more, and the child stays
+    assert_eq!(create_then_call_after_skip(true, None).await?, (gas + 2_500, true));
+    // from the fork on: the same as without a skipped transaction
+    assert_eq!(create_then_call_after_skip(true, Some(0)).await?, (gas, false));
+    Ok(())
+}

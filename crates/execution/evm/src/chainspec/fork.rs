@@ -72,10 +72,11 @@ hardfork!(
         CertifiedTipV1,
         /// Reset the revm journal after a transaction that fails in the EVM (a batch transaction
         /// the block builder skips), as upstream revm does. Without the reset the journal keeps
-        /// a raised transaction id, and the next transaction that succeeds in the same block is
-        /// charged a cold account access a second time when it touches an address without an
-        /// account two times (2,500 gas). Gated because it changes the gas of such a
-        /// transaction.
+        /// a raised transaction id, and the next transaction that succeeds in the same block
+        /// sees an account it loaded as missing as cold again on the second access. It pays
+        /// 2,500 gas more, and an account it created loses the mark "created in this
+        /// transaction", so a `SELFDESTRUCT` in the same transaction does not remove it. Gated
+        /// because it changes the gas and the state of such a transaction.
         JournalResetAfterFailedTx,
     }
 );
