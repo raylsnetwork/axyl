@@ -2,7 +2,7 @@
 
 use super::rls_gas;
 use crate::{
-    chainspec::RaylsChainSpec,
+    chainspec::{RaylsChainSpec, RaylsHardFork},
     evm::{initialize_erc20_precompile, RaylsEvmFactory},
     native_erc20::{precompile::Erc20Precompile, Erc20TokenConfig, ERC20_PRECOMPILE_ADDRESS},
     rls_flavour::{self, balance_slot, RLS_FEE_RECIPIENT, RLS_TOKEN},
@@ -10,7 +10,7 @@ use crate::{
 use alloy::primitives::{address, Address, Bytes, U256};
 use alloy_evm::Evm as _;
 use rayls_infrastructure_types::{test_chain_spec_arc, TxKind};
-use reth_chainspec::EthChainSpec;
+use reth_chainspec::{EthChainSpec, ForkCondition};
 use reth_evm::EvmEnv;
 use reth_revm::{
     bytecode::Bytecode,
@@ -139,12 +139,25 @@ fn test_state(user_rls: U256) -> State<CacheDB<EmptyDBTyped<Infallible>>> {
 }
 
 /// Runs `txs` in order on one EVM (as a block does), committing each result like
-/// `RaylsBlockExecutor::commit_transaction`, and returns each result or error.
+/// `RaylsBlockExecutor::commit_transaction`, and returns each result or error. Uses the `local`
+/// schedule, where `JournalResetAfterFailedTx` is active from genesis.
 fn run_all(
     state: &mut State<CacheDB<EmptyDBTyped<Infallible>>>,
     txs: Vec<TxEnv>,
 ) -> Vec<Result<ExecutionResult, InvalidTransaction>> {
-    let chain_spec = test_chain_spec_arc();
+    run_all_with(state, txs, ForkCondition::Block(0))
+}
+
+/// [`run_all`] with `JournalResetAfterFailedTx` set to `journal_reset` (`Never` is the
+/// devnet, testnet and mainnet setting today).
+fn run_all_with(
+    state: &mut State<CacheDB<EmptyDBTyped<Infallible>>>,
+    txs: Vec<TxEnv>,
+    journal_reset: ForkCondition,
+) -> Vec<Result<ExecutionResult, InvalidTransaction>> {
+    let mut spec = (*test_chain_spec_arc()).clone();
+    spec.hardforks.insert(RaylsHardFork::JournalResetAfterFailedTx, journal_reset);
+    let chain_spec = Arc::new(spec);
     let _ = initialize_erc20_precompile(Erc20Precompile::new(
         Erc20TokenConfig::default(),
         ERC20_PRECOMPILE_ADDRESS,
@@ -237,6 +250,13 @@ fn gas_refund_is_paid_back_in_rls() {
 
 #[test]
 fn failed_rls_debit_leaves_no_trace() {
+    // with and without the journal reset after a failed tx
+    for journal_reset in [ForkCondition::Never, ForkCondition::Block(0)] {
+        failed_rls_debit_leaves_no_trace_with(journal_reset);
+    }
+}
+
+fn failed_rls_debit_leaves_no_trace_with(journal_reset: ForkCondition) {
     let base = rls_flavour::rls_base_fee(USDR_BASE_FEE);
     // max fee 21,000 × base, plus 1 RLS of value, against 1 RLS: the debit fails
     let mut state = test_state(U256::from(10u128.pow(18)));
@@ -248,7 +268,7 @@ fn failed_rls_debit_leaves_no_trace() {
     next.caller = RECIPIENT;
     next.kind = TxKind::Call(REVERTER);
     next.gas_limit = 50_000;
-    let results = run_all(&mut state, vec![unpayable, next]);
+    let results = run_all_with(&mut state, vec![unpayable, next], journal_reset);
     assert!(
         matches!(results[0], Err(InvalidTransaction::LackOfFundForMaxFee { .. })),
         "{:?}",

@@ -117,7 +117,12 @@ imported.
 1. **Fork gate (required).** It's active from genesis. Before this change a validator skips any
    tx signed for an RLS chain id as invalid; after it, the tx executes. Mixed-version validators,
    or re-executing history that contains such a tx, would diverge. Gate `rls_gas` and the pool
-   behind a `RaylsHardFork`.
+   behind a `RaylsHardFork`, activating at or after `JournalResetAfterFailedTx`. Item 14 lets
+   anyone get RLS txs sealed and then skipped as invalid for free, and before that fork each
+   skipped tx changes the next successful tx in the block (2,500 more gas for a second touch of
+   a missing account; a contract it creates loses "created in this tx", so `SELFDESTRUCT` keeps
+   it). Every node does the same, so it isn't a split, but it would be a free lever on other
+   users' gas.
 2. **Gas price inside the EVM.** BASEFEE (and GASPRICE) read 0 inside RLS-flavour txs. Divide the
    signed fee fields by the rate before revm instead, so they keep their USDr meaning.
 3. **Rate and fee recipient are constants.** Read the rate from onchain config, governance-set and
