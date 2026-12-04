@@ -80,16 +80,19 @@ mod schedule {
             (RaylsNetwork::Devnet, RaylsHardFork::CertificateFetchEpochV2),
             (RaylsNetwork::Devnet, RaylsHardFork::Erc20PrecompileDirectCall),
             (RaylsNetwork::Devnet, RaylsHardFork::CertifiedTipV1),
+            (RaylsNetwork::Devnet, RaylsHardFork::JournalResetAfterFailedTx),
             (RaylsNetwork::Testnet, RaylsHardFork::Erc20PrecompileBytecode),
             (RaylsNetwork::Testnet, RaylsHardFork::UsdrSupplyCorrection),
             (RaylsNetwork::Testnet, RaylsHardFork::HybridRewards),
             (RaylsNetwork::Testnet, RaylsHardFork::CertifiedTipV1),
+            (RaylsNetwork::Testnet, RaylsHardFork::JournalResetAfterFailedTx),
             (RaylsNetwork::Mainnet, RaylsHardFork::AdminTransfer),
             (RaylsNetwork::Mainnet, RaylsHardFork::RlsStorage),
             (RaylsNetwork::Mainnet, RaylsHardFork::Tokenomics),
             (RaylsNetwork::Mainnet, RaylsHardFork::Uups),
             (RaylsNetwork::Mainnet, RaylsHardFork::HybridRewards),
             (RaylsNetwork::Mainnet, RaylsHardFork::CertifiedTipV1),
+            (RaylsNetwork::Mainnet, RaylsHardFork::JournalResetAfterFailedTx),
             (RaylsNetwork::Local, RaylsHardFork::UsdrSupplyCorrection),
         ];
         for (network, fork) in never_forks {
@@ -124,21 +127,21 @@ mod schedule {
     }
 
     /// The version byte reports the highest version byte among the forks *active* at the
-    /// block, not the most recently crossed block. CertifiedTipV1 (0x14) is genesis-active on
-    /// local, so it owns the byte across every later activation (HybridRewards at 0x0d
-    /// included). On real networks it is Never, so there the highest
+    /// block, not the most recently crossed block. JournalResetAfterFailedTx (0x15) is
+    /// genesis-active on local, so it owns the byte across every later activation
+    /// (HybridRewards at 0x0d included). On real networks it is Never, so there the highest
     /// active fork still advances the byte normally.
     #[test]
     fn version_byte_is_the_max_active_fork_code() {
         let hardforks = RaylsChainHardforks::local();
         let block = activation_block(&hardforks, RaylsHardFork::HybridRewards);
-        assert_eq!(hardforks.version_byte_at_block(0), Some(0x14));
-        assert_eq!(hardforks.version_byte_at_block(block - 1), Some(0x14));
-        assert_eq!(hardforks.version_byte_at_block(block), Some(0x14));
-        assert_eq!(hardforks.version_byte_at_block(1_000_000), Some(0x14));
+        assert_eq!(hardforks.version_byte_at_block(0), Some(0x15));
+        assert_eq!(hardforks.version_byte_at_block(block - 1), Some(0x15));
+        assert_eq!(hardforks.version_byte_at_block(block), Some(0x15));
+        assert_eq!(hardforks.version_byte_at_block(1_000_000), Some(0x15));
     }
 
-    /// Every network schedule lists all 20 hardforks in variant order.
+    /// Every network schedule lists all 21 hardforks in variant order.
     #[test]
     fn schedule_contains_all_hardforks_in_order_for_all_networks() {
         for network in [
@@ -201,6 +204,7 @@ mod schedule {
                 (RaylsHardFork::CertificateFetchEpochV2, ForkCondition::Block(15_572_000)),
                 (RaylsHardFork::Erc20PrecompileDirectCall, ForkCondition::Block(15_572_000)),
                 (RaylsHardFork::CertifiedTipV1, ForkCondition::Never),
+                (RaylsHardFork::JournalResetAfterFailedTx, ForkCondition::Never),
             ],
         );
     }
@@ -232,6 +236,7 @@ mod schedule {
                 (RaylsHardFork::CertificateFetchEpochV2, ForkCondition::Block(24_525_000)),
                 (RaylsHardFork::Erc20PrecompileDirectCall, ForkCondition::Block(24_525_000)),
                 (RaylsHardFork::CertifiedTipV1, ForkCondition::Never),
+                (RaylsHardFork::JournalResetAfterFailedTx, ForkCondition::Never),
             ],
         );
     }
@@ -258,22 +263,22 @@ mod hardforks {
     fn local_network_version_byte_at_block_0() {
         let hardforks = RaylsChainHardforks::local();
         let version = hardforks.version_byte_at_block(0);
-        // CertifiedTipV1 (0x14) activates at block 0 on local and is the highest such fork, so it
-        // owns the version byte from block 0.
-        assert_eq!(version, Some(0x14));
+        // JournalResetAfterFailedTx (0x15) activates at block 0 on local and is the highest such
+        // fork, so it owns the version byte from block 0.
+        assert_eq!(version, Some(0x15));
     }
 
     #[test]
     fn local_network_version_byte_is_the_max_active_code() {
-        // CertifiedTipV1 (0x14) is genesis-active on local, so it owns the version
+        // JournalResetAfterFailedTx (0x15) is genesis-active on local, so it owns the version
         // byte across every later activation (HybridRewards at 0x0d included): the byte reports
         // the max active code, not the most recently crossed block. On real networks it is Never,
         // so there the highest active fork still advances the byte normally.
         let hardforks = RaylsChainHardforks::local();
         let hybrid_rewards_block = activation_block(&hardforks, RaylsHardFork::HybridRewards);
-        assert_eq!(hardforks.version_byte_at_block(hybrid_rewards_block - 1), Some(0x14));
-        assert_eq!(hardforks.version_byte_at_block(hybrid_rewards_block), Some(0x14));
-        assert_eq!(hardforks.version_byte_at_block(1_000_000), Some(0x14));
+        assert_eq!(hardforks.version_byte_at_block(hybrid_rewards_block - 1), Some(0x15));
+        assert_eq!(hardforks.version_byte_at_block(hybrid_rewards_block), Some(0x15));
+        assert_eq!(hardforks.version_byte_at_block(1_000_000), Some(0x15));
     }
 }
 
