@@ -964,15 +964,17 @@ impl PeerManager {
     /// The share counts connections in both directions, this node's dials included; only the
     /// inbound check calls this, so outbound connections are counted but never refused.
     ///
-    /// Validators, trusted peers and relays get the larger share, so the committee and the
-    /// relayed topology are never refused for a reconnect race. Every connection can hold up to
-    /// the QUIC send window of answers the peer has not acknowledged, so the share bounds what
-    /// one peer can pin.
+    /// Validators and trusted peers get the larger share, so the committee is never refused for
+    /// a reconnect race. Relays do not: a relay never dials this node (this node opens the
+    /// reservation, and circuits run inside it and count under the peer behind them), while any
+    /// peer can make an unbound id look like a hop by getting this node to dial a circuit address
+    /// through it. Every connection can hold up to the QUIC send window of answers the peer has
+    /// not acknowledged, so the share bounds what one peer can pin.
     pub(super) fn check_connection_limit(
         &self,
         peer_id: &PeerId,
     ) -> Result<(), ConnectionLimitExceeded> {
-        let important = self.peer_is_important(peer_id) || self.is_relay_hop_candidate(peer_id);
+        let important = self.peer_is_important(peer_id);
         let limit = if important {
             self.config.max_connections_per_important_peer
         } else {

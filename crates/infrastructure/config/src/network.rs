@@ -405,7 +405,7 @@ pub struct PeerConfig {
     pub max_disconnected_peers: usize,
     /// The config for scoring peers.
     pub score_config: ScoreConfig,
-    /// Connections one validator, trusted peer or relay may hold with this node at once.
+    /// Connections one validator or trusted peer may hold with this node at once.
     ///
     /// Counts connections in both directions, this node's own dials included; only an inbound
     /// connection over the share is refused.
