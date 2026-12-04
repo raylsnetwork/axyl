@@ -40,22 +40,23 @@ What it does:
    header 10.
 2. Stops validator 5, so exactly a quorum is left, and waits for 5 more headers.
 3. Three times: creates the trigger file, waits for the hook to arm, then follows the chain until
-   it commits 10 more headers, recording the longest time without a new header and the number of
-   certificates the hook dropped.
+   it commits 10 more headers, recording the longest time without a new header and the certificates the
+   hook dropped, sent and received.
 
-Options: `-n` validators, `-f` losses, `-g` longest allowed gap in seconds, `-i` first instance
-number (RPC ports), `-b` a prebuilt binary, `-d` work directory. See `run.sh -h`.
+Options: `-n` validators (5 or 6), `-f` losses, `-s` longest allowed time without a new header in
+seconds, `-i` first instance number (RPC ports), `-b` a prebuilt binary, `-d` work directory. See
+`run.sh -h`.
 
 ## Exit status
 
-- `0`: the chain resumed within the allowed gap (30 s) after every loss. The bug is absent or
+- `0`: the chain resumed within the allowed time (30 s) after every loss. The bug is absent or
   fixed.
 - `1`: after at least one loss the chain went more than 30 s without a new header. The issue is
   reproduced.
 - `2`: the run could not start or was inconclusive (including a hook that never armed or dropped
-  nothing, or a chain stuck for 180 s). The work directory holds the logs and `summary.txt`.
+  only part of the round, or a chain stuck for 180 s). The work directory holds the logs and `summary.txt`.
 
-On current code the script exits 1, with gaps of about 50 s. A run takes about 4 minutes
+On current code the script exits 1, with about 50 s without a new header after each loss. A run takes about 4 minutes
 plus the build.
 
 ## Unit reproduction

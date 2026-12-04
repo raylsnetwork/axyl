@@ -15,21 +15,21 @@
 # process by environment (RAYLS_TEST_CERT_GOSSIP_DROP_FILE), so only the victim drops gossip.
 #
 # Exit status: 0 the chain resumed quickly after every loss (healthy; bug absent or fixed),
-# 1 the chain went more than the allowed gap without a new header after a loss (bug present,
+# 1 the chain went longer than allowed without a new header after a loss (bug present,
 # issue reproduced), 2 the run was inconclusive or could not start.
 
 set -uo pipefail
 
 usage() {
     cat <<EOF
-usage: $0 [-n validators] [-b binary] [-d workdir] [-f losses] [-g max_gap] [-i instance]
-  -n  number of validators, at least 5 (default 5)
+usage: $0 [-n validators] [-b binary] [-d workdir] [-f losses] [-s max_stall] [-i instance]
+  -n  number of validators, 5 or 6, so stopping one leaves exactly a quorum (default 5)
   -b  rayls-network binary built with --features cert-gossip-drop-hook
       (default: build target/debug/rayls-network from this checkout with the feature)
   -d  empty directory for keys, genesis, datadirs and logs
       (default: target/missing-parent-probe/<timestamp>)
   -f  gossip losses to inject (default 3)
-  -g  longest allowed time in seconds without a new header after a loss (default 30)
+  -s  longest allowed time in seconds without a new header after a loss (default 30)
   -i  first --instance number, which sets the RPC ports (default 40)
 EOF
     exit 2
@@ -40,21 +40,21 @@ N=5
 BIN=""
 WORKDIR=""
 FAULTS=3
-MAX_GAP=30
+MAX_STALL=30
 INSTANCE_BASE=40
-while getopts "n:b:d:f:g:i:h" opt; do
+while getopts "n:b:d:f:s:i:h" opt; do
     case "$opt" in
         n) N=$OPTARG ;;
         b) BIN=$OPTARG ;;
         d) WORKDIR=$OPTARG ;;
         f) FAULTS=$OPTARG ;;
-        g) MAX_GAP=$OPTARG ;;
+        s) MAX_STALL=$OPTARG ;;
         i) INSTANCE_BASE=$OPTARG ;;
         *) usage ;;
     esac
 done
-[[ $N =~ ^[0-9]+$ && $N -ge 5 ]] || { echo "need at least 5 validators"; usage; }
-for value in "$FAULTS" "$MAX_GAP" "$INSTANCE_BASE"; do
+[[ $N == 5 || $N == 6 ]] || { echo "need 5 or 6 validators"; usage; }
+for value in "$FAULTS" "$MAX_STALL" "$INSTANCE_BASE"; do
     [[ $value =~ ^[0-9]+$ ]] || { echo "not a number: $value"; usage; }
 done
 [[ $FAULTS -ge 1 ]] || { echo "need at least one loss"; usage; }
@@ -79,7 +79,8 @@ CHAIN_ID=0x1e7
 DEV_ACCOUNT=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 EPOCH_SECS=86400
 export RL_BLS_PASSPHRASE="missing-parent-probe-local-only"
-DROP_LINE='test hook: dropping certificate gossip'
+SENT_LINE='test hook: dropping sent certificate gossip'
+RECEIVED_LINE='test hook: dropping received certificate gossip'
 TRIGGER=$RUN/drop-cert-gossip
 
 declare -A PIDS
@@ -176,12 +177,14 @@ setup_network() {
     done
 }
 
-drops() { grep -c "$DROP_LINE" "$RUN/validator-$VICTIM.log"; }
+drops() { grep -c "$1" "$RUN/validator-$VICTIM.log"; }
 
-# One loss. Writes "<longest gap in seconds> <certificates dropped>" to loss-<n>.txt.
+# One loss. Writes "<longest stall in seconds> <certificates dropped: sent> <received>" to
+# loss-<n>.txt.
 one_loss() {
-    local loss=$1 before start last now changed longest=0 gap deadline
-    before=$(drops)
+    local loss=$1 sent_before received_before start last now changed longest=0 stall deadline
+    sent_before=$(drops "$SENT_LINE")
+    received_before=$(drops "$RECEIVED_LINE")
     : >"$TRIGGER"
     wait_for 30 armed || fail "the hook did not arm: is the binary built with --features cert-gossip-drop-hook?"
     start=$(header "$REFERENCE")
@@ -196,17 +199,18 @@ one_loss() {
         fi
         sleep 0.2
         now=$(header "$REFERENCE")
-        gap=$(echo "$(date +%s.%N) - $changed" | bc)
-        (($(echo "$gap > $longest" | bc))) && longest=$gap
+        stall=$(echo "$(date +%s.%N) - $changed" | bc)
+        (($(echo "$stall > $longest" | bc))) && longest=$stall
         if [[ -n $now && $now -gt $last ]]; then
             last=$now
             changed=$(date +%s.%N)
         fi
     done
-    local dropped=$(($(drops) - before))
+    local sent=$(($(drops "$SENT_LINE") - sent_before))
+    local received=$(($(drops "$RECEIVED_LINE") - received_before))
     longest=$(printf '%.1f' "$longest")
-    log "loss $loss: dropped $dropped certificates, longest gap without a new header ${longest}s"
-    echo "$longest $dropped" >"$RUN/loss-$loss.txt"
+    log "loss $loss: dropped $sent sent and $received received certificates, longest time without a new header ${longest}s"
+    echo "$longest $sent $received" >"$RUN/loss-$loss.txt"
 }
 
 setup_network || fail "network setup failed"
@@ -230,10 +234,12 @@ slow=0
 worst=0
 for loss in $(seq 1 "$FAULTS"); do
     one_loss "$loss"
-    read -r gap dropped <"$RUN/loss-$loss.txt"
-    [[ $dropped -gt 0 ]] || fail "the hook dropped no certificate in loss $loss"
-    (($(echo "$gap > $MAX_GAP" | bc))) && slow=$((slow + 1))
-    (($(echo "$gap > $worst" | bc))) && worst=$gap
+    read -r stall sent received <"$RUN/loss-$loss.txt"
+    # the whole round is lost: the victim's own certificate and one from each other live validator
+    [[ $sent -ge 1 && $received -ge $((N - 2)) ]] ||
+        fail "the hook dropped part of the round in loss $loss: $sent sent, $received received"
+    (($(echo "$stall > $MAX_STALL" | bc))) && slow=$((slow + 1))
+    (($(echo "$stall > $worst" | bc))) && worst=$stall
 done
 
 if [[ $slow -gt 0 ]]; then
@@ -241,10 +247,10 @@ if [[ $slow -gt 0 ]]; then
     grep -ahE 'periodic probe to discover missing certificates|processing [0-9]+ fetched certificates' \
         "$RUN/validator-$VICTIM.log" | tail -2 | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-220 \
         | sed 's/^/  victim log: /' | tee -a "$RUN/summary.txt"
-    log "REPRODUCED: in $slow of $FAULTS losses the chain went more than ${MAX_GAP}s without a new header (worst ${worst}s)"
+    log "REPRODUCED: in $slow of $FAULTS losses the chain went more than ${MAX_STALL}s without a new header (worst ${worst}s)"
     echo "logs and datadirs: $RUN"
     exit 1
 fi
-log "HEALTHY: the chain resumed within ${MAX_GAP}s after all $FAULTS losses (worst ${worst}s)"
+log "HEALTHY: the chain resumed within ${MAX_STALL}s after all $FAULTS losses (worst ${worst}s)"
 echo "logs and datadirs: $RUN"
 exit 0
