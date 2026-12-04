@@ -162,10 +162,12 @@ impl WorkerNetworkHandle {
     ///
     /// Once sender affinity is active no honest node publishes on the topic, so this node leaves
     /// it: peers stop sending it the topic's messages, and it validates and forwards none. The
-    /// choice is made at epoch start, so a node that crosses the fork mid-epoch leaves the topic
-    /// at the next epoch. Until then, as for a node syncing from below the fork, the topic stays
-    /// open to any publisher and exempt from the gossip size cap; only the `submit_batch_if_mine`
-    /// gate drops what arrives.
+    /// choice is made at epoch start against the canonical tip. An epoch transition first waits
+    /// for the closing output to execute, so a node that crosses the fork mid-epoch leaves the
+    /// topic at the next epoch. On the first epoch after a restart the tip is the one on disk,
+    /// before replay, so a node whose disk is below the fork stays until an epoch start past it.
+    /// Until it leaves, the topic stays open to any publisher and exempt from the gossip size cap;
+    /// only the `submit_batch_if_mine` gate drops what arrives.
     pub async fn sync_txn_topic(&self, open: bool) -> NetworkResult<()> {
         let topic = LibP2pConfig::worker_txn_topic();
         if open {

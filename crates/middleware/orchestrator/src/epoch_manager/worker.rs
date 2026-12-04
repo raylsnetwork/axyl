@@ -66,12 +66,17 @@ where
         let validator = engine
             .new_batch_validator(&worker_id, base_fee, consensus_config.committee().epoch())
             .await;
+        // reth's tip, not the recently-executed window: an epoch transition waits for the closing
+        // output to execute, and reth's head is set before that wait returns, while the window is
+        // filled by another task
+        let executed_tip = engine.get_reth_env().await.canonical_tip().number;
         self.spawn_worker_network_for_epoch(
             consensus_config,
             &worker_id,
             validator.clone(),
             epoch_task_spawner,
             &network_handle,
+            executed_tip,
         )
         .await?;
 
@@ -89,6 +94,7 @@ where
         validator: Arc<dyn BatchValidation>,
         epoch_task_spawner: TaskSpawner,
         network_handle: &WorkerNetworkHandle,
+        executed_tip: u64,
     ) -> eyre::Result<()> {
         let initial_epoch = self.initial_epoch;
         // get event streams for the worker network handler
@@ -172,8 +178,6 @@ where
         // subscribe to the txn topic while transaction gossip is open; once sender affinity is
         // active nobody honest publishes there, so leave it
         let txn_topic = LibP2pConfig::worker_txn_topic();
-        let executed_tip =
-            self.consensus_bus.recently_executed_blocks().borrow().latest_block_num_hash().number;
         let txn_gossip_open =
             txn_gossip_open(consensus_config.sender_affinity_block(), executed_tip);
         info!(
