@@ -3473,7 +3473,13 @@ async fn test_open_txn_topic_accepts_oversized_gossip_from_any_publisher() -> ey
 async fn test_unsubscribed_txn_topic_delivers_nothing() -> eyre::Result<()> {
     let TestTypes { peer1, peer2, .. } =
         create_test_types::<TestWorkerRequest, TestWorkerResponse>();
-    let NetworkPeer { config: config_1, network_handle: publisher, network, .. } = peer1;
+    let NetworkPeer {
+        config: config_1,
+        network_handle: publisher,
+        network_events: mut publisher_events,
+        network,
+        ..
+    } = peer1;
     tokio::spawn(async move { network.run().await.expect("network run failed!") });
     let NetworkPeer {
         config: config_2,
@@ -3496,6 +3502,8 @@ async fn test_unsubscribed_txn_topic_delivers_nothing() -> eyre::Result<()> {
     assert!(receiver.subscribe(GOSSIP_TOPIC_TXN.into()).await?);
     // a second topic that stays subscribed, to show the connection still carries gossip
     receiver.subscribe_with_publishers(TEST_TOPIC.into(), config_1.committee_pub_keys()).await?;
+    // the publisher listens too, to see when the UNSUBSCRIBE lands
+    assert!(publisher.subscribe(TEST_TOPIC.into()).await?);
     receiver.dial_by_bls(publisher_bls).await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let score_before = receiver.peer_score(publisher_id).await?.expect("tracked");
@@ -3510,7 +3518,12 @@ async fn test_unsubscribed_txn_topic_delivers_nothing() -> eyre::Result<()> {
     // the node leaves the topic; a second unsubscribe reports it was already gone
     assert!(receiver.unsubscribe(GOSSIP_TOPIC_TXN.into()).await?);
     assert!(!receiver.unsubscribe(GOSSIP_TOPIC_TXN.into()).await?);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // queued after the UNSUBSCRIBE, so its arrival means the UNSUBSCRIBE landed
+    let left = vec![0xBE_u8; 32];
+    receiver.publish(TEST_TOPIC.into(), left.clone()).await?;
+    let event = timeout(Duration::from_secs(5), publisher_events.recv()).await?.expect("event");
+    let NetworkEvent::Gossip(msg, _) = event else { panic!("unexpected event") };
+    assert_eq!(msg.data, left, "the publisher got something other than the receiver's marker");
 
     // INVARIANT: once the node has left, the publisher has no subscriber on the txn topic, so its
     // publish fails whatever the size and nothing goes out
