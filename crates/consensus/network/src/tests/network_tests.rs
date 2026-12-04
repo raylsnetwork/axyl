@@ -645,29 +645,23 @@ async fn test_unwritten_answer_holds_the_peer_share() -> eyre::Result<()> {
     let response = timeout(max_time, first).await?.expect("outbound id recv")?;
     assert_eq!(response, batch_res);
 
-    // The requester can see the answer a moment before peer2's write future ends and drops
-    // the place, so retry until the next request is admitted.
-    let admitted = timeout(max_time, async {
-        loop {
-            let next = peer1.send_request(batch_req.clone(), peer2_bls).await?;
-            tokio::select! {
-                event = network_events_2.recv() => {
-                    let event = event.expect("network events open");
-                    let NetworkEvent::Request { request, channel, .. } = event else {
-                        panic!("unexpected network event: {event:?}");
-                    };
-                    return eyre::Ok((request, channel));
-                }
-                answer = next => {
-                    let answer = answer.expect("outbound id recv")?;
-                    assert_eq!(answer, TestWorkerResponse::Busy, "only a busy answer is expected");
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+    // The place is back before the requester can see the answer: the guard drops when
+    // `write_response` returns, and only then does libp2p close the stream, which is what ends
+    // the requester's read. So the next request is admitted at once, never refused busy.
+    let next = peer1.send_request(batch_req.clone(), peer2_bls).await?;
+    let (admitted, channel) = timeout(max_time, async {
+        tokio::select! {
+            event = network_events_2.recv() => {
+                let event = event.expect("network events open");
+                let NetworkEvent::Request { request, channel, .. } = event else {
+                    panic!("unexpected network event: {event:?}");
+                };
+                eyre::Ok((request, channel))
             }
+            answer = next => panic!("the request after the written answer was refused: {answer:?}"),
         }
     })
     .await??;
-    let (admitted, channel) = admitted;
     assert_eq!(admitted, batch_req);
 
     // Answering moves the channel's permits into the answer libp2p writes: none are dropped on
