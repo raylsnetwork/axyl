@@ -1,26 +1,25 @@
 name: Consume run-ci label
 
-# CI is opt-in per run: adding the `run-ci` label to a PR runs pr.yaml (and
-# feature-build-matrix.yml) once. This workflow removes the label again straight
-# away so it acts as a one-shot trigger and can be re-added to queue a fresh run.
-#
-# Uses pull_request_target (not pull_request) so the job runs in the BASE repo
-# context with a writable GITHUB_TOKEN; on `pull_request`, fork PRs only get a
-# read-only token and the label could never be removed. That's safe because the
-# job never checks out or runs PR code: it makes a single API call using the PR
-# number. Keep it that way: no checkout, no PR-controlled strings in `run:`.
+# Removes the `run-ci` label as soon as pr.yaml starts, so the label acts as a
+# one-shot trigger. workflow_run gets a writable token on fork PRs too, and runs
+# only from main. The triggering run is fork-controlled: no checkout, and no
+# event data in `run:` (pass it via env).
 on:
-  pull_request_target:
-    types: [labeled]
-    branches: [main]
+  workflow_run:
+    workflows: [Pull Request Checks]
+    types: [requested]
 
-# No token permissions by default; the job re-grants only what it needs.
 permissions: {}
 
 jobs:
   consume-label:
     name: Consume run-ci label
-    if: github.event.label.name == 'run-ci'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository != null
+    concurrency:
+      group: consume-run-ci-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: write
@@ -30,5 +29,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: gh api -X DELETE "repos/$REPO/issues/$PR_NUMBER/labels/run-ci"
+          HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
+        run: |
+          # workflow_run.pull_requests is empty for fork PRs, so look the PR up by head.
+          number=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f base=main -f head="$HEAD" \
+            --jq '[.[] | select(any(.labels[]; .name == "run-ci"))][0].number // empty')
+          if [ -z "$number" ]; then
+            echo "No open PR for $HEAD with the run-ci label; nothing to do."
+            exit 0
+          fi
+          gh api -X DELETE "repos/$REPO/issues/$number/labels/run-ci" --silent
