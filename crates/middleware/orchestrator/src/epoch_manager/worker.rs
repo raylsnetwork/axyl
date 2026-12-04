@@ -66,17 +66,10 @@ where
         let validator = engine
             .new_batch_validator(&worker_id, base_fee, consensus_config.committee().epoch())
             .await;
-        // open until sender affinity is active for the next block, as in `direct_submit`
-        let reth_env = engine.get_reth_env().await;
-        let next_block = reth_env.canonical_tip().number + 1;
-        let txn_gossip_open = !reth_env
-            .rayls_chain_spec()
-            .is_sender_affinity_load_balancing_active_at_block(next_block);
         self.spawn_worker_network_for_epoch(
             consensus_config,
             &worker_id,
             validator.clone(),
-            txn_gossip_open,
             epoch_task_spawner,
             &network_handle,
         )
@@ -94,7 +87,6 @@ where
         consensus_config: &ConsensusConfig<DB>,
         worker_id: &u16,
         validator: Arc<dyn BatchValidation>,
-        txn_gossip_open: bool,
         epoch_task_spawner: TaskSpawner,
         network_handle: &WorkerNetworkHandle,
     ) -> eyre::Result<()> {
@@ -180,6 +172,10 @@ where
         // subscribe to the txn topic while transaction gossip is open; once sender affinity is
         // active nobody honest publishes there, so leave it
         let txn_topic = LibP2pConfig::worker_txn_topic();
+        let executed_tip =
+            self.consensus_bus.recently_executed_blocks().borrow().latest_block_num_hash().number;
+        let txn_gossip_open =
+            txn_gossip_open(consensus_config.sender_affinity_block(), executed_tip);
         info!(
             target: "epoch-manager::gossipsub",
             ?txn_topic,
@@ -248,5 +244,28 @@ where
             // Change this base fee to update base fee in batches workers create.
             let _base_fee = gas_accumulator.base_fee(worker_id);
         }
+    }
+}
+
+/// Whether this node stays on the transaction gossip topic: until the `SenderAffinityLoadBalancing`
+/// fork is active at the next block to execute, the point every other fork check uses.
+/// `activation` is the fork's block, `None` while it is `Never`. Once the fork is active every
+/// forwarder submits directly to a committee member, so no honest node publishes on the topic.
+fn txn_gossip_open(activation: Option<u64>, executed_tip: u64) -> bool {
+    !activation.is_some_and(|block| executed_tip.saturating_add(1) >= block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::txn_gossip_open;
+
+    /// The topic is left against the next block to execute, like every other fork check.
+    #[test]
+    fn txn_gossip_closes_once_the_fork_is_active_at_the_next_block() {
+        assert!(txn_gossip_open(None, 100), "Never: stay on the topic");
+        assert!(txn_gossip_open(Some(102), 100), "next block 101 is before activation");
+        assert!(!txn_gossip_open(Some(101), 100), "next block 101 is the activation block");
+        assert!(!txn_gossip_open(Some(0), 0), "genesis-active");
+        assert!(!txn_gossip_open(Some(u64::MAX), u64::MAX), "no overflow at the top");
     }
 }

@@ -83,6 +83,11 @@ pub struct ConsensusConfig<DB> {
     /// chain spec by the orchestrator when the epoch config is built; state-sync compares it
     /// with the executed tip to decide how it finds the network head.
     certified_tip_v1_block: Option<u64>,
+    /// Activation block of the `SenderAffinityLoadBalancing` fork, `None` while it is `Never`.
+    /// Read from the chain spec by the orchestrator when the epoch config is built; the worker
+    /// compares it with the executed tip at epoch start to decide whether to stay on the
+    /// transaction gossip topic.
+    sender_affinity_block: Option<u64>,
 }
 
 impl<DB> ConsensusConfig<DB>
@@ -223,6 +228,7 @@ where
             initial_epoch,
             certificate_fetch_epoch_v2_block: None,
             certified_tip_v1_block: None,
+            sender_affinity_block: None,
         })
     }
 
@@ -235,6 +241,13 @@ where
     /// Install the activation block of the `CertifiedTipV1` fork (`None` for `Never`).
     pub fn with_certified_tip_v1_block(mut self, block: Option<u64>) -> Self {
         self.certified_tip_v1_block = block;
+        self
+    }
+
+    /// Install the activation block of the `SenderAffinityLoadBalancing` fork (`None` for
+    /// `Never`).
+    pub fn with_sender_affinity_block(mut self, block: Option<u64>) -> Self {
+        self.sender_affinity_block = block;
         self
     }
 
@@ -297,6 +310,11 @@ where
     /// Activation block of the `CertifiedTipV1` fork, `None` while it is `Never`.
     pub fn certified_tip_v1_block(&self) -> Option<u64> {
         self.certified_tip_v1_block
+    }
+
+    /// Activation block of the `SenderAffinityLoadBalancing` fork, `None` while it is `Never`.
+    pub fn sender_affinity_block(&self) -> Option<u64> {
+        self.sender_affinity_block
     }
 
     /// Returns a reference to the node's persistent storage database for the current epoch.

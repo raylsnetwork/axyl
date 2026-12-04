@@ -137,6 +137,12 @@ where
             .await
             .rayls_chain_spec()
             .rayls_fork_activation_block(RaylsHardFork::CertifiedTipV1);
+        // the worker leaves the transaction gossip topic on this fork, against the executed tip
+        let sender_affinity_block = engine
+            .get_reth_env()
+            .await
+            .rayls_chain_spec()
+            .rayls_fork_activation_block(RaylsHardFork::SenderAffinityLoadBalancing);
 
         // create config for consensus
         let consensus_config = ConsensusConfig::new_for_epoch(
@@ -150,7 +156,8 @@ where
             self.initial_epoch,
         )?
         .with_certificate_fetch_epoch_v2_block(certificate_fetch_epoch_v2_block)
-        .with_certified_tip_v1_block(certified_tip_v1_block);
+        .with_certified_tip_v1_block(certified_tip_v1_block)
+        .with_sender_affinity_block(sender_affinity_block);
 
         Ok((consensus_config, next_vals.into_iter().collect()))
     }
