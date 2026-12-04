@@ -123,8 +123,11 @@ impl BatchValidation for BatchValidator {
         txs_bytes: &[Bytes],
         slots: &CommitteeSlots,
     ) -> Result<(), SubmitBatchError> {
+        // one tip read for the gate, the digest and the ownership check, so a message is judged
+        // wholly before or wholly after the fork even if the tip crosses it meanwhile
+        let next_block = self.next_block();
         // forwarders submit directly under sender affinity; one behind the fork re-sends when due
-        if self.sender_affinity_active() {
+        if self.sender_affinity_active_at(next_block) {
             return Ok(());
         }
         if let Some(tx_pool) = &self.tx_pool {
@@ -138,16 +141,9 @@ impl BatchValidation for BatchValidator {
                 if slots.size() == 0 {
                     return Ok(());
                 }
-                let owner = self.slot_digest(tx) % slots.size();
-                // Under sender-affinity a down owner's senders fail over to the next live slot on
-                // the ring; pre-fork ownership is exact, with no failover. Past the gate above, the
-                // sender-affinity arm runs only if the tip crosses the fork between the two reads.
-                let mine = if self.sender_affinity_active() {
-                    slots.covers(owner)
-                } else {
-                    owner == slots.own_slot
-                };
-                if !mine {
+                let owner = self.slot_digest(tx, next_block) % slots.size();
+                // past the gate sender affinity is off, so ownership is exact, with no failover
+                if owner != slots.own_slot {
                     return Ok(());
                 }
                 trace!(target: "worker::validator", ?owner, "tx accepted as committee owner");
@@ -332,13 +328,12 @@ impl BatchValidator {
     ///
     /// The algorithm follows the hardforks active at the next block: [`legacy_slot_digest`] of
     /// the bytes, then [`fxhash_slot_digest`] of the bytes under `TransactionLoadBalancing`, then
-    /// [`fxhash_slot_digest`] of the recovered sender under `SenderAffinityLoadBalancing`. The
-    /// gate reads the local canonical tip, so validators can briefly disagree across a fork block;
-    /// the worst case is a duplicate inclusion that fails nonce-too-low at execution, never a
-    /// consensus fork.
-    fn slot_digest(&self, tx: &[u8]) -> u64 {
+    /// [`fxhash_slot_digest`] of the recovered sender under `SenderAffinityLoadBalancing`.
+    /// `next_block` comes from the local canonical tip ([`Self::next_block`]), so validators can
+    /// briefly disagree across a fork block; the worst case is a duplicate inclusion that fails
+    /// nonce-too-low at execution, never a consensus fork.
+    fn slot_digest(&self, tx: &[u8], next_block: u64) -> u64 {
         let chain_spec = self.reth_env.rayls_chain_spec();
-        let next_block = self.reth_env.canonical_tip().number + 1;
         if chain_spec.is_sender_affinity_load_balancing_active_at_block(next_block) {
             // Key the slot on the sender so one validator owns a sender's whole nonce chain instead
             // of consecutive ranges scattering across pools and parking nonce-gapped.
@@ -353,10 +348,14 @@ impl BatchValidator {
         }
     }
 
-    /// Whether sender-affinity dispatch (and its live-successor failover) is active for the next
-    /// block. Reads the local canonical tip, so validators can briefly disagree across the fork.
-    fn sender_affinity_active(&self) -> bool {
-        let next_block = self.reth_env.canonical_tip().number + 1;
+    /// The block after the local canonical tip, the one every fork check is made against.
+    /// Validators read their own tips, so they can briefly disagree across a fork block.
+    fn next_block(&self) -> u64 {
+        self.reth_env.canonical_tip().number + 1
+    }
+
+    /// Whether sender-affinity dispatch is active at `next_block`.
+    fn sender_affinity_active_at(&self, next_block: u64) -> bool {
         self.reth_env
             .rayls_chain_spec()
             .is_sender_affinity_load_balancing_active_at_block(next_block)
@@ -501,7 +500,7 @@ mod tests {
         let task_manager = TaskManager::default();
         let TestTools { validator, .. } = test_tools(tmp_dir.path(), &task_manager).await;
 
-        let digest = validator.slot_digest(&FIXED_TX_BYTES);
+        let digest = validator.slot_digest(&FIXED_TX_BYTES, validator.next_block());
         assert_eq!(digest, legacy_slot_digest(&FIXED_TX_BYTES));
         assert_ne!(digest, fxhash_slot_digest(&FIXED_TX_BYTES));
     }
@@ -539,7 +538,7 @@ mod tests {
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
         );
 
-        let digest = validator.slot_digest(&FIXED_TX_BYTES);
+        let digest = validator.slot_digest(&FIXED_TX_BYTES, validator.next_block());
         assert_eq!(digest, fxhash_slot_digest(&FIXED_TX_BYTES));
         assert_ne!(digest, legacy_slot_digest(&FIXED_TX_BYTES));
     }
@@ -654,7 +653,8 @@ mod tests {
             Bytes::new(),
         );
         let tx_bytes = Bytes::from(tx.encoded_2718());
-        let own_slot = validator.slot_digest(&tx_bytes) % committee_size as u64;
+        let own_slot =
+            validator.slot_digest(&tx_bytes, validator.next_block()) % committee_size as u64;
         (*tx.hash(), tx_bytes, CommitteeSlots::all_live(committee_size, own_slot))
     }
 
@@ -1233,11 +1233,17 @@ mod tests {
         // the two encodings genuinely differ (different nonces)...
         assert_ne!(fxhash_slot_digest(&tx0), fxhash_slot_digest(&tx1));
         // ...yet sender-affinity keys the slot on the shared sender, so both route to one owner
-        assert_eq!(validator.slot_digest(&tx0), validator.slot_digest(&tx1));
+        assert_eq!(
+            validator.slot_digest(&tx0, validator.next_block()),
+            validator.slot_digest(&tx1, validator.next_block())
+        );
 
         // and that slot is exactly the fxhash of the sender address, not of the tx bytes
         let sender = recover_pooled_transaction(&tx0).unwrap().sender();
-        assert_eq!(validator.slot_digest(&tx0), fxhash_slot_digest(sender.as_slice()));
+        assert_eq!(
+            validator.slot_digest(&tx0, validator.next_block()),
+            fxhash_slot_digest(sender.as_slice())
+        );
     }
 
     #[serial]
