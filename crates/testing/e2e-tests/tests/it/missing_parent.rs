@@ -50,9 +50,11 @@ const HEADERS: u64 = 10;
 /// The longest the chain may go without a new header after a loss. The test network's max
 /// header delay is 1 s, a fetch asks one more peer every 5 s, and the fetcher's idle probe runs
 /// once a minute.
-const MAX_GAP: Duration = Duration::from_secs(30);
-/// Test hook log line, one per dropped certificate.
-const DROP_LINE: &str = "test hook: dropping certificate gossip";
+const MAX_STALL: Duration = Duration::from_secs(30);
+/// Test hook log line, one per certificate the victim did not send.
+const SENT_LINE: &str = "test hook: dropping sent certificate gossip";
+/// Test hook log line, one per certificate the victim did not receive.
+const RECEIVED_LINE: &str = "test hook: dropping received certificate gossip";
 
 struct Node {
     instance: u8,
@@ -104,10 +106,10 @@ impl Node {
         }
     }
 
-    fn drops(&self) -> usize {
-        std::fs::read_to_string(self.dir.join("node.log"))
-            .map(|log| log.matches(DROP_LINE).count())
-            .unwrap_or(0)
+    /// Certificates the hook dropped so far: (sent, received).
+    fn drops(&self) -> (usize, usize) {
+        let log = std::fs::read_to_string(self.dir.join("node.log")).unwrap_or_default();
+        (log.matches(SENT_LINE).count(), log.matches(RECEIVED_LINE).count())
     }
 }
 
@@ -194,11 +196,11 @@ async fn wait_headers(port: u16, target: u64, deadline: Duration) -> eyre::Resul
 }
 
 /// Inject one loss, then follow the chain until it commits [`HEADERS`] more headers. Returns the
-/// longest time without a new header and the number of certificates the hook dropped.
-async fn one_loss(net: &Net) -> eyre::Result<(Duration, usize)> {
+/// longest time without a new header and the certificates the hook dropped (sent, received).
+async fn one_loss(net: &Net) -> eyre::Result<(Duration, usize, usize)> {
     let reference = net.nodes[REFERENCE].port();
     let victim = &net.nodes[VICTIM];
-    let drops_before = victim.drops();
+    let (sent_before, received_before) = victim.drops();
     std::fs::write(victim.trigger(), b"")?;
     let trigger = victim.trigger();
     wait_until(Duration::from_secs(30), || {
@@ -228,7 +230,8 @@ async fn one_loss(net: &Net) -> eyre::Result<(Duration, usize)> {
             last_change = Instant::now();
         }
     }
-    Ok((longest, victim.drops() - drops_before))
+    let (sent, received) = victim.drops();
+    Ok((longest, sent - sent_before, received - received_before))
 }
 
 #[ignore = "only run independently from all other it tests"]
@@ -253,16 +256,25 @@ async fn lost_parent_certificate_is_fetched_within_a_few_max_header_delays() -> 
     wait_headers(reference, now + 5, Duration::from_secs(60)).await?;
 
     let mut results = Vec::new();
+    // the whole round is lost: the victim's own certificate and one from each other live validator
+    let others = VALIDATORS.len() - 2;
     for _ in 0..faults {
-        let (gap, drops) = one_loss(&net).await?;
-        eprintln!("missing-parent: dropped {drops} certificates, longest gap {gap:?}");
-        eyre::ensure!(drops > 0, "the hook dropped no certificate");
-        results.push(gap);
+        let (stall, sent, received) = one_loss(&net).await?;
+        eprintln!(
+            "missing-parent: dropped {sent} sent and {received} received certificates, longest \
+             stall {stall:?}"
+        );
+        eyre::ensure!(
+            sent >= 1 && received >= others,
+            "the hook dropped part of the round: {sent} sent, {received} received"
+        );
+        results.push(stall);
     }
-    eprintln!("missing-parent: longest gaps {results:?}");
+    eprintln!("missing-parent: longest stalls {results:?}");
     eyre::ensure!(
-        results.iter().all(|gap| *gap <= MAX_GAP),
-        "the chain went more than {MAX_GAP:?} without a header after a lost certificate: {results:?}"
+        results.iter().all(|stall| *stall <= MAX_STALL),
+        "the chain went more than {MAX_STALL:?} without a header after a lost certificate: \
+         {results:?}"
     );
     Ok(())
 }
