@@ -123,9 +123,7 @@ impl BatchValidation for BatchValidator {
         txs_bytes: &[Bytes],
         slots: &CommitteeSlots,
     ) -> Result<(), SubmitBatchError> {
-        // Under sender affinity honest forwarders submit directly, so drop gossiped transactions
-        // before any decode or recovery. A forwarder still behind the fork block re-sends its run
-        // directly once it catches up.
+        // forwarders submit directly under sender affinity; one behind the fork re-sends when due
         if self.sender_affinity_active() {
             return Ok(());
         }
