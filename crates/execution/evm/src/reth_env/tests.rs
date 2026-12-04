@@ -1858,3 +1858,123 @@ async fn test_fix_genesis_account_history_seeds_after_clear_and_skips_multishard
 
     Ok(())
 }
+
+/// Gas of each block of a short chain. Every block holds a transfer, then a call that reads the
+/// balance of a new address two times. With `with_skipped`, a transaction with a used nonce sits
+/// between them; it is not valid and the block builder skips it. `fork_block` is the block the
+/// `JournalResetAfterFailedTx` fork activates at, `None` for never. Returns, per block, the
+/// number of included transactions and the block gas.
+async fn gas_of_blocks_with_double_balance_read(
+    blocks: u64,
+    with_skipped: bool,
+    fork_block: Option<u64>,
+) -> eyre::Result<Vec<(usize, u64)>> {
+    use crate::NetworkProfile;
+    use reth_chainspec::EthChainSpec as _;
+
+    // PUSH1 0 CALLDATALOAD BALANCE POP, two times, then STOP
+    const READER: Address = Address::new([0x44u8; 20]);
+    const CODE: [u8; 11] = [0x60, 0x00, 0x35, 0x31, 0x50, 0x60, 0x00, 0x35, 0x31, 0x50, 0x00];
+    let genesis = rayls_infrastructure_types::test_genesis().extend_accounts([(
+        READER,
+        GenesisAccount { code: Some(Bytes::from_static(&CODE)), ..Default::default() },
+    )]);
+    let chain: Arc<RethChainSpec> = Arc::new(genesis.into());
+    let hardforks = fork_block
+        .map(|block| format!("\nhardforks:\n  JournalResetAfterFailedTx: {block}"))
+        .unwrap_or_default();
+    let profile: NetworkProfile =
+        serde_yaml::from_str(&format!("chain_id: {}{hardforks}\n", chain.chain().id()))?;
+    let tmp_dir = TempDir::new()?;
+    let task_manager = TaskManager::new("Test Task Manager");
+    let reth_env = RethEnv::new_for_temp_chain_with_profile(
+        chain.clone(),
+        tmp_dir.path(),
+        &task_manager,
+        None,
+        &profile,
+    )
+    .await?;
+
+    // the default `TransactionFactory` address is funded in `test_genesis` at nonce 0
+    let mut factory = TransactionFactory::new();
+    let gas_price = reth_env.get_gas_price()?;
+    let mut tx = |nonce: u64, to: Address, input: Bytes| {
+        factory.set_nonce(nonce);
+        factory.create_eip1559_encoded(chain.clone(), None, gas_price, Some(to), U256::ZERO, input)
+    };
+
+    let mut header = chain.sealed_genesis_header();
+    let mut gas = Vec::new();
+    for number in 1..=blocks {
+        let nonce = (number - 1) * 2;
+        // an address with no account, another one in every block, as the 32 byte call argument
+        let new_address =
+            B256::left_padding_from(Address::repeat_byte(0x70 + number as u8).as_slice());
+        let mut txs = vec![tx(nonce, Address::repeat_byte(0x01), Bytes::new())];
+        if with_skipped {
+            // this nonce is used by the transfer above: "nonce too low", skipped
+            txs.push(tx(nonce, Address::repeat_byte(0x02), Bytes::new()));
+        }
+        txs.push(tx(nonce + 1, READER, Bytes::copy_from_slice(new_address.as_slice())));
+
+        let mut consensus_output = consensus_output_for_tests(2, 0, number);
+        consensus_output.close_epoch = false;
+        let payload = RLPayload::new_for_test(header, &consensus_output);
+        let block = execute_payload_and_update_canonical_chain(&reth_env, payload, txs).await?;
+        header = block.recovered_block.clone_sealed_header();
+        gas.push((block.recovered_block.body().transactions.len(), block.recovered_block.gas_used));
+    }
+    Ok(gas)
+}
+
+/// Before the `JournalResetAfterFailedTx` fork, the first transaction that succeeds after a
+/// skipped one in the same block pays for a cold account access two times.
+///
+/// The call reads the balance of an address that has no account, two times. The second read is
+/// a warm access (100 gas). After a skipped transaction it is charged as cold again (2,600 gas),
+/// so the same call costs 2,500 gas more. The cause: `RaylsEvm::transact_raw` reset the revm
+/// journal only after a transaction that succeeds, so after a failed one the journal's
+/// transaction id is 1, while revm 34 gives an account that does not exist the id 0.
+///
+/// This is the behaviour every block before the fork was built with, so it must stay.
+#[tokio::test]
+async fn before_the_fork_the_first_tx_after_a_skipped_one_pays_a_cold_access_again(
+) -> eyre::Result<()> {
+    let plain = gas_of_blocks_with_double_balance_read(1, false, None).await?;
+    let after_skip = gas_of_blocks_with_double_balance_read(1, true, None).await?;
+    // the skipped transaction is not in the block; both blocks hold the same two transactions
+    assert_eq!((plain[0].0, after_skip[0].0), (2, 2));
+    assert_eq!(after_skip[0].1, plain[0].1 + 2_500, "gas without a skip: {}", plain[0].1);
+    Ok(())
+}
+
+/// From the `JournalResetAfterFailedTx` fork on, a skipped transaction does not change the gas
+/// of the transactions after it. A block without a skipped transaction costs the same as
+/// before the fork.
+#[tokio::test]
+async fn from_the_fork_on_a_skipped_tx_does_not_change_the_gas_after_it() -> eyre::Result<()> {
+    let before_fork = gas_of_blocks_with_double_balance_read(1, false, None).await?;
+    let plain = gas_of_blocks_with_double_balance_read(1, false, Some(0)).await?;
+    let after_skip = gas_of_blocks_with_double_balance_read(1, true, Some(0)).await?;
+    assert_eq!((plain[0].0, after_skip[0].0), (2, 2));
+    assert_eq!(after_skip[0].1, plain[0].1, "the skipped transaction must not cost gas");
+    assert_eq!(plain[0].1, before_fork[0].1, "the fork changes nothing in a block without a skip");
+    Ok(())
+}
+
+/// The fork takes effect at its block, in the middle of a chain: with the fork at block 2, the
+/// skipped transaction still costs the next one 2,500 gas in block 1, and nothing from block 2
+/// on.
+#[tokio::test]
+async fn the_journal_reset_starts_at_the_fork_block() -> eyre::Result<()> {
+    let plain = gas_of_blocks_with_double_balance_read(3, false, Some(2)).await?;
+    let after_skip = gas_of_blocks_with_double_balance_read(3, true, Some(2)).await?;
+    for block in 0..3 {
+        assert_eq!((plain[block].0, after_skip[block].0), (2, 2), "block {}", block + 1);
+    }
+    assert_eq!(after_skip[0].1, plain[0].1 + 2_500, "block 1 is before the fork");
+    assert_eq!(after_skip[1].1, plain[1].1, "block 2 is the fork block");
+    assert_eq!(after_skip[2].1, plain[2].1, "block 3 is after the fork");
+    Ok(())
+}

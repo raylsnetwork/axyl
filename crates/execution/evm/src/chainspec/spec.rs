@@ -243,6 +243,15 @@ impl RaylsChainSpecBuilder {
         self
     }
 
+    /// Activate JournalResetAfterFailedTx at `block`.
+    #[must_use = "builder method result must be used"]
+    pub fn journal_reset_after_failed_tx(mut self, block: u64) -> Self {
+        self.inner
+            .hardforks
+            .insert(RaylsHardFork::JournalResetAfterFailedTx, ForkCondition::Block(block));
+        self
+    }
+
     /// Set the minimum EIP-1559 base fee floor.
     #[must_use = "builder method result must be used"]
     pub fn min_base_fee(mut self, min_base_fee: u64) -> Self {

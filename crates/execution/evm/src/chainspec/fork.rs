@@ -70,6 +70,13 @@ hardfork!(
         /// release that serves the certified tip. Gates only how a node finds the head; serving
         /// the old request stays.
         CertifiedTipV1,
+        /// Reset the revm journal after a transaction that fails in the EVM (a batch transaction
+        /// the block builder skips), as upstream revm does. Without the reset the journal keeps
+        /// a raised transaction id, and the next transaction that succeeds in the same block is
+        /// charged a cold account access a second time when it touches an address without an
+        /// account two times (2,500 gas). Gated because it changes the gas of such a
+        /// transaction.
+        JournalResetAfterFailedTx,
     }
 );
 
@@ -97,6 +104,7 @@ impl RaylsHardFork {
             Self::CertificateFetchEpochV2 => 0x12,
             Self::Erc20PrecompileDirectCall => 0x13,
             Self::CertifiedTipV1 => 0x14,
+            Self::JournalResetAfterFailedTx => 0x15,
         }
     }
 

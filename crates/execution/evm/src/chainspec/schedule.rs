@@ -66,6 +66,10 @@ impl RaylsHardFork {
             // Never until SRE schedules an activation block, any one after every node runs a
             // release that serves its certified tip.
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
+            // Never until SRE schedules an activation block: changes the gas of the first
+            // transaction that succeeds after a skipped one, so every node must run a release
+            // that knows the fork before it activates.
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
 
@@ -101,6 +105,10 @@ impl RaylsHardFork {
             // Never until SRE schedules an activation block, any one after every node runs a
             // release that serves its certified tip.
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
+            // Never until SRE schedules an activation block: changes the gas of the first
+            // transaction that succeeds after a skipped one, so every node must run a release
+            // that knows the fork before it activates.
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
 
@@ -136,6 +144,10 @@ impl RaylsHardFork {
             // Never until SRE schedules an activation block, any one after every node runs a
             // release that serves its certified tip.
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
+            // Never until SRE schedules an activation block: changes the gas of the first
+            // transaction that succeeds after a skipped one, so every node must run a release
+            // that knows the fork before it activates.
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
 
@@ -173,6 +185,7 @@ impl RaylsHardFork {
             // Local is ephemeral: activate from genesis so the direct-call guard is exercised.
             ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Block(0)),
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Block(0)),
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Block(0)),
         ]
     }
 
