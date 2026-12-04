@@ -1,27 +1,19 @@
 # =============================================================================
 # Claude Code Review
 # =============================================================================
-# Uses pull_request_target (not pull_request) so the job runs in the BASE repo
-# context and can access secrets on PRs from forks. Because that grants secrets
-# to a job that checks out untrusted fork code, the job is gated to same-repo
-# PRs or fork PRs from trusted authors, skips every Dependabot PR, and Claude
-# is restricted to read-only tools plus posting PR comments.
-# =============================================================================
 
 name: Claude Code Review
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
 
 jobs:
   claude-review:
     name: 🤖 Claude Code Review
-    # Only auto-review same-repo PRs, or fork PRs from trusted authors (org
-    # members / collaborators). Everyone else uses the @claude mention flow.
     if: >
-      github.event.pull_request.head.repo.full_name == github.repository ||
-      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
 
     runs-on: ubuntu-24.04
     permissions:
@@ -33,8 +25,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # pull_request_target checks out the base by default; the `if:` gate
-          # above restricts this to trusted authors' PRs.
+          # PR head, not the merge commit pull_request checks out by default.
           ref: ${{ github.event.pull_request.head.sha }}
           # Full history so `git diff` can find the merge base with the PR's
           # base branch (Claude can't `git fetch` at runtime).
