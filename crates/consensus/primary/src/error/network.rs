@@ -109,6 +109,7 @@ impl From<&PrimaryNetworkError> for Option<Penalty> {
                 | CertManagerError::FatalForwardAcceptedCertificate
                 | CertManagerError::NoCertificateFetched
                 | CertManagerError::PeersBusy
+                | CertManagerError::PeersEmpty
                 | CertManagerError::FutureEpoch { .. }
                 | CertManagerError::FatalAppendParent
                 | CertManagerError::GC(_)
