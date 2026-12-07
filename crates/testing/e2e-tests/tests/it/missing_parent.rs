@@ -33,6 +33,9 @@ use std::{
 };
 use tokio::time::{sleep, Instant};
 
+/// Long enough that the run stays in one epoch: an epoch change would disarm the hook.
+const EPOCH_SECS: u64 = 3600;
+
 const VALIDATORS: [(&str, u8); 5] = [
     ("validator-1", 0x11),
     ("validator-2", 0x22),
@@ -150,6 +153,7 @@ fn create(temp_path: &Path) -> eyre::Result<Vec<Node>> {
         governance.address(),
         accounts,
         &committee,
+        EPOCH_SECS,
     )?;
     Ok(VALIDATORS
         .iter()
@@ -224,7 +228,7 @@ async fn one_loss(net: &Net) -> eyre::Result<(Duration, usize, usize)> {
             "chain stuck at header {last} (from {start}) after the loss"
         );
         sleep(Duration::from_millis(200)).await;
-        let now = header_number(reference).await?;
+        let Ok(now) = header_number(reference).await else { continue };
         longest = longest.max(last_change.elapsed());
         if now > last {
             last = now;

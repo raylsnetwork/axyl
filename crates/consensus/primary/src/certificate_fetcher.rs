@@ -179,7 +179,7 @@ pub(crate) struct CertificateFetcher<DB> {
     consecutive_busy: u32,
     /// Last fetch attempt time for rate limiting.
     last_fetch_attempt: Option<Instant>,
-    /// Least time between Kick probes while they bring nothing; doubles after each such probe.
+    /// Least time between Kick probes that bring nothing; doubles after each, zero on any new tip.
     kick_floor: Duration,
     /// Highest stored round and its certificate count at the last fetch attempt.
     last_fetch_tip: Option<(Round, usize)>,

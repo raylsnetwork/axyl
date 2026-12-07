@@ -494,6 +494,7 @@ fn create_genesis_for_test(
         governance_wallet,
         accounts,
         committee,
+        EPOCH_DURATION,
     )?;
 
     // copy genesis for new validator
@@ -524,6 +525,7 @@ pub(crate) fn config_committee(
     consensus_registry_owner: Address,
     accounts: Vec<(Address, GenesisAccount)>,
     validators: &Vec<(&str, Address)>,
+    epoch_duration: u64,
 ) -> eyre::Result<Genesis> {
     // create shared genesis dir
     let copy_path = shared_genesis_dir.join("genesis/validators");
@@ -567,7 +569,7 @@ pub(crate) fn config_committee(
         "--min-withdraw-amount",
         min_withdrawal,
         "--epoch-duration-in-secs",
-        &EPOCH_DURATION.to_string(),
+        &epoch_duration.to_string(),
         "--dev-funded-account",
         "test-source",
         "--rls-accounts",
