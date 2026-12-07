@@ -1,7 +1,8 @@
 use indexmap::IndexMap;
 use rayls_infrastructure_storage::mem_db::MemDatabase;
 use rayls_infrastructure_types::{
-    AuthorityIdentifier, Certificate, CommittedSubDag, HeaderBuilder, ReputationScores,
+    error::CertificateError, AuthorityIdentifier, Certificate, CommittedSubDag, Hash as _, Header,
+    HeaderBuilder, ReputationScores, SignatureVerificationState,
 };
 use rayls_testing_test_utils_committee::CommitteeFixture;
 use std::{collections::BTreeSet, num::NonZeroUsize};
@@ -136,4 +137,94 @@ fn test_authority_sorting_in_reputation_scores() {
     // sorting the authorities
     let sorted_authorities = scores.authorities_by_score_desc();
     assert_eq!(sorted_authorities, expected_authorities);
+}
+
+/// A round-1 header by authority `author`.
+fn round_1_header(fixture: &CommitteeFixture<MemDatabase>, author: usize) -> Header {
+    let authorities: Vec<_> = fixture.authorities().collect();
+    HeaderBuilder::default()
+        .author(authorities[author].id())
+        .round(1)
+        .epoch(0)
+        .parents(Certificate::genesis(&fixture.committee()).iter().map(|c| c.digest()).collect())
+        .build()
+}
+
+/// A quorum-signed round-2 leader by authority 1 that lists `parents`.
+fn leader_over(fixture: &CommitteeFixture<MemDatabase>, parents: &[&Certificate]) -> Certificate {
+    let authorities: Vec<_> = fixture.authorities().collect();
+    let header = HeaderBuilder::default()
+        .author(authorities[1].id())
+        .round(2)
+        .epoch(0)
+        .parents(parents.iter().map(|c| c.digest()).collect())
+        .build();
+    fixture.certificate(&header)
+}
+
+fn sub_dag(certificates: Vec<Certificate>, leader: Certificate) -> CommittedSubDag {
+    CommittedSubDag::new(certificates, leader, 0, ReputationScores::default(), None)
+}
+
+/// The leader's parents are verified like any other certificate: an honest sub-dag passes and
+/// every parent comes out verified directly.
+#[test]
+fn sub_dag_parents_are_verified_directly() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let keys = fixture.committee().bls_keys();
+
+    let parents: Vec<_> =
+        (0..3).map(|i| fixture.certificate(&round_1_header(&fixture, i))).collect();
+    let leader = leader_over(&fixture, &parents.iter().collect::<Vec<_>>());
+
+    let verified = sub_dag(parents, leader).verify_certificates_with_keys(&keys).unwrap();
+    for cert in &verified.certificates {
+        assert!(matches!(
+            cert.signature_verification_state(),
+            SignatureVerificationState::VerifiedDirectly(_)
+        ));
+    }
+}
+
+/// A parent signed by a single authority fails verification on its own, and the leader listing
+/// it does not make it acceptable (#375).
+#[test]
+fn inquorate_sub_dag_parent_is_rejected() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let keys = committee.bls_keys();
+    let authorities: Vec<_> = fixture.authorities().collect();
+
+    let header = round_1_header(&fixture, 0);
+    let lone_vote = authorities[1].vote(&header);
+    let bad_parent = Certificate::new_unsigned_for_test(
+        &committee,
+        header,
+        vec![(lone_vote.author().clone(), *lone_vote.signature())],
+    )
+    .unwrap();
+    let leader = leader_over(&fixture, &[&bad_parent]);
+
+    let result = sub_dag(vec![bad_parent], leader).verify_certificates_with_keys(&keys);
+    assert!(matches!(result, Err(CertificateError::Inquorate { .. })), "got {result:?}");
+}
+
+/// A parent with a genuine header but a signature that does not cover it, sent with its state
+/// already set to verified, is re-checked and rejected: the peer's state is never trusted
+/// (#375).
+#[test]
+fn sub_dag_parent_claiming_verified_with_a_bad_signature_is_rejected() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let keys = fixture.committee().bls_keys();
+
+    let mut forged = fixture.certificate(&round_1_header(&fixture, 0));
+    // A real quorum signature, but over a different header.
+    let other = fixture.certificate(&round_1_header(&fixture, 2));
+    let wrong_sig = other.aggregated_signature().unwrap();
+    forged
+        .set_signature_verification_state(SignatureVerificationState::VerifiedDirectly(wrong_sig));
+    let leader = leader_over(&fixture, &[&forged]);
+
+    let result = sub_dag(vec![forged], leader).verify_certificates_with_keys(&keys);
+    assert!(matches!(result, Err(CertificateError::InvalidSignature)), "got {result:?}");
 }
