@@ -57,7 +57,7 @@ const EPOCH_MISMATCH_BACKOFF: Duration = Duration::from_secs(30);
 enum FetchOutcome {
     /// All certificates accepted successfully.
     Success,
-    /// Hard failure (network error, empty response, etc.).
+    /// Hard failure (network error, malformed answer, rejected certificates, etc.).
     HardFailure,
     /// Some certificates accepted, others pending parents.
     PartialProgress,
@@ -387,14 +387,24 @@ impl<DB: Database> CertificateFetcher<DB> {
                                     );
                                 }
                             }
-                            // nothing queued and the probe brought nothing: later Kicks wait longer
+                            // nothing queued or stored (bad answers too): later Kicks wait longer
                             let nothing = matches!(
                                 outcome,
                                 FetchOutcome::Empty | FetchOutcome::Busy | FetchOutcome::HardFailure
                             );
                             if nothing && self.targets.is_empty() {
+                                let capped = self.kick_floor == IDLE_PROBE_INTERVAL;
                                 self.kick_floor = (self.kick_floor * 2)
                                     .clamp(CATCHUP_PROBE_INTERVAL, IDLE_PROBE_INTERVAL);
+                                // warned once per stall, when the floor first reaches its cap
+                                if !capped && self.kick_floor == IDLE_PROBE_INTERVAL {
+                                    warn!(
+                                        target: "primary::cert_fetcher",
+                                        tip = ?self.last_fetch_tip,
+                                        ?outcome,
+                                        "several probes in a row brought no certificates and none was stored at the top round"
+                                    );
+                                }
                             }
                         },
                         Err(e) => {
@@ -567,12 +577,6 @@ impl<DB: Database> CertificateFetcher<DB> {
             }
         }
         self.last_fetch_attempt = Some(Instant::now());
-        // a new certificate at the highest round may mean others formed that this node lacks
-        let tip = self.stored_tip();
-        if tip != self.last_fetch_tip {
-            self.last_fetch_tip = tip;
-            self.kick_floor = Duration::ZERO;
-        }
 
         // Skip fetching certificates at or below the gc round.
         let gc_round = self.gc_round();
@@ -586,6 +590,16 @@ impl<DB: Database> CertificateFetcher<DB> {
         // NOTE: origins_after_round() is inclusive.
         match self.certificate_store.origins_after_round(gc_round + 1, ReadTimeout::Exempt) {
             Ok(origins) => {
+                // the tip comes from this same read; stored_tip() only when nothing is above gc
+                let tip = origins
+                    .last_key_value()
+                    .map(|(round, authors)| (*round, authors.len()))
+                    .or_else(|| self.stored_tip());
+                // a new certificate at the top round may mean others formed that this node lacks
+                if tip != self.last_fetch_tip {
+                    self.last_fetch_tip = tip;
+                    self.kick_floor = Duration::ZERO;
+                }
                 for (round, origins) in origins {
                     for origin in origins {
                         // Peers skip origins outside the committee, so leave them out.
@@ -965,7 +979,7 @@ async fn fetch_certificates_helper(
                     debug!(target: "primary::cert_fetcher", "sending fetch request to {peer}");
                     let result = network_clone.fetch_certificates(peer, request_clone, fetch_epoch).await;
                     match &result {
-                        Ok(certs) => info!(target: "primary::cert_fetcher", "peer {peer} returned {} certificates", certs.len()),
+                        Ok(certs) => debug!(target: "primary::cert_fetcher", "peer {peer} returned {} certificates", certs.len()),
                         Err(e) => warn!(target: "primary::cert_fetcher", "peer {peer} fetch error: {e}"),
                     }
                     result
@@ -990,9 +1004,15 @@ async fn fetch_certificates_helper(
                 }
             }
             if merged.is_empty() {
-                warn!(target: "primary::cert_fetcher", "all peers exhausted (multi-peer), no certificates fetched");
+                let failure = answers.failure();
+                // peers that all had nothing are normal once this node is caught up
+                if failure == FetchFailure::Empty {
+                    debug!(target: "primary::cert_fetcher", "all peers exhausted (multi-peer), no certificates fetched");
+                } else {
+                    warn!(target: "primary::cert_fetcher", "all peers exhausted (multi-peer), no certificates fetched");
+                }
                 sleep(request_interval).await;
-                return Err(answers.failure());
+                return Err(failure);
             }
             // sort by round for causal processing order
             merged.sort_by_key(|c| c.round());
