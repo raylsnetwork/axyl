@@ -25,9 +25,6 @@ pub(crate) enum ProposerError {
     /// Error writing to the proposer store.
     #[error("Failed to write new header to proposer store: {0}")]
     StoreError(String),
-    /// Error when proposing a header in the past.
-    #[error("Failed to propose a header because current timestamp {0} is before last proposed's header timestamp {1}. This is likely due to system clock adjustments.")]
-    OldTimestamp(u64, u64),
 }
 
 impl From<watch::error::RecvError> for ProposerError {
