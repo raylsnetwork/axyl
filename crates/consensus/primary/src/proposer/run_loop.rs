@@ -135,6 +135,13 @@ impl<DB: Database> Proposer<DB> {
                 // tick intervals to ensure they advance
                 _ = self.max_delay_interval.tick() => {
                     max_delay_timed_out = true;
+                    // no quorum of parents after the max header delay: ask peers for missing ones
+                    if self.last_parents.is_empty() {
+                        let _ = self
+                            .consensus_bus
+                            .certificate_fetcher()
+                            .try_send(CertificateFetcherCommand::Kick);
+                    }
                 }
                 _ = self.min_delay_interval.tick() => {
                     min_delay_timed_out = true;
@@ -267,11 +274,6 @@ impl<DB: Database> Proposer<DB> {
                 max_delay_timed_out = false;
                 min_delay_timed_out = false;
             } else if should_repropose_header {
-                // no quorum of parents after the max header delay: ask peers for missing ones
-                let _ = self
-                    .consensus_bus
-                    .certificate_fetcher()
-                    .try_send(CertificateFetcherCommand::Kick);
                 if let Ok(Some(last_proposed)) = self.proposer_store.get_last_proposed() {
                     // Only re-propose a header that is still current; a stale one livelocks
                     // certification (see `last_proposed_is_stale`). Skip it and wait to build a

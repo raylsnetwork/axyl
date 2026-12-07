@@ -752,3 +752,41 @@ async fn kicks_slow_down_while_nothing_is_missing() {
          after {first_fetch:?}); max header delay {max_header_delay:?}"
     );
 }
+
+/// A proposer waiting for parents with no header of its own to re-propose kicks the certificate
+/// fetcher once per max header delay, not on every wakeup.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn proposer_without_a_header_kicks_once_per_max_header_delay() {
+    use crate::certificate_fetcher::CertificateFetcherCommand;
+    use assert_matches::assert_matches;
+
+    const DELAYS: usize = 6;
+
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let primary = fixture.authorities().next().unwrap();
+    let config = primary.consensus_config();
+
+    // a committed round leaves the proposer without parents, and it has proposed nothing
+    let cb = ConsensusBus::new();
+    cb.committed_round_updates().send_replace(5);
+    let mut kicks = cb.certificate_fetcher().subscribe();
+    let task_manager = TaskManager::default();
+    let proposer = Proposer::new(
+        config.clone(),
+        config.authority_id().expect("authority"),
+        cb.clone(),
+        LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+        task_manager.get_spawner(),
+    );
+    proposer.spawn(&task_manager);
+    cb.execution_replay_complete().send_replace(true);
+
+    tokio::time::sleep(config.parameters().max_header_delay * DELAYS as u32).await;
+    let mut count = 0;
+    while let Ok(command) = kicks.try_recv() {
+        assert_matches!(command, CertificateFetcherCommand::Kick);
+        count += 1;
+    }
+    assert!((DELAYS..=DELAYS + 1).contains(&count), "{count} kicks in {DELAYS} max header delays");
+}
