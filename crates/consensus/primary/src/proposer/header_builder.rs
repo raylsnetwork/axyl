@@ -186,7 +186,7 @@ impl<DB: Database> Proposer<DB> {
         self.consensus_bus.primary_metrics().node_metrics.current_round.set(self.round as i64);
         // Monotonic clock: a wall-clock step (NTP, VM pause, host suspend) must
         // not fail the round. The header's own `created_at` is kept consistent
-        // with its parents in `build_header`.
+        // with its parents in `propose_header`.
         let proposed_at = Instant::now();
         if let Some(last) = self.last_proposal_at {
             self.consensus_bus

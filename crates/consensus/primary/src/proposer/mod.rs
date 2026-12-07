@@ -97,7 +97,9 @@ pub(crate) struct Proposer<DB: ProposerStore> {
     /// The current round of the dag.
     round: Round,
     /// When the last header was proposed. Monotonic, so a wall-clock step
-    /// cannot affect it; only feeds the proposal latency metric.
+    /// cannot affect it; only feeds the proposal latency metric. It does not
+    /// advance while the host is suspended, so the first sample after a wake
+    /// undercounts.
     last_proposal_at: Option<Instant>,
     /// Holds the certificates' ids waiting to be included in the next header.
     last_parents: Vec<Certificate>,
