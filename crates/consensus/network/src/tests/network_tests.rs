@@ -18,14 +18,14 @@ use eyre::eyre;
 use futures::StreamExt as _;
 use libp2p::{
     core::transport::ListenerId,
-    gossipsub::{Message as GossipMessage, TopicHash},
+    gossipsub::{Message as GossipMessage, PublishError, TopicHash},
     kad::{self, store::RecordStore, ProviderRecord, RecordKey},
     multiaddr::Protocol,
     swarm::SwarmEvent,
     Multiaddr, PeerId,
 };
 use rayls_execution_evm::test_utils::fixture_batch_with_transactions;
-use rayls_infrastructure_config::{ConsensusConfig, NetworkConfig};
+use rayls_infrastructure_config::{ConsensusConfig, NetworkConfig, GOSSIP_TOPIC_TXN};
 use rayls_infrastructure_storage::mem_db::MemDatabase;
 use rayls_infrastructure_types::{encode, now, BlsSigner, Certificate, Header, TaskManager};
 use rayls_testing_test_utils::CommitteeFixture;
@@ -3397,6 +3397,154 @@ async fn test_replicated_stale_stored_copy_cannot_roll_back_a_newer_binding() ->
     assert_eq!(
         network.swarm.behaviour_mut().kademlia.store_mut().get(&current_record.key).as_deref(),
         Some(&current_record)
+    );
+    Ok(())
+}
+
+/// While the transaction topic is open to any publisher (before sender affinity) it is exempt
+/// from `max_gossip_message_size`, because an honest forwarder publishes a transaction too large
+/// for the cap on its own. So a roughly 2 MiB message from a peer that is neither seated nor
+/// trusted is accepted with no penalty, while any other topic rejects 12_001 bytes.
+#[tokio::test]
+async fn test_open_txn_topic_accepts_oversized_gossip_from_any_publisher() -> eyre::Result<()> {
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    // publisher: never seated in the receiver's committee, never trusted
+    let NetworkPeer { config: config_1, network_handle: publisher, network, .. } = peer1;
+    tokio::spawn(async move { network.run().await.expect("network run failed!") });
+    let NetworkPeer {
+        config: config_2,
+        network_handle: receiver,
+        network_events: mut receiver_events,
+        network,
+        ..
+    } = peer2;
+    tokio::spawn(async move { network.run().await.expect("network run failed!") });
+
+    publisher.start_listening(config_1.primary_address()).await?;
+    receiver.start_listening(config_2.primary_address()).await?;
+
+    let publisher_bls = config_1.key_config().primary_public_key();
+    let publisher_net = config_1.primary_networkkey();
+    let publisher_id: PeerId = publisher_net.clone().into();
+    receiver.add_explicit_peer(publisher_bls, publisher_net, config_1.primary_address()).await?;
+
+    // the subscription before sender affinity: no publisher set on the txn topic
+    receiver.subscribe(GOSSIP_TOPIC_TXN.into()).await?;
+    // control: a publisher-restricted topic (the publisher IS allowed, so only size can reject)
+    receiver.subscribe_with_publishers(TEST_TOPIC.into(), config_1.committee_pub_keys()).await?;
+    receiver.dial_by_bls(publisher_bls).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let score_before = receiver.peer_score(publisher_id).await?.expect("tracked");
+
+    // ~2 MiB payload, just under gossipsub's max_transmit_size (frame overhead < 1 KiB)
+    let max_gossip = config_2.network_config().libp2p_config().max_gossip_message_size;
+    let big = vec![0xAB_u8; 2 * 1024 * 1024 - 1024];
+    assert!(big.len() > 170 * max_gossip, "payload must dwarf the 12 KB gossip cap");
+    publisher.publish(GOSSIP_TOPIC_TXN.into(), big.clone()).await?;
+
+    let event = timeout(Duration::from_secs(5), receiver_events.recv()).await?.expect("event");
+    let NetworkEvent::Gossip(msg, source) = event else { panic!("unexpected event") };
+    assert_eq!(msg.data.len(), big.len(), "oversized txn gossip was not delivered");
+    assert_eq!(source, publisher_bls);
+    assert_eq!(
+        receiver.peer_score(publisher_id).await?,
+        Some(score_before),
+        "accepted oversized txn gossip was penalized"
+    );
+
+    // control: one byte over the cap on any other topic is rejected and Fatal-penalized
+    publisher.publish(TEST_TOPIC.into(), vec![0xCD_u8; max_gossip + 1]).await?;
+    assert!(timeout(Duration::from_secs(2), receiver_events.recv()).await.is_err());
+    assert_eq!(
+        receiver.peer_score(publisher_id).await?,
+        Some(config_2.network_config().peer_config().score_config.min_score)
+    );
+    Ok(())
+}
+
+/// Once a node unsubscribes from the transaction topic (under sender affinity) its peers learn it
+/// has left, so a publisher with no other subscriber has nobody to send to: its publish fails,
+/// whatever the size, nothing reaches the node, and the publisher is not penalized. The same
+/// message was delivered while the node was subscribed. A modified client that pushes frames
+/// anyway is dropped inside gossipsub, neither delivered nor forwarded; not covered here.
+#[tokio::test]
+async fn test_unsubscribed_txn_topic_delivers_nothing() -> eyre::Result<()> {
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let NetworkPeer {
+        config: config_1,
+        network_handle: publisher,
+        network_events: mut publisher_events,
+        network,
+        ..
+    } = peer1;
+    tokio::spawn(async move { network.run().await.expect("network run failed!") });
+    let NetworkPeer {
+        config: config_2,
+        network_handle: receiver,
+        network_events: mut receiver_events,
+        network,
+        ..
+    } = peer2;
+    tokio::spawn(async move { network.run().await.expect("network run failed!") });
+
+    publisher.start_listening(config_1.primary_address()).await?;
+    receiver.start_listening(config_2.primary_address()).await?;
+
+    let publisher_bls = config_1.key_config().primary_public_key();
+    let publisher_net = config_1.primary_networkkey();
+    let publisher_id: PeerId = publisher_net.clone().into();
+    receiver.add_explicit_peer(publisher_bls, publisher_net, config_1.primary_address()).await?;
+
+    // control: while subscribed (before sender affinity) the message is delivered
+    assert!(receiver.subscribe(GOSSIP_TOPIC_TXN.into()).await?);
+    // a second topic that stays subscribed, to show the connection still carries gossip
+    receiver.subscribe_with_publishers(TEST_TOPIC.into(), config_1.committee_pub_keys()).await?;
+    // the publisher listens too, to see when the UNSUBSCRIBE lands
+    assert!(publisher.subscribe(TEST_TOPIC.into()).await?);
+    receiver.dial_by_bls(publisher_bls).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let score_before = receiver.peer_score(publisher_id).await?.expect("tracked");
+
+    let max_gossip = config_2.network_config().libp2p_config().max_gossip_message_size;
+    let in_cap = vec![0xCD_u8; max_gossip];
+    publisher.publish(GOSSIP_TOPIC_TXN.into(), in_cap.clone()).await?;
+    let event = timeout(Duration::from_secs(5), receiver_events.recv()).await?.expect("event");
+    let NetworkEvent::Gossip(msg, _) = event else { panic!("unexpected event") };
+    assert_eq!(msg.topic, TopicHash::from_raw(GOSSIP_TOPIC_TXN));
+
+    // the node leaves the topic; a second unsubscribe reports it was already gone
+    assert!(receiver.unsubscribe(GOSSIP_TOPIC_TXN.into()).await?);
+    assert!(!receiver.unsubscribe(GOSSIP_TOPIC_TXN.into()).await?);
+    // queued after the UNSUBSCRIBE, so its arrival means the UNSUBSCRIBE landed
+    let left = vec![0xBE_u8; 32];
+    receiver.publish(TEST_TOPIC.into(), left.clone()).await?;
+    let event = timeout(Duration::from_secs(5), publisher_events.recv()).await?.expect("event");
+    let NetworkEvent::Gossip(msg, _) = event else { panic!("unexpected event") };
+    assert_eq!(msg.data, left, "the publisher got something other than the receiver's marker");
+
+    // INVARIANT: once the node has left, the publisher has no subscriber on the txn topic, so its
+    // publish fails whatever the size and nothing goes out
+    for data in [vec![0xAB_u8; 2 * 1024 * 1024 - 1024], in_cap] {
+        assert_matches!(
+            publisher.publish(GOSSIP_TOPIC_TXN.into(), data).await,
+            Err(NetworkError::Publish(PublishError::NoPeersSubscribedToTopic)),
+            "the publisher still sees a subscriber on the txn topic"
+        );
+    }
+    // published last on the same connection, so it arrives after anything the txn topic let in
+    let marker = vec![0xEF_u8; 32];
+    publisher.publish(TEST_TOPIC.into(), marker.clone()).await?;
+    let event = timeout(Duration::from_secs(5), receiver_events.recv()).await?.expect("event");
+    let NetworkEvent::Gossip(msg, _) = event else { panic!("unexpected event") };
+    assert_eq!(msg.topic, TopicHash::from_raw(TEST_TOPIC), "txn gossip was delivered");
+    assert_eq!(msg.data, marker);
+    assert_eq!(
+        receiver.peer_score(publisher_id).await?,
+        Some(score_before),
+        "publishing on a topic the node left was penalized"
     );
     Ok(())
 }

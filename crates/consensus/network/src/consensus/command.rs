@@ -259,6 +259,17 @@ where
 
                 send_or_log_error!(reply, res, "Subscribe");
             }
+            NetworkCommand::Unsubscribe { topic, reply } => {
+                let sub: IdentTopic = Topic::new(&topic);
+                let was_subscribed = self.swarm.behaviour_mut().gossipsub.unsubscribe(&sub);
+                self.authorized_publishers.remove(&topic);
+                if was_subscribed {
+                    info!(target: "network::gossipsub", ?topic, "UNSUBSCRIBE from topic");
+                } else {
+                    debug!(target: "network::gossipsub", ?topic, "UNSUBSCRIBE from a topic not subscribed");
+                }
+                send_or_log_error!(reply, was_subscribed, "Unsubscribe");
+            }
             NetworkCommand::ConnectedPeerIds { reply } => {
                 let res = self.swarm.behaviour().peer_manager.connected_peers_only();
                 debug!(target: "network", ?res, "peer manager connected peers:");

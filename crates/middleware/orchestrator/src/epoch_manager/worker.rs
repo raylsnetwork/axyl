@@ -66,12 +66,17 @@ where
         let validator = engine
             .new_batch_validator(&worker_id, base_fee, consensus_config.committee().epoch())
             .await;
+        // reth's tip, not the recently-executed window: an epoch transition waits for the closing
+        // output to execute, and reth's head is set before that wait returns, while the window is
+        // filled by another task
+        let executed_tip = engine.get_reth_env().await.canonical_tip().number;
         self.spawn_worker_network_for_epoch(
             consensus_config,
             &worker_id,
             validator.clone(),
             epoch_task_spawner,
             &network_handle,
+            executed_tip,
         )
         .await?;
 
@@ -89,6 +94,7 @@ where
         validator: Arc<dyn BatchValidation>,
         epoch_task_spawner: TaskSpawner,
         network_handle: &WorkerNetworkHandle,
+        executed_tip: u64,
     ) -> eyre::Result<()> {
         let initial_epoch = self.initial_epoch;
         // get event streams for the worker network handler
@@ -169,12 +175,18 @@ where
             );
         }
 
-        // refresh gossipsub mesh for worker topics to ensure peers are grafted
-        // after restart/recovery (unsubscribe + subscribe forces gossipsub to
-        // re-announce the subscription to connected peers)
+        // subscribe to the txn topic while transaction gossip is open; once sender affinity is
+        // active nobody honest publishes there, so leave it
         let txn_topic = LibP2pConfig::worker_txn_topic();
-        info!(target: "epoch-manager::gossipsub", ?txn_topic, "subscribing to worker txn topic");
-        network_handle.inner_handle().subscribe(txn_topic.clone()).await?;
+        let txn_gossip_open =
+            txn_gossip_open(consensus_config.sender_affinity_block(), executed_tip);
+        info!(
+            target: "epoch-manager::gossipsub",
+            ?txn_topic,
+            txn_gossip_open,
+            "syncing worker txn topic subscription"
+        );
+        network_handle.sync_txn_topic(txn_gossip_open).await?;
 
         // Get gossip from committee members about batches.
         // Useful for non-CVVs to prefetch and harmless for CVVs.
@@ -190,8 +202,12 @@ where
         // log worker gossipsub mesh state after subscribing
         let worker_connected =
             network_handle.inner_handle().connected_peer_count().await.unwrap_or(0);
-        let mesh_txn =
-            network_handle.inner_handle().mesh_peers(txn_topic).await.map(|p| p.len()).unwrap_or(0);
+        // past the fork the node has left the txn topic, so its mesh is empty by design
+        let mesh_txn = if txn_gossip_open {
+            network_handle.inner_handle().mesh_peers(txn_topic).await.map(|p| p.len()).unwrap_or(0)
+        } else {
+            0
+        };
         let mesh_batch = network_handle
             .inner_handle()
             .mesh_peers(batch_topic)
@@ -200,6 +216,7 @@ where
             .unwrap_or(0);
         info!(target: "epoch-manager::gossipsub",
             worker_connected,
+            txn_gossip_open,
             mesh_txn,
             mesh_batch,
             "worker gossipsub mesh state after subscriptions"
@@ -236,5 +253,28 @@ where
             // Change this base fee to update base fee in batches workers create.
             let _base_fee = gas_accumulator.base_fee(worker_id);
         }
+    }
+}
+
+/// Whether this node stays on the transaction gossip topic: until the `SenderAffinityLoadBalancing`
+/// fork is active at the next block to execute, the point every other fork check uses.
+/// `activation` is the fork's block, `None` while it is `Never`. Once the fork is active every
+/// forwarder submits directly to a committee member, so no honest node publishes on the topic.
+fn txn_gossip_open(activation: Option<u64>, executed_tip: u64) -> bool {
+    activation.is_none_or(|block| executed_tip.saturating_add(1) < block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::txn_gossip_open;
+
+    /// The topic is left against the next block to execute, like every other fork check.
+    #[test]
+    fn txn_gossip_closes_once_the_fork_is_active_at_the_next_block() {
+        assert!(txn_gossip_open(None, 100), "Never: stay on the topic");
+        assert!(txn_gossip_open(Some(102), 100), "next block 101 is before activation");
+        assert!(!txn_gossip_open(Some(101), 100), "next block 101 is the activation block");
+        assert!(!txn_gossip_open(Some(0), 0), "genesis-active");
+        assert!(!txn_gossip_open(Some(u64::MAX), u64::MAX), "no overflow at the top");
     }
 }
