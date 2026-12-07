@@ -558,6 +558,38 @@ async fn digests_survive_gc_advance_and_later_round_commit() {
     );
 }
 
+/// How peers answer certificate requests while round 1 waits with nothing missing.
+#[derive(Clone, Copy, Debug)]
+enum WaitingAnswers {
+    /// Every peer has nothing to send.
+    Empty,
+    /// One peer is busy, the others have nothing to send.
+    OneBusy,
+    /// One peer sends a malformed answer, the others have nothing to send.
+    OneMalformed,
+    /// Every peer is busy.
+    AllBusy,
+}
+
+impl WaitingAnswers {
+    /// The answer of one peer; `odd` marks the peer that differs from the others.
+    fn answer(
+        self,
+        odd: bool,
+    ) -> Result<crate::network::PrimaryResponse, rayls_consensus_network::error::NetworkError> {
+        use crate::network::PrimaryResponse;
+        use rayls_consensus_network::{error::NetworkError, OutboundFailure};
+        match (self, odd) {
+            (Self::AllBusy, _) | (Self::OneBusy, true) => Ok(PrimaryResponse::Busy),
+            (Self::OneMalformed, true) => {
+                let io = std::io::Error::new(std::io::ErrorKind::InvalidData, "bad answer");
+                Err(NetworkError::Outbound(OutboundFailure::Io(io)))
+            }
+            _ => Ok(PrimaryResponse::RequestedCertificates(vec![])),
+        }
+    }
+}
+
 /// What [lost_parent_after_wait] saw.
 struct LostParentRun {
     /// From round 1 forming to the round 2 header.
@@ -574,13 +606,19 @@ struct LostParentRun {
 
 /// The node proposes round 1 on the genesis parents and waits `wait` with nothing missing, then
 /// for the next probe if `after_probe`. With `early`, authority 1's certificate arrives by gossip
-/// before the wait, so the store already holds part of round 1 while the node waits.
+/// before the wait, so the store already holds part of round 1 while the node waits. Until round 1
+/// forms, peers answer certificate requests as `waiting` says.
 ///
 /// Then round 1 forms: authorities 1 and 3 arrive by gossip, the certificate from authority 2 is
-/// lost, and nobody proposes a round-2 header that would bring it along as a vote parent. Peers
-/// answer every certificate request with nothing before that, and with it after. With exactly a
-/// quorum of validators up, every round waits for the node that lost a certificate.
-async fn lost_parent_after_wait(wait: Duration, after_probe: bool, early: bool) -> LostParentRun {
+/// lost, and nobody proposes a round-2 header that would bring it along as a vote parent. From then
+/// on, peers answer every certificate request with it. With exactly a quorum of validators up,
+/// every round waits for the node that lost a certificate.
+async fn lost_parent_after_wait(
+    wait: Duration,
+    after_probe: bool,
+    early: bool,
+    waiting: WaitingAnswers,
+) -> LostParentRun {
     use crate::{
         certificate_fetcher::CertificateFetcher,
         consensus_bus::NodeMode,
@@ -635,7 +673,7 @@ async fn lost_parent_after_wait(wait: Duration, after_probe: bool, early: bool) 
         &task_manager,
     );
 
-    // Peers: nothing to give before round 1 forms, then the lost certificate on every request.
+    // Peers: `waiting` answers before round 1 forms, then the lost certificate on every request.
     let round_1_formed = Arc::new(AtomicBool::new(false));
     let first_fetch = Arc::new(OnceLock::<Instant>::new());
     let requests_while_waiting = Arc::new(AtomicUsize::new(0));
@@ -647,22 +685,24 @@ async fn lost_parent_after_wait(wait: Duration, after_probe: bool, early: bool) 
         let probed = probed.clone();
         let lost = lost.clone();
         tokio::spawn(async move {
+            // the first peer asked is the one that answers differently
+            let odd_peer = OnceLock::new();
             while let Some(command) = requests.recv().await {
                 if let NetworkCommand::SendRequest {
+                    peer,
                     request: PrimaryRequest::MissingCertificates { .. },
                     reply,
-                    ..
                 } = command
                 {
-                    let certs = if round_1_formed.load(Ordering::SeqCst) {
+                    let answer = if round_1_formed.load(Ordering::SeqCst) {
                         let _ = first_fetch.set(Instant::now());
-                        vec![lost.clone()]
+                        Ok(PrimaryResponse::RequestedCertificates(vec![lost.clone()]))
                     } else {
                         requests_while_waiting.fetch_add(1, Ordering::SeqCst);
                         probed.notify_waiters();
-                        vec![]
+                        waiting.answer(*odd_peer.get_or_init(|| peer.clone()) == peer)
                     };
-                    let _ = reply.send(Ok(PrimaryResponse::RequestedCertificates(certs)));
+                    let _ = reply.send(answer);
                 }
             }
         });
@@ -726,7 +766,8 @@ async fn lost_parent_after_wait(wait: Duration, after_probe: bool, early: bool) 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
     // long enough for the boot probe's requests to be answered with nothing
-    let run = lost_parent_after_wait(Duration::from_secs(1), false, false).await;
+    let run =
+        lost_parent_after_wait(Duration::from_secs(1), false, false, WaitingAnswers::Empty).await;
     let LostParentRun { waited, first_fetch, max_header_delay, .. } = run;
     assert!(
         waited <= max_header_delay * 3,
@@ -735,35 +776,58 @@ async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
     );
 }
 
-/// While a round waits with nothing missing, kicks slow down to the idle probe's pace, and a
-/// certificate lost once the round forms, right after a probe, is still fetched within a few max
-/// header delays.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn kicks_slow_down_while_nothing_is_missing() {
+/// Five minutes with nothing missing and peers answering as `waiting` says, then the loss right
+/// after a probe: kicks slow down to the idle probe's pace, and the lost certificate is still
+/// fetched within a few max header delays.
+async fn kicks_slow_down(waiting: WaitingAnswers) {
     const WAIT: Duration = Duration::from_secs(300);
 
-    let run = lost_parent_after_wait(WAIT, true, false).await;
+    let run = lost_parent_after_wait(WAIT, true, false, waiting).await;
     let LostParentRun { waited, first_fetch, requests_while_waiting, peers, max_header_delay } =
         run;
     // probes 10, 20 and 40 s apart, then once a minute, plus the boot probe
     let probes = 4 + WAIT.as_secs() as usize / 60;
     assert!(
         requests_while_waiting <= peers * probes,
-        "{requests_while_waiting} certificate requests to {peers} peers in {WAIT:?} with nothing \
-         missing"
+        "{waiting:?}: {requests_while_waiting} certificate requests to {peers} peers in {WAIT:?}"
     );
     assert!(
         waited <= max_header_delay * 3,
-        "round 2 proposed {waited:?} after round 1 formed (first fetch of the lost certificate \
-         after {first_fetch:?}); max header delay {max_header_delay:?}"
+        "{waiting:?}: round 2 proposed {waited:?} after round 1 formed (first fetch of the lost \
+         certificate after {first_fetch:?}); max header delay {max_header_delay:?}"
     );
+}
+
+/// While a round waits with nothing missing, kicks slow down to the idle probe's pace.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_slow_down_while_nothing_is_missing() {
+    kicks_slow_down(WaitingAnswers::Empty).await;
+}
+
+/// Kicks slow down the same way while one peer is busy and the others have nothing to send.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_slow_down_while_one_peer_is_busy() {
+    kicks_slow_down(WaitingAnswers::OneBusy).await;
+}
+
+/// Kicks slow down the same way while one peer sends a malformed answer.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_slow_down_while_one_peer_sends_a_malformed_answer() {
+    kicks_slow_down(WaitingAnswers::OneMalformed).await;
+}
+
+/// Kicks slow down the same way while every peer is busy.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_slow_down_while_every_peer_is_busy() {
+    kicks_slow_down(WaitingAnswers::AllBusy).await;
 }
 
 /// A certificate lost at a round the node already partly stores, after a long wait there with
 /// nothing missing, is still fetched within a few max header delays.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn parent_lost_at_a_partly_stored_round_is_fetched_within_a_few_max_header_delays() {
-    let run = lost_parent_after_wait(Duration::from_secs(300), true, true).await;
+    let run =
+        lost_parent_after_wait(Duration::from_secs(300), true, true, WaitingAnswers::Empty).await;
     let LostParentRun { waited, first_fetch, max_header_delay, .. } = run;
     assert!(
         waited <= max_header_delay * 3,

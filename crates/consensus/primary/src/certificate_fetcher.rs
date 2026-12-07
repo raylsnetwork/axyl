@@ -179,7 +179,7 @@ pub(crate) struct CertificateFetcher<DB> {
     consecutive_busy: u32,
     /// Last fetch attempt time for rate limiting.
     last_fetch_attempt: Option<Instant>,
-    /// Least time between Kick probes while peers have nothing to send; doubles per empty probe.
+    /// Least time between Kick probes while they bring nothing; doubles after each such probe.
     kick_floor: Duration,
     /// Highest stored round and its certificate count at the last fetch attempt.
     last_fetch_tip: Option<(Round, usize)>,
@@ -290,7 +290,7 @@ impl<DB: Database> CertificateFetcher<DB> {
                                     fetch_tasks = self.fetch_certificates_task.len(),
                                     mismatch,
                                     limited,
-                                    "kick skipped: fetch running, epoch mismatch backoff or peers had nothing"
+                                    "kick skipped: fetch running, epoch mismatch backoff or Kick floor"
                                 );
                             }
                             continue;
@@ -359,11 +359,6 @@ impl<DB: Database> CertificateFetcher<DB> {
                                 FetchOutcome::Empty => {
                                     // with a target queued, the stale-session fallback is for this case
                                     self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                                    if self.targets.is_empty() {
-                                        // nothing queued and peers had nothing: later Kicks wait longer
-                                        self.kick_floor = (self.kick_floor * 2)
-                                            .clamp(CATCHUP_PROBE_INTERVAL, IDLE_PROBE_INTERVAL);
-                                    }
                                 }
                                 FetchOutcome::PartialProgress => {
                                     // not a real failure - don't count toward stale-session fallback
@@ -391,6 +386,15 @@ impl<DB: Database> CertificateFetcher<DB> {
                                         "epoch mismatch backoff - suppressing probes"
                                     );
                                 }
+                            }
+                            // nothing queued and the probe brought nothing: later Kicks wait longer
+                            let nothing = matches!(
+                                outcome,
+                                FetchOutcome::Empty | FetchOutcome::Busy | FetchOutcome::HardFailure
+                            );
+                            if nothing && self.targets.is_empty() {
+                                self.kick_floor = (self.kick_floor * 2)
+                                    .clamp(CATCHUP_PROBE_INTERVAL, IDLE_PROBE_INTERVAL);
                             }
                         },
                         Err(e) => {
@@ -441,13 +445,13 @@ impl<DB: Database> CertificateFetcher<DB> {
         if is_active && self.targets.is_empty() {
             self.consecutive_failures = 0;
             self.consecutive_busy = 0;
-            info!(target: "primary::cert_fetcher", gc_round = self.gc_round(), "targets empty and active - nothing to fetch");
+            debug!(target: "primary::cert_fetcher", gc_round = self.gc_round(), "targets empty and active - nothing to fetch");
             return;
         }
         self.probe().await;
     }
 
-    /// True while a Kick must not probe: nothing queued, peers had nothing, nothing new stored.
+    /// True while a Kick must not probe: nothing queued, last probe got nothing, store unchanged.
     fn kick_limited(&self) -> bool {
         self.targets.is_empty()
             && self.last_fetch_attempt.is_some_and(|at| at.elapsed() < self.kick_floor)
@@ -458,7 +462,7 @@ impl<DB: Database> CertificateFetcher<DB> {
     fn stored_tip(&self) -> Option<(Round, usize)> {
         let round = self.certificate_store.highest_round_number();
         let origins =
-            self.certificate_store.origins_after_round(round, ReadTimeout::Enforced).ok()?;
+            self.certificate_store.origins_after_round(round, ReadTimeout::Exempt).ok()?;
         Some((round, origins.get(&round).map_or(0, Vec::len)))
     }
 
@@ -633,7 +637,7 @@ impl<DB: Database> CertificateFetcher<DB> {
             last_written_round < *target_round
         });
         if self.targets.is_empty() {
-            info!(
+            debug!(
                 target: "primary::cert_fetcher",
                 gc_round,
                 is_active,
@@ -1012,7 +1016,7 @@ async fn fetch_certificates_helper(
                     let result = network_clone.fetch_certificates(peer, request_clone, fetch_epoch).await;
                     match &result {
                         Ok(certificates) => {
-                            info!(target: "primary::cert_fetcher", "peer {peer} returned {} certificates", certificates.len());
+                            debug!(target: "primary::cert_fetcher", "peer {peer} returned {} certificates", certificates.len());
                         }
                         Err(e) => {
                             warn!(target: "primary::cert_fetcher", "peer {peer} fetch error: {e}");
@@ -1027,7 +1031,7 @@ async fn fetch_certificates_helper(
                 res = fut.next() => match res {
                     Some(Ok(certificates)) => {
                         if certificates.is_empty() {
-                            info!(target: "primary::cert_fetcher", "peer returned empty certificate list, trying next");
+                            debug!(target: "primary::cert_fetcher", "peer returned empty certificate list, trying next");
                             answers.record_empty();
                             continue;
                         }
@@ -1041,11 +1045,17 @@ async fn fetch_certificates_helper(
                         continue;
                     }
                     None => {
-                        warn!(target: "primary::cert_fetcher", "all peers exhausted, no certificates fetched");
+                        let failure = answers.failure();
+                        // peers that all had nothing are normal while a round waits for votes
+                        if failure == FetchFailure::Empty {
+                            debug!(target: "primary::cert_fetcher", "all peers exhausted, no certificates fetched");
+                        } else {
+                            warn!(target: "primary::cert_fetcher", "all peers exhausted, no certificates fetched");
+                        }
                         // Last or all requests to peers may have failed immediately, so wait
                         // before returning to avoid retrying fetching immediately.
                         sleep(request_interval).await;
-                        return Err(answers.failure());
+                        return Err(failure);
                     }
                 },
                 _ = &mut interval => {
