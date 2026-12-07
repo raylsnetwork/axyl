@@ -166,8 +166,9 @@ fn sub_dag(certificates: Vec<Certificate>, leader: Certificate) -> CommittedSubD
     CommittedSubDag::new(certificates, leader, 0, ReputationScores::default(), None)
 }
 
-/// The leader's parents are verified like any other certificate: an honest sub-dag passes and
-/// every parent comes out verified directly.
+/// The leader's parents are verified like any other certificate: an honest sub-dag, shaped like
+/// `order_dag` output with the leader last in `certificates`, passes and every certificate comes
+/// out verified directly.
 #[test]
 fn sub_dag_parents_are_verified_directly() {
     let fixture = CommitteeFixture::builder(MemDatabase::default).build();
@@ -176,14 +177,41 @@ fn sub_dag_parents_are_verified_directly() {
     let parents: Vec<_> =
         (0..3).map(|i| fixture.certificate(&round_1_header(&fixture, i))).collect();
     let leader = leader_over(&fixture, &parents.iter().collect::<Vec<_>>());
+    let mut certificates = parents;
+    certificates.push(leader.clone());
 
-    let verified = sub_dag(parents, leader).verify_certificates_with_keys(&keys).unwrap();
+    let verified = sub_dag(certificates, leader).verify_certificates_with_keys(&keys).unwrap();
+    assert_eq!(verified.certificates.len(), 4);
     for cert in &verified.certificates {
         assert!(matches!(
             cert.signature_verification_state(),
             SignatureVerificationState::VerifiedDirectly(_)
         ));
     }
+}
+
+/// The leader's copy in `certificates` is not verified a second time, so it must not be trusted
+/// either: a copy carrying a bad signature and a forged verified state is replaced by the
+/// verified leader.
+#[test]
+fn sub_dag_leader_copy_is_replaced_by_the_verified_leader() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let keys = fixture.committee().bls_keys();
+
+    let parent = fixture.certificate(&round_1_header(&fixture, 0));
+    let leader = leader_over(&fixture, &[&parent]);
+    let mut forged_copy = leader.clone();
+    let wrong_sig = parent.aggregated_signature().unwrap();
+    forged_copy
+        .set_signature_verification_state(SignatureVerificationState::VerifiedDirectly(wrong_sig));
+
+    let verified = sub_dag(vec![parent, forged_copy], leader.clone())
+        .verify_certificates_with_keys(&keys)
+        .unwrap();
+    let copy = &verified.certificates[1];
+    assert_eq!(copy.digest(), leader.digest());
+    assert_eq!(copy.aggregated_signature(), leader.aggregated_signature());
+    assert_eq!(copy.aggregated_signature(), verified.leader.aggregated_signature());
 }
 
 /// A parent signed by a single authority fails verification on its own, and the leader listing

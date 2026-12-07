@@ -327,15 +327,27 @@ impl CommittedSubDag {
     ///
     /// Every certificate, the leader's parents included, is verified directly. A digest covers
     /// the header only, so a parent matching the leader's parent list proves its header but not
-    /// the signature, signers or verification state a peer attached to it; those are reset and
-    /// checked here before the sub-dag can be stored or served.
+    /// the signature, signers or verification state a peer attached to it. Those are checked here
+    /// before the sub-dag can be stored or served; this relies on `verify_cert_with_ids` resetting
+    /// the peer's verification state (`validate_received`) before `verify_signature`, which skips
+    /// any certificate already marked verified.
+    ///
+    /// The leader is also in `certificates`; that copy is replaced by the verified leader rather
+    /// than verified twice. Only header digests are committed, so the two are interchangeable.
     pub fn verify_certificates_with_keys(self, keys: &[BlsPublicKey]) -> CertificateResult<Self> {
         let Self { certificates, leader, reputation_score, commit_timestamp } = self;
         let ids = committee_ids(keys);
         let leader = leader.verify_cert_with_ids(keys, &ids)?;
+        let leader_digest = leader.digest();
         let certificates = certificates
             .into_iter()
-            .map(|cert| cert.verify_cert_with_ids(keys, &ids))
+            .map(|cert| {
+                if cert.digest() == leader_digest {
+                    Ok(leader.clone())
+                } else {
+                    cert.verify_cert_with_ids(keys, &ids)
+                }
+            })
             .collect::<CertificateResult<Vec<_>>>()?;
         Ok(Self { certificates, leader, reputation_score, commit_timestamp })
     }
