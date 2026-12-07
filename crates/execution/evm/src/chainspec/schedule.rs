@@ -102,13 +102,11 @@ impl RaylsHardFork {
             ScheduledFork::new(Self::EpochCloseSeedV2, ForkCondition::Block(24_525_000)),
             ScheduledFork::new(Self::CertificateFetchEpochV2, ForkCondition::Block(24_525_000)),
             ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Block(24_525_000)),
-            // Never until SRE schedules an activation block, any one after every node runs a
-            // release that serves its certified tip.
-            ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
-            // Never until SRE schedules an activation block: changes the gas and the state of the
-            // first transaction that succeeds after a skipped one, so every node must run a
-            // release that knows the fork before it activates.
-            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
+            // v1.5.4 forks. Every node must run v1.5.4 before this block: CertifiedTipV1 needs
+            // every node to serve its certified tip, and JournalResetAfterFailedTx changes the
+            // gas and the state of the first transaction that succeeds after a skipped one.
+            ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Block(27_703_500)),
+            ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Block(27_703_500)),
         ]
     }
 

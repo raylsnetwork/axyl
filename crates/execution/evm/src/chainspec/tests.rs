@@ -84,8 +84,6 @@ mod schedule {
             (RaylsNetwork::Testnet, RaylsHardFork::Erc20PrecompileBytecode),
             (RaylsNetwork::Testnet, RaylsHardFork::UsdrSupplyCorrection),
             (RaylsNetwork::Testnet, RaylsHardFork::HybridRewards),
-            (RaylsNetwork::Testnet, RaylsHardFork::CertifiedTipV1),
-            (RaylsNetwork::Testnet, RaylsHardFork::JournalResetAfterFailedTx),
             (RaylsNetwork::Mainnet, RaylsHardFork::AdminTransfer),
             (RaylsNetwork::Mainnet, RaylsHardFork::RlsStorage),
             (RaylsNetwork::Mainnet, RaylsHardFork::Tokenomics),
@@ -235,8 +233,8 @@ mod schedule {
                 (RaylsHardFork::EpochCloseSeedV2, ForkCondition::Block(24_525_000)),
                 (RaylsHardFork::CertificateFetchEpochV2, ForkCondition::Block(24_525_000)),
                 (RaylsHardFork::Erc20PrecompileDirectCall, ForkCondition::Block(24_525_000)),
-                (RaylsHardFork::CertifiedTipV1, ForkCondition::Never),
-                (RaylsHardFork::JournalResetAfterFailedTx, ForkCondition::Never),
+                (RaylsHardFork::CertifiedTipV1, ForkCondition::Block(27_703_500)),
+                (RaylsHardFork::JournalResetAfterFailedTx, ForkCondition::Block(27_703_500)),
             ],
         );
     }
