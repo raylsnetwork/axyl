@@ -573,13 +573,14 @@ struct LostParentRun {
 }
 
 /// The node proposes round 1 on the genesis parents and waits `wait` with nothing missing, then
-/// for the next probe if `after_probe`.
+/// for the next probe if `after_probe`. With `early`, authority 1's certificate arrives by gossip
+/// before the wait, so the store already holds part of round 1 while the node waits.
 ///
 /// Then round 1 forms: authorities 1 and 3 arrive by gossip, the certificate from authority 2 is
 /// lost, and nobody proposes a round-2 header that would bring it along as a vote parent. Peers
 /// answer every certificate request with nothing before that, and with it after. With exactly a
 /// quorum of validators up, every round waits for the node that lost a certificate.
-async fn lost_parent_after_wait(wait: Duration, after_probe: bool) -> LostParentRun {
+async fn lost_parent_after_wait(wait: Duration, after_probe: bool, early: bool) -> LostParentRun {
     use crate::{
         certificate_fetcher::CertificateFetcher,
         consensus_bus::NodeMode,
@@ -679,6 +680,11 @@ async fn lost_parent_after_wait(wait: Duration, after_probe: bool) -> LostParent
 
     // round 1 is proposed on the genesis parents, then waits for round 1 to form
     assert_eq!(rx_headers.recv().await.unwrap().round(), 1);
+    let mut gossiped = vec![round_1[1].clone(), round_1[3].clone()];
+    if early {
+        let first = gossiped.remove(0);
+        synchronizer.process_peer_certificate(first).await.expect("early certificate");
+    }
     tokio::time::sleep(wait).await;
     if after_probe {
         // right after a probe that found nothing, the next one is furthest away
@@ -686,11 +692,11 @@ async fn lost_parent_after_wait(wait: Duration, after_probe: bool) -> LostParent
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
-    // round 1 forms: two certificates arrive by gossip, the third is lost
+    // round 1 forms: the other gossiped certificates arrive, authority 2's is lost
     round_1_formed.store(true, Ordering::SeqCst);
     let start = Instant::now();
-    for cert in [&round_1[1], &round_1[3]] {
-        synchronizer.process_peer_certificate(cert.clone()).await.expect("gossiped certificate");
+    for cert in gossiped {
+        synchronizer.process_peer_certificate(cert).await.expect("gossiped certificate");
     }
 
     let round_2 = tokio::time::timeout(Duration::from_secs(300), async {
@@ -719,8 +725,8 @@ async fn lost_parent_after_wait(wait: Duration, after_probe: bool) -> LostParent
 /// few max header delays, not only by the certificate fetcher's idle probe once a minute.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
-    // long enough for the fetcher's boot probe to finish
-    let run = lost_parent_after_wait(Duration::from_secs(1), false).await;
+    // long enough for the boot probe's requests to be answered with nothing
+    let run = lost_parent_after_wait(Duration::from_secs(1), false, false).await;
     let LostParentRun { waited, first_fetch, max_header_delay, .. } = run;
     assert!(
         waited <= max_header_delay * 3,
@@ -736,7 +742,7 @@ async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
 async fn kicks_slow_down_while_nothing_is_missing() {
     const WAIT: Duration = Duration::from_secs(300);
 
-    let run = lost_parent_after_wait(WAIT, true).await;
+    let run = lost_parent_after_wait(WAIT, true, false).await;
     let LostParentRun { waited, first_fetch, requests_while_waiting, peers, max_header_delay } =
         run;
     // probes 10, 20 and 40 s apart, then once a minute, plus the boot probe
@@ -746,6 +752,19 @@ async fn kicks_slow_down_while_nothing_is_missing() {
         "{requests_while_waiting} certificate requests to {peers} peers in {WAIT:?} with nothing \
          missing"
     );
+    assert!(
+        waited <= max_header_delay * 3,
+        "round 2 proposed {waited:?} after round 1 formed (first fetch of the lost certificate \
+         after {first_fetch:?}); max header delay {max_header_delay:?}"
+    );
+}
+
+/// A certificate lost at a round the node already partly stores, after a long wait there with
+/// nothing missing, is still fetched within a few max header delays.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn parent_lost_at_a_partly_stored_round_is_fetched_within_a_few_max_header_delays() {
+    let run = lost_parent_after_wait(Duration::from_secs(300), true, true).await;
+    let LostParentRun { waited, first_fetch, max_header_delay, .. } = run;
     assert!(
         waited <= max_header_delay * 3,
         "round 2 proposed {waited:?} after round 1 formed (first fetch of the lost certificate \

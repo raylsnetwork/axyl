@@ -181,8 +181,8 @@ pub(crate) struct CertificateFetcher<DB> {
     last_fetch_attempt: Option<Instant>,
     /// Least time between Kick probes while peers have nothing to send; doubles per empty probe.
     kick_floor: Duration,
-    /// Highest stored round at the last fetch attempt; the Kick floor holds only at this round.
-    last_fetch_round: Round,
+    /// Highest stored round and its certificate count at the last fetch attempt.
+    last_fetch_tip: Option<(Round, usize)>,
     /// Suppresses probes until this instant after an epoch-mismatch outcome.
     /// Prevents tight spin when all peers are on a future epoch.
     epoch_mismatch_until: Option<Instant>,
@@ -243,7 +243,7 @@ impl<DB: Database> CertificateFetcher<DB> {
                         consecutive_busy: 0,
                         last_fetch_attempt: None,
                         kick_floor: Duration::ZERO,
-                        last_fetch_round: 0,
+                        last_fetch_tip: None,
                         epoch_mismatch_until: None,
                         tip_is_in_future_epoch: false,
                     }
@@ -274,8 +274,10 @@ impl<DB: Database> CertificateFetcher<DB> {
                             // probe even without targets, unless fetching, backing off or under the Kick floor
                             let mismatch =
                                 self.epoch_mismatch_until.is_some_and(|end| end > Instant::now());
-                            let limited = self.kick_limited();
-                            if self.fetch_certificates_task.is_empty() && !mismatch && !limited {
+                            // read the store only when a probe could start
+                            let idle = self.fetch_certificates_task.is_empty() && !mismatch;
+                            let limited = idle && self.kick_limited();
+                            if idle && !limited {
                                 debug!(
                                     target: "primary::cert_fetcher",
                                     targets = self.targets.len(),
@@ -445,12 +447,19 @@ impl<DB: Database> CertificateFetcher<DB> {
         self.probe().await;
     }
 
-    /// True while a Kick must not probe: nothing queued, and peers had nothing at this stored
-    /// round.
+    /// True while a Kick must not probe: nothing queued, peers had nothing, nothing new stored.
     fn kick_limited(&self) -> bool {
         self.targets.is_empty()
             && self.last_fetch_attempt.is_some_and(|at| at.elapsed() < self.kick_floor)
-            && self.certificate_store.highest_round_number() == self.last_fetch_round
+            && self.stored_tip().is_some_and(|tip| Some(tip) == self.last_fetch_tip)
+    }
+
+    /// Highest stored round and the number of certificates stored at it; None if the read fails.
+    fn stored_tip(&self) -> Option<(Round, usize)> {
+        let round = self.certificate_store.highest_round_number();
+        let origins =
+            self.certificate_store.origins_after_round(round, ReadTimeout::Enforced).ok()?;
+        Some((round, origins.get(&round).map_or(0, Vec::len)))
     }
 
     /// True when this node is not an active validator and the network tip is in a later epoch.
@@ -554,10 +563,10 @@ impl<DB: Database> CertificateFetcher<DB> {
             }
         }
         self.last_fetch_attempt = Some(Instant::now());
-        // a new stored round may bring certificates this node lacks: restart the Kick floor
-        let stored_round = self.certificate_store.highest_round_number();
-        if stored_round != self.last_fetch_round {
-            self.last_fetch_round = stored_round;
+        // a new certificate at the highest round may mean others formed that this node lacks
+        let tip = self.stored_tip();
+        if tip != self.last_fetch_tip {
+            self.last_fetch_tip = tip;
             self.kick_floor = Duration::ZERO;
         }
 
@@ -715,7 +724,7 @@ impl<DB: Database> CertificateFetcher<DB> {
                 FetchOutcome::Busy
             }
             Err(CertManagerError::PeersEmpty) => {
-                info!(
+                debug!(
                     target: "primary::cert_fetcher",
                     "every peer that answered had nothing to send, elapsed = {}s",
                     now.elapsed().as_secs_f64()
