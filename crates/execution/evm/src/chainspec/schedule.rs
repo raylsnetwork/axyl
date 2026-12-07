@@ -66,9 +66,9 @@ impl RaylsHardFork {
             // Never until SRE schedules an activation block, any one after every node runs a
             // release that serves its certified tip.
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
-            // Never until SRE schedules an activation block: changes the gas and the state of the
-            // first transaction that succeeds after a skipped one, so every node must run a
-            // release that knows the fork before it activates.
+            // Never until SRE schedules an activation block, the same one as on the reth 1.11
+            // release: there it changes the gas and the state of the first transaction that
+            // succeeds after a skipped one. On this version it changes nothing.
             ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
@@ -105,9 +105,9 @@ impl RaylsHardFork {
             // Never until SRE schedules an activation block, any one after every node runs a
             // release that serves its certified tip.
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
-            // Never until SRE schedules an activation block: changes the gas and the state of the
-            // first transaction that succeeds after a skipped one, so every node must run a
-            // release that knows the fork before it activates.
+            // Never until SRE schedules an activation block, the same one as on the reth 1.11
+            // release: there it changes the gas and the state of the first transaction that
+            // succeeds after a skipped one. On this version it changes nothing.
             ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }
@@ -144,9 +144,9 @@ impl RaylsHardFork {
             // Never until SRE schedules an activation block, any one after every node runs a
             // release that serves its certified tip.
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),
-            // Never until SRE schedules an activation block: changes the gas and the state of the
-            // first transaction that succeeds after a skipped one, so every node must run a
-            // release that knows the fork before it activates.
+            // Never until SRE schedules an activation block, the same one as on the reth 1.11
+            // release: there it changes the gas and the state of the first transaction that
+            // succeeds after a skipped one. On this version it changes nothing.
             ScheduledFork::new(Self::JournalResetAfterFailedTx, ForkCondition::Never),
         ]
     }

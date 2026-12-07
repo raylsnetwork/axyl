@@ -2129,55 +2129,23 @@ async fn gas_of_blocks_with_double_balance_read(
     Ok(gas)
 }
 
-/// Before the `JournalResetAfterFailedTx` fork, the first transaction that succeeds after a
-/// skipped one in the same block pays for a cold account access two times.
+/// A skipped transaction does not change the gas of the transactions after it, with the
+/// `JournalResetAfterFailedTx` fork off, on from genesis, or starting in the middle of the
+/// chain.
 ///
-/// The call reads the balance of an address that has no account, two times. The second read is
-/// a warm access (100 gas). After a skipped transaction it is charged as cold again (2,600 gas),
-/// so the same call costs 2,500 gas more. The cause: `RaylsEvm::transact_raw` reset the revm
-/// journal only after a transaction that succeeds, so after a failed one the journal's
-/// transaction id is 1, while revm 34 gives an account that does not exist the id of the first
-/// such load in the process, normally 0.
-///
-/// This is the behaviour every block before the fork was built with, so it must stay.
+/// On reth 1.11 (revm 34) the first transaction that succeeds after a skipped one paid for a
+/// cold account access a second time (2,500 gas) until that fork. revm 36 does not have the
+/// cause, so on this version the fork changes nothing. This test keeps it that way: both
+/// versions must give the same gas for such a block once the fork is active on the old one.
 #[tokio::test]
-async fn before_the_fork_the_first_tx_after_a_skipped_one_pays_a_cold_access_again(
-) -> eyre::Result<()> {
-    let plain = gas_of_blocks_with_double_balance_read(1, false, None).await?;
-    let after_skip = gas_of_blocks_with_double_balance_read(1, true, None).await?;
-    // the skipped transaction is not in the block; both blocks hold the same two transactions
-    assert_eq!((plain[0].0, after_skip[0].0), (2, 2));
-    assert_eq!(after_skip[0].1, plain[0].1 + 2_500, "gas without a skip: {}", plain[0].1);
-    Ok(())
-}
-
-/// From the `JournalResetAfterFailedTx` fork on, a skipped transaction does not change the gas
-/// of the transactions after it. A block without a skipped transaction costs the same as
-/// before the fork.
-#[tokio::test]
-async fn from_the_fork_on_a_skipped_tx_does_not_change_the_gas_after_it() -> eyre::Result<()> {
-    let before_fork = gas_of_blocks_with_double_balance_read(1, false, None).await?;
-    let plain = gas_of_blocks_with_double_balance_read(1, false, Some(0)).await?;
-    let after_skip = gas_of_blocks_with_double_balance_read(1, true, Some(0)).await?;
-    assert_eq!((plain[0].0, after_skip[0].0), (2, 2));
-    assert_eq!(after_skip[0].1, plain[0].1, "the skipped transaction must not cost gas");
-    assert_eq!(plain[0].1, before_fork[0].1, "the fork changes nothing in a block without a skip");
-    Ok(())
-}
-
-/// The fork takes effect at its block, in the middle of a chain: with the fork at block 2, the
-/// skipped transaction still costs the next one 2,500 gas in block 1, and nothing from block 2
-/// on.
-#[tokio::test]
-async fn the_journal_reset_starts_at_the_fork_block() -> eyre::Result<()> {
-    let plain = gas_of_blocks_with_double_balance_read(3, false, Some(2)).await?;
-    let after_skip = gas_of_blocks_with_double_balance_read(3, true, Some(2)).await?;
-    for block in 0..3 {
-        assert_eq!((plain[block].0, after_skip[block].0), (2, 2), "block {}", block + 1);
+async fn a_skipped_tx_does_not_change_the_gas_after_it() -> eyre::Result<()> {
+    let reference = gas_of_blocks_with_double_balance_read(3, false, None).await?;
+    for fork_block in [None, Some(0), Some(2)] {
+        let plain = gas_of_blocks_with_double_balance_read(3, false, fork_block).await?;
+        let after_skip = gas_of_blocks_with_double_balance_read(3, true, fork_block).await?;
+        assert_eq!(plain, reference, "fork at {fork_block:?}: a block without a skip");
+        assert_eq!(after_skip, reference, "fork at {fork_block:?}: a block with a skip");
     }
-    assert_eq!(after_skip[0].1, plain[0].1 + 2_500, "block 1 is before the fork");
-    assert_eq!(after_skip[1].1, plain[1].1, "block 2 is the fork block");
-    assert_eq!(after_skip[2].1, plain[2].1, "block 3 is after the fork");
     Ok(())
 }
 
@@ -2256,24 +2224,21 @@ async fn create_then_call_after_skip(
     Ok((block.recovered_block.gas_used, has_code))
 }
 
-/// A contract that is created and called in one transaction, right after a skipped one.
+/// A contract that is created, called and destroyed in one transaction, right after a skipped
+/// one.
 ///
-/// This is the common way to meet the missing journal reset: deploy and call in one
-/// transaction. Before the `JournalResetAfterFailedTx` fork the call to the new contract counts
-/// as a cold access again (2,500 gas more), and the contract loses the mark "created in this
-/// transaction", so its `SELFDESTRUCT` does not remove it: the state differs, not only the gas.
-/// From the fork on, a skipped transaction changes neither.
+/// On reth 1.11 (revm 34) the call to the new contract counted as a cold access again (2,500
+/// gas more) and the contract lost the mark "created in this transaction", so its
+/// `SELFDESTRUCT` did not remove it, until the `JournalResetAfterFailedTx` fork. On this
+/// version a skipped transaction changes neither, with the fork off or on.
 #[tokio::test]
 async fn a_contract_created_and_called_after_a_skipped_tx() -> eyre::Result<()> {
-    // without a skipped transaction the child is removed, with and without the fork
     let (gas, child_has_code) = create_then_call_after_skip(false, None).await?;
     assert!(!child_has_code, "created and destroyed in one transaction");
-    assert_eq!(create_then_call_after_skip(false, Some(0)).await?, (gas, false));
-
-    // before the fork: 2,500 gas more, and the child stays
-    assert_eq!(create_then_call_after_skip(true, None).await?, (gas + 2_500, true));
-    // from the fork on: the same as without a skipped transaction
-    assert_eq!(create_then_call_after_skip(true, Some(0)).await?, (gas, false));
+    for fork_block in [None, Some(0)] {
+        assert_eq!(create_then_call_after_skip(false, fork_block).await?, (gas, false));
+        assert_eq!(create_then_call_after_skip(true, fork_block).await?, (gas, false));
+    }
     Ok(())
 }
 
