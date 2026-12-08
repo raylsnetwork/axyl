@@ -160,10 +160,18 @@ fn check_signer_bitmap_block_bound(bytes: &[u8]) -> Result<(), String> {
     // is rebuilt into a ~2 KiB array, so a request full of such certificates grows about tenfold
     // while it is decoded (issue #456). The `roaring` this node encodes with (0.10) writes only
     // the no-run format, so no honest signer bitmap carries the run cookie.
-    if bytes.get(..2) == Some(&ROARING_COOKIE_RUN.to_le_bytes()[..]) {
+    if is_run_cookie(bytes) {
         return Err("signer bitmap uses run containers, which this node never writes".into());
     }
     Ok(())
+}
+
+/// Whether serialized roaring bytes start with the run cookie.
+///
+/// Shared by signer-bitmap encode and decode, so the encoder never writes what the decoder
+/// refuses (issue #456).
+fn is_run_cookie(bytes: &[u8]) -> bool {
+    bytes.get(..2) == Some(&ROARING_COOKIE_RUN.to_le_bytes()[..])
 }
 
 /// Serde interface to a certificate signer bitmap, according to the roaring bitmap on-disk
@@ -186,6 +194,14 @@ impl SerializeAs<RoaringBitmap> for SignerBitmapSerde {
         source
             .serialize_into(&mut bytes)
             .map_err(|e| S::Error::custom(format!("roaring bitmap serialization failed: {e:?}")))?;
+        // Decode refuses the run cookie (issue #456), so never write it. `roaring` 0.10 cannot
+        // store runs, but a later version that does (0.11 after `optimize()`) would otherwise
+        // produce certificates every node refuses, this one included when it reads them back.
+        if is_run_cookie(&bytes) {
+            return Err(S::Error::custom(
+                "roaring wrote run containers for a signer bitmap, which decode refuses",
+            ));
+        }
         if serializer.is_human_readable() {
             serializer.serialize_str(&bs58::encode(&bytes).into_string())
         } else {
@@ -462,20 +478,48 @@ mod tests {
         assert_eq!(cert.signed_authorities().len(), MAX_SIGNER_COUNT as u64);
     }
 
-    /// This node's own signer bitmaps carry the no-run cookie whatever their shape, including a
-    /// contiguous range a run container would store best, so refusing the run cookie costs an
-    /// honest node nothing.
+    /// This node's own signer bitmaps encode without the run cookie and decode back on this
+    /// node, whatever their shape, including contiguous ranges a run container would store
+    /// best. Refusing the run cookie then costs an honest node nothing. A `roaring` bump that
+    /// starts writing runs for any of these shapes fails here: the encode guard refuses them.
     #[test]
-    fn signer_bitmap_roaring_writes_no_run_cookie() {
-        for bitmap in [
+    fn signer_bitmap_encode_never_writes_run_cookie() {
+        let mut range = RoaringBitmap::new();
+        range.insert_range(0..MAX_SIGNER_COUNT);
+        for signers in [
             RoaringBitmap::new(),
             RoaringBitmap::from_iter([0_u32, 2, 4]),
-            RoaringBitmap::from_iter(0..MAX_SIGNER_COUNT),
+            RoaringBitmap::from_iter(0..10),
+            RoaringBitmap::from_sorted_iter(0..MAX_SIGNER_COUNT).expect("sorted"),
+            range,
         ] {
-            let mut bytes = Vec::new();
-            bitmap.serialize_into(&mut bytes).expect("serialize bitmap");
-            assert_eq!(bytes[..4], ROARING_COOKIE_NO_RUN.to_le_bytes(), "{bitmap:?}");
+            let mut raw = Vec::new();
+            signers.serialize_into(&mut raw).expect("serialize bitmap");
+            assert_eq!(raw[..4], ROARING_COOKIE_NO_RUN.to_le_bytes(), "{signers:?}");
+
+            // Epoch certificates use the same signer-bitmap serde as certificates and tips,
+            // and their fields are public, so they stand in for all three.
+            let cert = EpochCertificate {
+                epoch_hash: Default::default(),
+                signature: Default::default(),
+                signed_authorities: signers.clone(),
+            };
+            let bytes = bcs::to_bytes(&cert).expect("signer bitmap must encode");
+            let decoded: EpochCertificate =
+                bcs::from_bytes(&bytes).expect("and decode on this node");
+            assert_eq!(decoded.signed_authorities, signers);
         }
+    }
+
+    /// The run-cookie check reads only the first two bytes, so it matches whatever container
+    /// count the cookie's upper half carries, and nothing shorter or different.
+    #[test]
+    fn run_cookie_check() {
+        assert!(super::is_run_cookie(&run_bitmap_of(1)));
+        assert!(super::is_run_cookie(&full_run_bitmap(17)));
+        assert!(!super::is_run_cookie(&ROARING_COOKIE_NO_RUN.to_le_bytes()));
+        assert!(!super::is_run_cookie(&[0x3B]));
+        assert!(!super::is_run_cookie(&[]));
     }
 
     /// A bitmap with exactly MAX_SIGNER_COUNT signers sits on the bound and must still decode.
