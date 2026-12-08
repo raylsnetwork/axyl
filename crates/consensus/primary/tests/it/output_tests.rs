@@ -212,6 +212,16 @@ fn sub_dag_leader_copy_is_replaced_by_the_verified_leader() {
     assert_eq!(copy.digest(), leader.digest());
     assert_eq!(copy.aggregated_signature(), leader.aggregated_signature());
     assert_eq!(copy.aggregated_signature(), verified.leader.aggregated_signature());
+    // The state is what catch-up stores and serves: verified, over the leader's signature.
+    assert!(
+        matches!(
+            copy.signature_verification_state(),
+            SignatureVerificationState::VerifiedDirectly(sig)
+                if Some(*sig) == leader.aggregated_signature()
+        ),
+        "got {:?}",
+        copy.signature_verification_state()
+    );
 }
 
 /// A parent signed by a single authority fails verification on its own, and the leader listing
