@@ -9,7 +9,7 @@ use rayls_consensus_network::{
 use rayls_infrastructure_config::SyncConfig;
 use rayls_infrastructure_types::{
     error::HeaderError,
-    serde::{deserialize_normalized_bounded, roaring_header},
+    serde::{deserialize_normalized_bounded, roaring_header, MAX_SIGNER_COUNT},
     AuthorityIdentifier, BlockHash, BlsPublicKey, BlsSignature, Certificate, CertificateDigest,
     CertifiedHead, CertifiedTip, ConsensusHeader, Epoch, EpochCertificate, EpochRecord, EpochVote,
     Header, Round, Vote,
@@ -144,6 +144,9 @@ pub enum PrimaryRequest {
         header: Arc<Header>,
         /// Parent certificates provided by the requesting peer in case the primary's peer is
         /// missing them. The peer requires parent certs in order to vote.
+        ///
+        /// Decoding refuses a list longer than [`MAX_VOTE_PARENTS`].
+        #[serde(deserialize_with = "deserialize_vote_parents")]
         parents: Vec<Certificate>,
     },
     /// Request for missing certificates.
@@ -197,6 +200,61 @@ pub enum PrimaryRequest {
     /// [`PrimaryRequest::MissingCertificatesInEpoch`]. Sent only once the `CertifiedTipV1`
     /// fork is active; served regardless.
     CertifiedHead,
+}
+
+/// Most parent certificates a decoded vote request may carry.
+///
+/// A vote's parents are at most one certificate per committee member, and a committee larger
+/// than [`MAX_SIGNER_COUNT`] cannot sign a certificate, so no honest request carries more.
+/// The handler still checks the exact committee size. This bound runs while the request is
+/// decoded, before the sender is known, so a crafted list is refused before it is allocated in
+/// full (issue #456).
+pub(crate) const MAX_VOTE_PARENTS: usize = MAX_SIGNER_COUNT as usize;
+
+/// Decode [`PrimaryRequest::Vote`] parents, refusing a list longer than [`MAX_VOTE_PARENTS`].
+///
+/// The wire format is a plain list. A declared length over the bound is refused before any
+/// certificate is decoded. The declared length is otherwise not trusted: it only sizes the
+/// allocation, and a list that holds more than it declared is refused at the first certificate
+/// past the bound.
+fn deserialize_vote_parents<'de, D>(deserializer: D) -> Result<Vec<Certificate>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ParentsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ParentsVisitor {
+        type Value = Vec<Certificate>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_VOTE_PARENTS} parent certificates")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let too_many = || {
+                serde::de::Error::custom(format!(
+                    "vote request carries more than {MAX_VOTE_PARENTS} parents"
+                ))
+            };
+            let declared = seq.size_hint().unwrap_or(0);
+            if declared > MAX_VOTE_PARENTS {
+                return Err(too_many());
+            }
+            let mut parents = Vec::with_capacity(declared);
+            while let Some(parent) = seq.next_element()? {
+                if parents.len() == MAX_VOTE_PARENTS {
+                    return Err(too_many());
+                }
+                parents.push(parent);
+            }
+            Ok(parents)
+        }
+    }
+
+    deserializer.deserialize_seq(ParentsVisitor)
 }
 
 // unit test for this struct in primary::src::tests::network_tests::test_missing_certs_request
