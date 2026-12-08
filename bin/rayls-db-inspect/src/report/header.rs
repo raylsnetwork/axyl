@@ -130,7 +130,7 @@ pub fn check_certificate(node: &NodeDb, cert: &Certificate) -> eyre::Result<Sign
 type KeysByEpoch = BTreeMap<Epoch, Option<(Vec<BlsPublicKey>, &'static str)>>;
 
 /// Re-checks every certificate of a header's sub-dag the way the node does on receipt: the
-/// leader directly, the rest directly unless the leader's parents vouch for them.
+/// leader and every other certificate directly, the leader's parents included.
 pub fn check_header(node: &NodeDb, header: &ConsensusHeader) -> eyre::Result<SignatureCheck> {
     let leader = &header.sub_dag.leader;
     if matches!(leader.signature_verification_state(), SignatureVerificationState::Genesis) {
@@ -221,8 +221,8 @@ pub struct HeaderNodeView {
     pub tier: Option<Tier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<HeaderView>,
-    /// The sub-dag re-checked the way the node does on receipt: the leader directly, the other
-    /// certificates unless the leader's parents vouch for them.
+    /// The sub-dag re-checked the way the node does on receipt: every certificate directly, the
+    /// leader's parents included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_check: Option<SignatureCheck>,
 }
@@ -422,8 +422,7 @@ pub struct Hop {
     pub leader_round: u32,
     pub leader_epoch: u32,
     pub link: Link,
-    /// The hop's sub-dag re-checked like `header` does (leader directly, the rest unless vouched
-    /// for by the leader's parents).
+    /// The hop's sub-dag re-checked like `header` does (every certificate directly).
     pub verify: SignatureCheck,
 }
 
