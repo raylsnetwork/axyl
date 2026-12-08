@@ -23,12 +23,12 @@ use rayls_infrastructure_config::ConsensusConfig;
 use rayls_infrastructure_storage::ProposerStore;
 use rayls_infrastructure_types::{
     AuthorityIdentifier, Certificate, Committee, Database, Header, Noticer, Round, TaskManager,
-    TaskSpawner, TimestampMillis,
+    TaskSpawner,
 };
 use std::collections::{BTreeMap, VecDeque};
 use tokio::{
     sync::oneshot,
-    time::{Duration, Interval},
+    time::{Duration, Instant, Interval},
 };
 use tracing::info;
 
@@ -96,8 +96,11 @@ pub(crate) struct Proposer<DB: ProposerStore> {
     proposer_store: DB,
     /// The current round of the dag.
     round: Round,
-    /// Last time the round has been updated
-    last_round_timestamp: Option<TimestampMillis>,
+    /// When the last header was proposed. Monotonic, so a wall-clock step
+    /// cannot affect it; only feeds the proposal latency metric. It does not
+    /// advance while the host is suspended, so the first sample after a wake
+    /// undercounts.
+    last_proposal_at: Option<Instant>,
     /// Holds the certificates' ids waiting to be included in the next header.
     last_parents: Vec<Certificate>,
     /// Holds the certificate of the last leader (if any).
@@ -157,7 +160,7 @@ impl<DB: Database> Proposer<DB> {
             consensus_bus,
             proposer_store: config.node_storage().clone(),
             round: initial_round,
-            last_round_timestamp: None,
+            last_proposal_at: None,
             last_parents: initial_parents,
             last_leader: None,
             digests: VecDeque::with_capacity(2 * config.parameters().max_header_num_of_batches),
