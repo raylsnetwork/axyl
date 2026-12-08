@@ -46,16 +46,33 @@ const GOSSIP_DUPLICATE_CACHE_TIME: Duration = Duration::from_secs(15 * 60);
 /// sends a peer on a shared host below the gossip and publish thresholds). Penalties and bans
 /// stay with the peer manager.
 ///
-/// The cost is the score's per-message delivery record, kept for 2 minutes (~400 B per
-/// message), and a per-peer entry kept for `retain_score` after the peer disconnects.
+/// Every field is spelled out, without `..Default::default()`: a gossipsub release that adds a
+/// score term with a non-zero default weight must fail to compile here rather than move scores
+/// off 0. A score that carries no information is not kept after the peer disconnects
+/// (`retain_score` 0), so the cost is the score's per-message delivery record, kept for 2 minutes
+/// (~400 B per message).
 fn neutral_peer_score() -> (gossipsub::PeerScoreParams, gossipsub::PeerScoreThresholds) {
     let params = gossipsub::PeerScoreParams {
+        // no per-topic scores (P1-P4)
         topics: HashMap::new(),
+        topic_score_cap: 0.0,
+        // P5: application score
         app_specific_weight: 0.0,
+        // P6: peers sharing an IP
         ip_colocation_factor_weight: 0.0,
+        ip_colocation_factor_threshold: 10.0,
+        ip_colocation_factor_whitelist: HashSet::new(),
+        // P7: broken promises and GRAFTs during backoff
         behaviour_penalty_weight: 0.0,
+        behaviour_penalty_threshold: 0.0,
+        behaviour_penalty_decay: 0.2,
+        // messages dropped from a slow peer's send queue
         slow_peer_weight: 0.0,
-        ..Default::default()
+        slow_peer_threshold: 0.0,
+        slow_peer_decay: 0.2,
+        decay_interval: Duration::from_secs(1),
+        decay_to_zero: 0.1,
+        retain_score: Duration::ZERO,
     };
     let thresholds = gossipsub::PeerScoreThresholds {
         gossip_threshold: -1.0,
