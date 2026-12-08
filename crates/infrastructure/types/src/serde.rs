@@ -63,15 +63,15 @@ pub const MAX_SIGNER_BITMAP_BLOCKS: u32 = 1;
 
 /// Most signers a certificate signer bitmap may hold.
 ///
-/// [`MAX_SIGNER_BITMAP_BLOCKS`] bounds the *span* of a signer bitmap, but one run container still
-/// names all 65,536 values of the first block for about 17 wire bytes, and the normalize-on-decode
-/// rebuild walks every value - so the block bound alone leaves a full rebuild within reach of a
-/// few wire bytes per certificate (the issue #256 residual). Real committees are far below any
-/// generous count (the deployed network runs on the order of ten validators), so the cardinality
-/// is capped here too: a passing bitmap rebuilds to at most `MAX_SIGNER_COUNT` values (a 2 KiB
-/// array container), while an over-cap bitmap is parsed compactly into at most one raw store (the
-/// span is already bounded to one block), its count is read without walking, and it is refused
-/// before the rebuild.
+/// [`MAX_SIGNER_BITMAP_BLOCKS`] bounds the *span* of a signer bitmap, but one container still
+/// names all 65,536 values of the first block, and the normalize-on-decode rebuild walks every
+/// value (the issue #256 residual). As a run container that took about 17 wire bytes; the run
+/// format is now refused on its own (issue #456), and an 8 KiB bitmap container remains. Real
+/// committees are far below any generous count (the deployed network runs on the order of ten
+/// validators), so the cardinality is capped here too: a passing bitmap rebuilds to at most
+/// `MAX_SIGNER_COUNT` values (a 2 KiB array container), while an over-cap bitmap is parsed
+/// compactly into at most one raw store (the span is already bounded to one block), its count is
+/// read without walking, and it is refused before the rebuild.
 ///
 /// Wire-policy constant: raising it is a coordinated committee-size decision, not a bug fix.
 pub const MAX_SIGNER_COUNT: u32 = 1024;
@@ -178,7 +178,9 @@ fn is_run_cookie(bytes: &[u8]) -> bool {
 /// standard.
 ///
 /// Decode applies the signer-bitmap rules: at most [`MAX_SIGNER_BITMAP_BLOCKS`] container(s), at
-/// key 0, holding at most [`MAX_SIGNER_COUNT`] signers (issue #256). Its users are the signer
+/// key 0, holding at most [`MAX_SIGNER_COUNT`] signers (issue #256), in the no-run format only
+/// (issue #456). The no-run rule holds on encode too: encoding fails rather than write the run
+/// cookie, so this node never produces a bitmap it would refuse. Its users are the signer
 /// bitmaps of `Certificate`, `EpochCertificate` and `CertifiedTip`; it is not a general roaring
 /// serde, and a bitmap that legitimately spans more blocks or signers (e.g. rounds) must not use
 /// it.

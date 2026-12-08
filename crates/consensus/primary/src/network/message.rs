@@ -204,19 +204,26 @@ pub enum PrimaryRequest {
 
 /// Most parent certificates a decoded vote request may carry.
 ///
-/// A vote's parents are at most one certificate per committee member, and a committee larger
-/// than [`MAX_SIGNER_COUNT`] cannot sign a certificate, so no honest request carries more.
+/// A vote's parents are at most one certificate per committee member, and
+/// [`MAX_SIGNER_COUNT`] is the committee-size policy bound, so no honest request carries more.
 /// The handler still checks the exact committee size. This bound runs while the request is
 /// decoded, before the sender is known, so a crafted list is refused before it is allocated in
 /// full (issue #456).
 pub(crate) const MAX_VOTE_PARENTS: usize = MAX_SIGNER_COUNT as usize;
 
+/// Most parents [`deserialize_vote_parents`] allocates for before it has read them.
+///
+/// Covers an honest vote of a committee up to this size without regrowth; a larger one grows
+/// the list as its certificates arrive.
+const VOTE_PARENTS_PREALLOC: usize = 32;
+
 /// Decode [`PrimaryRequest::Vote`] parents, refusing a list longer than [`MAX_VOTE_PARENTS`].
 ///
 /// The wire format is a plain list. A declared length over the bound is refused before any
-/// certificate is decoded. The declared length is otherwise not trusted: it only sizes the
-/// allocation, and a list that holds more than it declared is refused at the first certificate
-/// past the bound.
+/// certificate is decoded. The declared length is otherwise not trusted: the up-front
+/// allocation is capped at [`VOTE_PARENTS_PREALLOC`], so a request of a few bytes cannot
+/// reserve the full bound, and a list that holds more than it declared is refused at the first
+/// certificate past the bound.
 fn deserialize_vote_parents<'de, D>(deserializer: D) -> Result<Vec<Certificate>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -243,7 +250,7 @@ where
             if declared > MAX_VOTE_PARENTS {
                 return Err(too_many());
             }
-            let mut parents = Vec::with_capacity(declared);
+            let mut parents = Vec::with_capacity(declared.min(VOTE_PARENTS_PREALLOC));
             while let Some(parent) = seq.next_element()? {
                 if parents.len() == MAX_VOTE_PARENTS {
                     return Err(too_many());
