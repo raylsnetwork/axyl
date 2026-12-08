@@ -29,6 +29,44 @@ use std::{
 /// far above the 60 s default.
 const GOSSIP_DUPLICATE_CACHE_TIME: Duration = Duration::from_secs(15 * 60);
 
+/// Gossipsub peer scoring that keeps every peer's score at exactly 0.
+///
+/// Scoring is enabled only for its heartbeat bookkeeping. When a peer advertises a message id
+/// (IHAVE) that this node has not seen, gossipsub asks for it (IWANT) and records a promise that
+/// the peer will deliver it within `iwant_followup_time`. The only code that removes a promise
+/// whose message never arrives is the broken-promise check on each heartbeat, and gossipsub runs
+/// it only while scoring is active. Without scoring, a peer that keeps advertising fresh ids it
+/// never sends grows the promise map without bound (up to `max_ihave_length` ids per peer per
+/// heartbeat), and the entries outlive its connection.
+///
+/// Every weight is 0 and no topic is scored, so the score stays 0 whatever a peer does. With
+/// scoring disabled, gossipsub reads every peer's score as 0, so at 0 the mesh, IHAVE/IWANT,
+/// publish and graylist decisions are the ones made without scoring. The thresholds are set so
+/// that none of them triggers at 0: the library defaults are not neutral (IP colocation alone
+/// sends a peer on a shared host below the gossip and publish thresholds). Penalties and bans
+/// stay with the peer manager.
+///
+/// The cost is the score's per-message delivery record, kept for 2 minutes (~400 B per
+/// message), and a per-peer entry kept for `retain_score` after the peer disconnects.
+fn neutral_peer_score() -> (gossipsub::PeerScoreParams, gossipsub::PeerScoreThresholds) {
+    let params = gossipsub::PeerScoreParams {
+        topics: HashMap::new(),
+        app_specific_weight: 0.0,
+        ip_colocation_factor_weight: 0.0,
+        behaviour_penalty_weight: 0.0,
+        slow_peer_weight: 0.0,
+        ..Default::default()
+    };
+    let thresholds = gossipsub::PeerScoreThresholds {
+        gossip_threshold: -1.0,
+        publish_threshold: -1e12,
+        graylist_threshold: -1e12,
+        accept_px_threshold: 0.0,
+        opportunistic_graft_threshold: 0.0,
+    };
+    (params, thresholds)
+}
+
 impl<Req, Res, DB, Events> ConsensusNetwork<Req, Res, DB, Events>
 where
     Req: RLMessage,
@@ -135,11 +173,16 @@ where
             // one peer, bounded by `max_peers`, and nothing else in the node keys on it.
             .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
             .build()?;
-        let gossipsub = gossipsub::Behaviour::new(
+        let mut gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub_config,
         )
         .map_err(NetworkError::GossipBehavior)?;
+        // Expires IWANT promises that are never answered; scores stay 0 (see the helper).
+        let (score_params, score_thresholds) = neutral_peer_score();
+        gossipsub
+            .with_peer_score(score_params, score_thresholds)
+            .map_err(NetworkError::EnablePeerScoreBehavior)?;
 
         let rayls_codec =
             RLCodec::<Req, Res>::new(network_config.libp2p_config().max_rpc_message_size);
