@@ -22,6 +22,20 @@ type BatchValidationResult<T> = Result<T, BatchValidationError>;
 /// than it saves.
 const PARALLEL_PARSE_THRESHOLD: usize = 100;
 
+/// Threads for the forwarded-submit recovery pool. Small so a submit flood cannot starve consensus.
+const FORWARDED_RECOVERY_THREADS: usize = 2;
+
+/// Forwarded-submit signer recovery runs on its own small pool, not the global rayon pool that
+/// batch validation and block execution use, so a submit flood cannot queue behind or starve them.
+static FORWARDED_RECOVERY_POOL: std::sync::LazyLock<rayon::ThreadPool> =
+    std::sync::LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(FORWARDED_RECOVERY_THREADS)
+            .thread_name(|i| format!("submit-recover-{i}"))
+            .build()
+            .expect("forwarded-recovery pool builds")
+    });
+
 /// Recover signers for forwarded transactions, in parallel once the batch is large enough.
 ///
 /// Invalid encodings are dropped; the pool validates the rest and reports any that are stale.
@@ -29,7 +43,10 @@ fn recover_forwarded_txns<T: AsRef<[u8]> + Sync>(txs_bytes: &[T]) -> Vec<EthPool
     if txs_bytes.len() < PARALLEL_PARSE_THRESHOLD {
         txs_bytes.iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
     } else {
-        txs_bytes.par_iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
+        // Off the global rayon pool: run the fan-out on the dedicated forwarded-recovery pool.
+        FORWARDED_RECOVERY_POOL.install(|| {
+            txs_bytes.par_iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
+        })
     }
 }
 
@@ -1301,5 +1318,65 @@ mod tests {
         let stale = validator.submit_forwarded_txns(payloads).await;
 
         assert_eq!(stale, vec![*stale_tx.hash()], "only the nonce-too-low tx is reported stale");
+    }
+
+    /// Fails on main.
+    /// Signer recovery of directly forwarded transactions runs on the global rayon pool, which
+    /// batch validation also uses, so a peer's forged submits queue ahead of consensus work. With
+    /// every global rayon worker busy, recovery of a forwarded submit must still finish.
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forwarded_txn_recovery_does_not_queue_on_the_global_rayon_pool() {
+        // Legacy, every field empty, v=27, r=1, s=1: no key needed, and recovery succeeds.
+        let forged =
+            Bytes::from_static(&[0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x01, 0x01]);
+        assert!(bytes_to_txn(&forged).is_ok(), "the forged entry recovers a signer");
+
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let reth_env =
+            RethEnv::new_for_temp_chain(chain, tmp_dir.path(), &task_manager, None).await.unwrap();
+        let tx_pool = reth_env.init_txn_pool().unwrap();
+        let validator = BatchValidator::new(
+            reth_env,
+            Some(tx_pool),
+            0,
+            BaseFeeContainer::default(),
+            0,
+            ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+        );
+
+        // Hold every global rayon worker until `release` is dropped.
+        let workers = rayon::current_num_threads();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mut release = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            release.push(release_tx);
+            let started = started_tx.clone();
+            rayon::spawn(move || {
+                let _ = started.send(());
+                let _ = release_rx.recv();
+            });
+        }
+        for _ in 0..workers {
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("every global rayon worker is held");
+        }
+
+        let entries = vec![forged; PARALLEL_PARSE_THRESHOLD * 10];
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            validator.submit_forwarded_txns(entries),
+        )
+        .await;
+        drop(release);
+
+        assert!(
+            finished.is_ok(),
+            "recovery of a forwarded submit waited on the busy global rayon pool"
+        );
     }
 }
