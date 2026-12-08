@@ -52,9 +52,6 @@ pub type Round = u32;
 /// The epoch UNIX timestamp in seconds.
 pub type TimestampSec = u64;
 
-/// The epoch UNIX timestamp in milliseconds.
-pub type TimestampMillis = u64;
-
 /// Timestamp trait for calculating the amount of time that elapsed between
 /// timestamp and "now".
 pub trait Timestamp {
@@ -75,13 +72,6 @@ impl Timestamp for TimestampSec {
 pub fn now() -> TimestampSec {
     match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
         Ok(n) => n.as_secs() as TimestampSec,
-        Err(_) => panic!("SystemTime before UNIX EPOCH!"),
-    }
-}
-
-pub fn now_in_millis() -> TimestampMillis {
-    match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(n) => n.as_millis() as TimestampMillis,
         Err(_) => panic!("SystemTime before UNIX EPOCH!"),
     }
 }
