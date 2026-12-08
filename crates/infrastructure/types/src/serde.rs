@@ -197,8 +197,9 @@ impl SerializeAs<RoaringBitmap> for SignerBitmapSerde {
             .serialize_into(&mut bytes)
             .map_err(|e| S::Error::custom(format!("roaring bitmap serialization failed: {e:?}")))?;
         // Decode refuses the run cookie (issue #456), so never write it. `roaring` 0.10 cannot
-        // store runs, but a later version that does (0.11 after `optimize()`) would otherwise
-        // produce certificates every node refuses, this one included when it reads them back.
+        // store runs, but a later version that does (0.11 already from `insert_range` of more than
+        // two values, or after `optimize()`) would otherwise produce certificates every node
+        // refuses, this one included when it reads them back.
         if is_run_cookie(&bytes) {
             return Err(S::Error::custom(
                 "roaring wrote run containers for a signer bitmap, which decode refuses",
@@ -275,13 +276,12 @@ mod tests {
     };
     use crate::{Certificate, CertifiedTip, EpochCertificate};
 
-    /// Regression for issue #55. This byte sequence — found by the
-    /// `bcs_roundtrip` fuzz target — decodes into a `Certificate` whose
-    /// `signed_authorities` roaring bitmap contains an empty container (via
-    /// roaring's checked deserializer accepting a run-container with zero runs).
-    /// Before the normalize-on-deserialize fix in `SignerBitmapSerde`,
-    /// re-encoding this certificate panicked with "attempt to subtract with
-    /// overflow" in roaring's serializer.
+    /// Regression input for issue #55, found by the `bcs_roundtrip` fuzz target: a
+    /// `Certificate` whose `signed_authorities` is a run container with zero runs, which
+    /// roaring's checked deserializer turns into an empty container. Before the
+    /// normalize-on-deserialize fix, re-encoding it panicked with "attempt to subtract with
+    /// overflow" in roaring's serializer. Since issue #456 the run cookie is refused at the
+    /// header, so it is kept as a refusal regression.
     const ROARING_EMPTY_CONTAINER_CRASH: &[u8] =
         include_bytes!("testdata/roaring_empty_container_crash.bin");
 
@@ -296,9 +296,9 @@ mod tests {
         );
     }
 
-    /// Issue #55 for bitmaps that still accept the run cookie (skip rounds): roaring accepts a
-    /// run container with zero runs, and the normalize-on-decode rebuild drops the empty
-    /// container, so re-encoding does not panic.
+    /// Issue #55 for bitmaps that still accept the run cookie (skip rounds, which decode through
+    /// `deserialize_normalized_bounded`): roaring accepts a run container with zero runs, and
+    /// the normalize-on-decode rebuild drops the empty container, so re-encoding does not panic.
     #[test]
     fn normalized_zero_run_container_reencodes_without_panic() {
         let mut bytes = Vec::new();
@@ -306,7 +306,9 @@ mod tests {
         bytes.extend_from_slice(&12347_u32.to_le_bytes());
         bytes.push(1);
         bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-        let bitmap = super::deserialize_normalized(&bytes).expect("roaring accepts zero runs");
+        let bitmap = super::deserialize_normalized_bounded(&bytes, u64::MAX)
+            .expect("roaring accepts zero runs")
+            .expect("an empty bitmap is within any bound");
         let mut encoded = Vec::new();
         bitmap.serialize_into(&mut encoded).expect("re-encode must not panic");
         assert!(bitmap.is_empty());
