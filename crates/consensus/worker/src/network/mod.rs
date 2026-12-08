@@ -27,6 +27,8 @@ use tracing::{debug, trace, warn};
 pub(crate) mod error;
 pub(crate) mod handler;
 pub(crate) mod message;
+#[cfg(test)]
+mod submit_txns_tests;
 
 /// Request type of the worker network.
 pub(crate) type Req = WorkerRequest;
@@ -46,6 +48,11 @@ const MAX_CONCURRENT_BATCH_REQUESTS: usize = 32;
 /// unbounded burst would starve consensus; excess submits are shed back to the sender, which
 /// retries the next validator.
 const MAX_CONCURRENT_SUBMIT_TXNS: usize = 16;
+
+/// Most transactions an honest forwarder puts in one submit (mirrors the orchestrator's private
+/// `MAX_TXNS_PER_MESSAGE` in `engine/txn_forwarder.rs`); a larger submit is refused before
+/// recovery.
+const MAX_SUBMIT_TXNS_ENTRIES: usize = 2_000;
 
 /// Encoded size of a [`WorkerRequest::SubmitTxns`] carrying nothing: the envelope every direct
 /// submit pays on top of its transaction bytes.
@@ -459,8 +466,19 @@ where
         &self,
         transactions: Vec<Bytes>,
         channel: ResponseChannel<WorkerResponse>,
-        cancel: oneshot::Receiver<()>,
+        mut cancel: oneshot::Receiver<()>,
     ) {
+        // Refuse a submit larger than any honest forwarder sends, before it contends for a permit
+        // or reaches signer recovery: one oversized request would otherwise cost seconds of CPU.
+        if transactions.len() > MAX_SUBMIT_TXNS_ENTRIES {
+            let network_handle = self.network_handle.clone();
+            self.network_handle.get_task_spawner().spawn_task("submit-txns-shed", async move {
+                let response = WorkerResponse::Error(WorkerRPCError("submit too large".into()));
+                let _ = network_handle.handle.send_response(response, channel).await;
+            });
+            return;
+        }
+
         // Shed the submit when the inbound fan-out is at capacity: replying with the existing error
         // variant (no wire change) makes the sender retry the next live validator immediately
         // instead of queueing behind a rayon backlog that would also delay consensus validation.
@@ -476,15 +494,15 @@ where
         let request_handler = self.request_handler.clone();
         let network_handle = self.network_handle.clone();
         self.network_handle.get_task_spawner().spawn_task("process-submit-txns", async move {
-            // hold the permit across the rayon fan-out so the cap bounds concurrent CPU work
+            // Hold the permit across recovery and pool admission, not just until the request is
+            // cancelled: that work runs on blocking threads cancellation cannot abort, so freeing
+            // the permit early would let abandoned-but-running recoveries exceed the cap.
             let _permit = permit;
-            tokio::select! {
-                stale = request_handler.submit_forwarded_txns(transactions) => {
-                    let response = WorkerResponse::SubmitTxns { stale };
-                    let _ = network_handle.handle.send_response(response, channel).await;
-                }
-                // cancel notification from the network layer
-                _ = cancel => (),
+            let stale = request_handler.submit_forwarded_txns(transactions).await;
+            // Skip the reply only if the sender already gave up (request timeout or closed peer).
+            if !matches!(cancel.try_recv(), Ok(())) {
+                let response = WorkerResponse::SubmitTxns { stale };
+                let _ = network_handle.handle.send_response(response, channel).await;
             }
         });
     }
