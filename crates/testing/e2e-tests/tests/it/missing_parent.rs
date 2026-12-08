@@ -222,13 +222,21 @@ async fn one_loss(net: &Net) -> eyre::Result<(Duration, usize, usize)> {
     let mut last_change = Instant::now();
     let mut longest = Duration::ZERO;
     let deadline = Instant::now() + Duration::from_secs(180);
+    let mut poll_error: Option<eyre::Report> = None;
     while last < start + HEADERS {
         eyre::ensure!(
             Instant::now() < deadline,
-            "chain stuck at header {last} (from {start}) after the loss"
+            "chain stuck at header {last} (from {start}) after the loss, poll error: {poll_error:?}"
         );
         sleep(Duration::from_millis(200)).await;
-        let Ok(now) = header_number(reference).await else { continue };
+        let now = match header_number(reference).await {
+            Ok(now) => now,
+            Err(e) => {
+                poll_error = Some(e);
+                continue;
+            }
+        };
+        poll_error = None;
         longest = longest.max(last_change.elapsed());
         if now > last {
             last = now;
