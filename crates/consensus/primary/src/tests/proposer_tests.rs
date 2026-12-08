@@ -605,9 +605,8 @@ struct LostParentRun {
 }
 
 /// The node proposes round 1 on the genesis parents and waits `wait` with nothing missing, then
-/// for the next probe if `after_probe`. With `early`, authority 1's certificate arrives by gossip
-/// before the wait, so the store already holds part of round 1 while the node waits. Until round 1
-/// forms, peers answer certificate requests as `waiting` says.
+/// for the next probe if `after_probe`. Until round 1 forms, peers answer certificate requests as
+/// `waiting` says.
 ///
 /// Then round 1 forms: authorities 1 and 3 arrive by gossip, the certificate from authority 2 is
 /// lost, and nobody proposes a round-2 header that would bring it along as a vote parent. From then
@@ -616,7 +615,6 @@ struct LostParentRun {
 async fn lost_parent_after_wait(
     wait: Duration,
     after_probe: bool,
-    early: bool,
     waiting: WaitingAnswers,
 ) -> LostParentRun {
     use crate::{
@@ -720,11 +718,7 @@ async fn lost_parent_after_wait(
 
     // round 1 is proposed on the genesis parents, then waits for round 1 to form
     assert_eq!(rx_headers.recv().await.unwrap().round(), 1);
-    let mut gossiped = vec![round_1[1].clone(), round_1[3].clone()];
-    if early {
-        let first = gossiped.remove(0);
-        synchronizer.process_peer_certificate(first).await.expect("early certificate");
-    }
+    let gossiped = vec![round_1[1].clone(), round_1[3].clone()];
     tokio::time::sleep(wait).await;
     if after_probe {
         // right after a probe that found nothing, the next one is furthest away
@@ -761,89 +755,81 @@ async fn lost_parent_after_wait(
     }
 }
 
-/// A parent certificate lost from gossip is fetched while the proposer waits for it, within a
-/// few max header delays, not only by the certificate fetcher's idle probe once a minute.
+/// The fetcher's idle probe interval for a synced active node.
+const IDLE_PROBE: Duration = Duration::from_secs(60);
+
+/// A parent certificate lost from gossip is fetched at the proposer's first kick, not only by the
+/// certificate fetcher's idle probe once a minute.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn parent_lost_from_gossip_is_fetched_within_a_few_max_header_delays() {
+async fn parent_lost_from_gossip_is_fetched_at_the_first_kick() {
+    use super::run_loop::MISSING_PARENTS_KICKS;
+
     // long enough for the boot probe's requests to be answered with nothing
-    let run =
-        lost_parent_after_wait(Duration::from_secs(1), false, false, WaitingAnswers::Empty).await;
+    let run = lost_parent_after_wait(Duration::from_secs(1), false, WaitingAnswers::Empty).await;
     let LostParentRun { waited, first_fetch, max_header_delay, .. } = run;
+    let bound = MISSING_PARENTS_KICKS[0] + max_header_delay;
     assert!(
-        waited <= max_header_delay * 3,
+        waited <= bound,
         "round 2 proposed {waited:?} after round 1 formed (first fetch of the lost certificate \
-         after {first_fetch:?}); max header delay {max_header_delay:?}"
+         after {first_fetch:?}); expected within {bound:?}"
     );
 }
 
 /// Five minutes with nothing missing and peers answering as `waiting` says, then the loss right
-/// after a probe: kicks slow down to the idle probe's pace, and the lost certificate is still
-/// fetched within a few max header delays.
-async fn kicks_slow_down(waiting: WaitingAnswers) {
+/// after a probe: the proposer's kicks are spent, so only the idle probe asks peers, and the lost
+/// certificate is fetched by it, as without the kicks.
+async fn kicks_stop_after_the_schedule(waiting: WaitingAnswers) {
+    use super::run_loop::MISSING_PARENTS_KICKS;
     const WAIT: Duration = Duration::from_secs(300);
 
-    let run = lost_parent_after_wait(WAIT, true, false, waiting).await;
+    let run = lost_parent_after_wait(WAIT, true, waiting).await;
     let LostParentRun { waited, first_fetch, requests_while_waiting, peers, max_header_delay } =
         run;
-    // probes 10, 20 and 40 s apart, then once a minute, plus the boot probe
-    let probes = 4 + WAIT.as_secs() as usize / 60;
+    // the boot probe, the kicks, then once a minute
+    let probes = 1 + MISSING_PARENTS_KICKS.len() + (WAIT.as_secs() / IDLE_PROBE.as_secs()) as usize;
     assert!(
         requests_while_waiting <= peers * probes,
         "{waiting:?}: {requests_while_waiting} certificate requests to {peers} peers in {WAIT:?}"
     );
+    let bound = IDLE_PROBE + max_header_delay;
     assert!(
-        waited <= max_header_delay * 3,
+        waited <= bound,
         "{waiting:?}: round 2 proposed {waited:?} after round 1 formed (first fetch of the lost \
-         certificate after {first_fetch:?}); max header delay {max_header_delay:?}"
+         certificate after {first_fetch:?}); expected within {bound:?}"
     );
 }
 
-/// While a round waits with nothing missing, kicks slow down to the idle probe's pace.
+/// While a round waits with nothing missing, the kicks stop after the schedule.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn kicks_slow_down_while_nothing_is_missing() {
-    kicks_slow_down(WaitingAnswers::Empty).await;
+async fn kicks_stop_while_nothing_is_missing() {
+    kicks_stop_after_the_schedule(WaitingAnswers::Empty).await;
 }
 
-/// Kicks slow down the same way while one peer is busy and the others have nothing to send.
+/// The kicks stop the same way while one peer is busy and the others have nothing to send.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn kicks_slow_down_while_one_peer_is_busy() {
-    kicks_slow_down(WaitingAnswers::OneBusy).await;
+async fn kicks_stop_while_one_peer_is_busy() {
+    kicks_stop_after_the_schedule(WaitingAnswers::OneBusy).await;
 }
 
-/// Kicks slow down the same way while one peer sends a malformed answer.
+/// The kicks stop the same way while one peer sends a malformed answer.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn kicks_slow_down_while_one_peer_sends_a_malformed_answer() {
-    kicks_slow_down(WaitingAnswers::OneMalformed).await;
+async fn kicks_stop_while_one_peer_sends_a_malformed_answer() {
+    kicks_stop_after_the_schedule(WaitingAnswers::OneMalformed).await;
 }
 
-/// Kicks slow down the same way while every peer is busy.
+/// The kicks stop the same way while every peer is busy.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn kicks_slow_down_while_every_peer_is_busy() {
-    kicks_slow_down(WaitingAnswers::AllBusy).await;
+async fn kicks_stop_while_every_peer_is_busy() {
+    kicks_stop_after_the_schedule(WaitingAnswers::AllBusy).await;
 }
 
-/// A certificate lost at a round the node already partly stores, after a long wait there with
-/// nothing missing, is still fetched within a few max header delays.
+/// A proposer without parents kicks the certificate fetcher at 5, 10 and 20 s, then stops, however
+/// many max header delays pass.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn parent_lost_at_a_partly_stored_round_is_fetched_within_a_few_max_header_delays() {
-    let run =
-        lost_parent_after_wait(Duration::from_secs(300), true, true, WaitingAnswers::Empty).await;
-    let LostParentRun { waited, first_fetch, max_header_delay, .. } = run;
-    assert!(
-        waited <= max_header_delay * 3,
-        "round 2 proposed {waited:?} after round 1 formed (first fetch of the lost certificate \
-         after {first_fetch:?}); max header delay {max_header_delay:?}"
-    );
-}
-
-/// A proposer waiting for parents with no header of its own to re-propose kicks the certificate
-/// fetcher once per max header delay, not on every wakeup.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn proposer_without_a_header_kicks_once_per_max_header_delay() {
+async fn proposer_without_parents_kicks_on_schedule_then_stops() {
+    use super::run_loop::MISSING_PARENTS_KICKS;
     use crate::certificate_fetcher::CertificateFetcherCommand;
     use assert_matches::assert_matches;
-
-    const DELAYS: usize = 6;
 
     let fixture = CommitteeFixture::builder(MemDatabase::default).build();
     let committee = fixture.committee();
@@ -862,14 +848,16 @@ async fn proposer_without_a_header_kicks_once_per_max_header_delay() {
         LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
         task_manager.get_spawner(),
     );
+    let start = tokio::time::Instant::now();
     proposer.spawn(&task_manager);
     cb.execution_replay_complete().send_replace(true);
 
-    tokio::time::sleep(config.parameters().max_header_delay * DELAYS as u32).await;
-    let mut count = 0;
-    while let Ok(command) = kicks.try_recv() {
+    for at in MISSING_PARENTS_KICKS {
+        let command = kicks.recv().await.expect("kick");
         assert_matches!(command, CertificateFetcherCommand::Kick);
-        count += 1;
+        let late = start.elapsed().checked_sub(at).expect("kick before its time");
+        assert!(late <= Duration::from_millis(10), "kick due at {at:?} came {late:?} late");
     }
-    assert!((DELAYS..=DELAYS + 1).contains(&count), "{count} kicks in {DELAYS} max header delays");
+    let more = tokio::time::timeout(IDLE_PROBE * 5, kicks.recv()).await;
+    assert!(more.is_err(), "a kick after the schedule: {more:?}");
 }
