@@ -1083,7 +1083,28 @@ impl PeerManager {
         self.add_known_peer_inner(bls_key, info, false);
     }
 
-    fn add_known_peer_inner(&mut self, bls_key: BlsPublicKey, info: NetworkInfo, bind: bool) {
+    fn add_known_peer_inner(&mut self, bls_key: BlsPublicKey, mut info: NetworkInfo, bind: bool) {
+        // LayerZero patch: an unspecified address (0.0.0.0 / ::) is never dialable, but a signed
+        // record carrying only that would otherwise outrank the configured bootstrap address
+        // (timestamp 0) and leave the peer undialable. Drop such addresses, keep the ones already
+        // known for the same network key, and let a configured entry fill an entry left with none.
+        info.multiaddrs.retain(|addr| {
+            !addr.iter().any(|p| match p {
+                Protocol::Ip4(ip) => ip.is_unspecified(),
+                Protocol::Ip6(ip) => ip.is_unspecified(),
+                _ => false,
+            })
+        });
+        if let Some(known) = self.known_peers.get(&bls_key) {
+            if known.pubkey == info.pubkey {
+                if info.multiaddrs.is_empty() {
+                    info.multiaddrs = known.multiaddrs.clone();
+                } else if known.multiaddrs.is_empty() && known.timestamp > info.timestamp {
+                    // keep the newer timestamp so the never-roll-back check below lets it through
+                    info.timestamp = known.timestamp;
+                }
+            }
+        }
         let peer_id: PeerId = info.pubkey.clone().into();
         trace!(
             target: "peer-manager",
