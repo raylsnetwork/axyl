@@ -22,7 +22,9 @@ type BatchValidationResult<T> = Result<T, BatchValidationError>;
 /// than it saves.
 const PARALLEL_PARSE_THRESHOLD: usize = 100;
 
-/// Threads for the forwarded-submit recovery pool. Small so a submit flood cannot starve consensus.
+/// Threads for the forwarded-submit recovery pool: the cores the global rayon pool leaves free (it
+/// is sized `available_parallelism() - 2`), so a submit flood cannot starve consensus. This caps
+/// forwarded recovery near 50k tx/s per validator, above where serial block execution binds first.
 const FORWARDED_RECOVERY_THREADS: usize = 2;
 
 /// Forwarded-submit signer recovery runs on its own small pool, not the global rayon pool that
@@ -40,14 +42,14 @@ static FORWARDED_RECOVERY_POOL: std::sync::LazyLock<rayon::ThreadPool> =
 ///
 /// Invalid encodings are dropped; the pool validates the rest and reports any that are stale.
 fn recover_forwarded_txns<T: AsRef<[u8]> + Sync>(txs_bytes: &[T]) -> Vec<EthPooledTransaction> {
-    if txs_bytes.len() < PARALLEL_PARSE_THRESHOLD {
-        txs_bytes.iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
-    } else {
-        // Off the global rayon pool: run the fan-out on the dedicated forwarded-recovery pool.
-        FORWARDED_RECOVERY_POOL.install(|| {
+    // On the dedicated pool for every size, so the thread bound holds for small submits too.
+    FORWARDED_RECOVERY_POOL.install(|| {
+        if txs_bytes.len() < PARALLEL_PARSE_THRESHOLD {
+            txs_bytes.iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
+        } else {
             txs_bytes.par_iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
-        })
-    }
+        }
+    })
 }
 
 /// Validator for peer batches and the dispatch gate for inbound transactions.

@@ -6,6 +6,7 @@ mod network;
 mod worker;
 pub use network::{
     admission_classes, WorkerNetwork, WorkerNetworkHandle, WorkerRequest, WorkerResponse,
+    MAX_SUBMIT_TXNS_ENTRIES,
 };
 pub mod quorum_waiter;
 
