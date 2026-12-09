@@ -3,9 +3,9 @@
 //! A peer that advertises a message id (IHAVE) gets an IWANT, and the node records a promise
 //! that the peer will deliver the message within `iwant_followup_time` (3 s). gossipsub skips
 //! the IWANT for any id that already has a promise, so once a promise has expired and been
-//! removed, a new IHAVE for the same id is answered with an IWANT again. Without the removal
-//! (peer scoring disabled, see `neutral_peer_score`), every unanswered id stays in memory for
-//! the node's lifetime and is never asked for again.
+//! removed, a new IHAVE for the same id is answered with an IWANT again. gossipsub removes an
+//! expired promise only while peer scoring is enabled (see `neutral_peer_score`); without it,
+//! every unanswered id stays in memory for the node's lifetime and is never asked for again.
 //!
 //! The test peer speaks raw `/meshsub/1.1.0`: a stock gossipsub behaviour only advertises
 //! messages it holds and answers every IWANT, so it cannot leave a promise unanswered.

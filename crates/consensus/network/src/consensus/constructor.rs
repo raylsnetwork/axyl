@@ -37,7 +37,9 @@ const GOSSIP_DUPLICATE_CACHE_TIME: Duration = Duration::from_secs(15 * 60);
 /// whose message never arrives is the broken-promise check on each heartbeat, and gossipsub runs
 /// it only while scoring is active. Without scoring, a peer that keeps advertising fresh ids it
 /// never sends grows the promise map without bound (up to `max_ihave_length` ids per peer per
-/// heartbeat), and the entries outlive its connection.
+/// heartbeat), and the entries outlive its connection. This holds up to libp2p-gossipsub 0.50.1;
+/// when upgrading, check whether gossipsub now expires promises without scoring, and if so drop
+/// this helper and the per-message delivery records it costs.
 ///
 /// Every weight is 0 and no topic is scored, so the score stays 0 whatever a peer does. With
 /// scoring disabled, gossipsub reads every peer's score as 0, so at 0 the mesh, IHAVE/IWANT,
