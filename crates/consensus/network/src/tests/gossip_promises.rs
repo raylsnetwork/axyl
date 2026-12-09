@@ -49,6 +49,7 @@ async fn test_unanswered_iwant_promise_expires() -> eyre::Result<()> {
     let fixture = CommitteeFixture::builder(MemDatabase::default).build();
     let config = fixture.authorities().next().expect("first authority").consensus_config();
     let task_manager = TaskManager::default();
+    let metrics = Arc::new(NetworkMetrics::default());
     let (tx, _events) = mpsc::channel(10);
     let network = ConsensusNetwork::<
         TestPrimaryRequest,
@@ -64,7 +65,7 @@ async fn test_unanswered_iwant_promise_expires() -> eyre::Result<()> {
         task_manager.get_spawner(),
         KadStoreType::Primary,
         config.primary_address(),
-        Arc::new(NetworkMetrics::default()),
+        metrics.clone(),
         Vec::new(),
     )?;
     let node = network.network_handle();
@@ -104,7 +105,48 @@ async fn test_unanswered_iwant_promise_expires() -> eyre::Result<()> {
         "asked again after {asked_again:?}, before the promise's follow-up time"
     );
 
+    // gossipsub's own score for the peer is exported, and a broken promise leaves it at 0. The
+    // gauge refreshes every 2 s in unit tests.
+    let score = loop {
+        if let Some(score) = gossip_score(&metrics, &peer.id) {
+            break score;
+        }
+        assert!(
+            promised.elapsed() < Duration::from_secs(30),
+            "no gossip_peer_scores series for the connected peer"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert!(score == 0.0, "gossipsub score {score} after a broken promise, must stay 0");
+
+    // once the peer is gone, its series is dropped
+    let gone = peer.id;
+    peer.close().await;
+    let left = Instant::now();
+    while gossip_score(&metrics, &gone).is_some() {
+        assert!(
+            left.elapsed() < Duration::from_secs(15),
+            "gossip_peer_scores keeps a series for a disconnected peer"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
     Ok(())
+}
+
+/// The exported `gossip_peer_scores` value for `peer` on the primary swarm, if any.
+fn gossip_score(metrics: &NetworkMetrics, peer: &PeerId) -> Option<f64> {
+    use prometheus::core::Collector as _;
+    let peer = peer.to_string();
+    metrics.gossip_peer_scores.collect().iter().flat_map(|family| family.get_metric()).find_map(
+        |metric| {
+            let label = |name: &str| {
+                metric.get_label().iter().find(|l| l.get_name() == name).map(|l| l.get_value())
+            };
+            (label("peer_id") == Some(peer.as_str()) && label("kad_type") == Some("primary"))
+                .then(|| metric.get_gauge().get_value())
+        },
+    )
 }
 
 // --- gossipsub RPC frames, hand-encoded (proto2, see libp2p-gossipsub rpc.proto) ---
@@ -316,15 +358,23 @@ impl NetworkBehaviour for RawBehaviour {
 
 /// A peer that writes gossipsub frames by hand and reports the ids the node asks it for.
 struct RawPeer {
+    /// This peer's id.
+    id: PeerId,
     /// The stream this peer opened: frames to the node.
     to_node: Stream,
     /// Ids from every IWANT the node sent.
     iwants: mpsc::UnboundedReceiver<Vec<Vec<u8>>>,
+    /// The task driving this peer's swarm.
+    swarm_task: tokio::task::JoinHandle<()>,
+    /// Asks the swarm task to disconnect and end.
+    close: oneshot::Sender<()>,
 }
 
 impl RawPeer {
     async fn connect(node: Multiaddr) -> Self {
-        let mut swarm = SwarmBuilder::with_existing_identity(Keypair::generate_ed25519())
+        let keypair = Keypair::generate_ed25519();
+        let id = keypair.public().to_peer_id();
+        let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_quic()
             .with_behaviour(|_| RawBehaviour::default())
@@ -334,11 +384,26 @@ impl RawPeer {
         swarm.dial(node).expect("dial node");
         let (to_node_tx, to_node) = oneshot::channel();
         let (iwant_tx, iwants) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
+        let (close, mut close_rx) = oneshot::channel();
+        let swarm_task = tokio::spawn(async move {
             let mut to_node_tx = Some(to_node_tx);
             loop {
-                let SwarmEvent::Behaviour((side, mut stream)) = swarm.select_next_some().await
-                else {
+                let event = tokio::select! {
+                    event = swarm.select_next_some() => event,
+                    _ = &mut close_rx => {
+                        // close the connection so the node sees it go now, not at the QUIC idle
+                        // timeout
+                        let peers: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                        for peer in peers {
+                            let _ = swarm.disconnect_peer_id(peer);
+                        }
+                        while swarm.connected_peers().next().is_some() {
+                            swarm.select_next_some().await;
+                        }
+                        return;
+                    }
+                };
+                let SwarmEvent::Behaviour((side, mut stream)) = event else {
                     continue;
                 };
                 match side {
@@ -365,7 +430,16 @@ impl RawPeer {
             .await
             .expect("meshsub stream to the node in time")
             .expect("swarm task alive");
-        Self { to_node, iwants }
+        Self { id, to_node, iwants, swarm_task, close }
+    }
+
+    /// Closes the connection to the node and ends the swarm task.
+    async fn close(self) {
+        let _ = self.close.send(());
+        tokio::time::timeout(Duration::from_secs(10), self.swarm_task)
+            .await
+            .expect("raw peer disconnects in time")
+            .expect("raw peer swarm task");
     }
 
     async fn send(&mut self, rpc: &[u8]) {
