@@ -54,7 +54,6 @@ receive consensus messages without owning the swarm loop.
 - `futures`
 - `serde`
 - `thiserror`
-- `async-trait`
 - `bcs`
 - `snap`
 - `rand`
