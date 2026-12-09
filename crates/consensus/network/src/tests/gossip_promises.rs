@@ -41,6 +41,8 @@ use tokio::sync::{mpsc, oneshot};
 
 const TOPIC: &str = "promise-test";
 const MESHSUB: StreamProtocol = StreamProtocol::new("/meshsub/1.1.0");
+/// The node's gossipsub `max_transmit_size`.
+const MAX_FRAME: u64 = 2 * 1024 * 1024;
 
 #[tokio::test]
 async fn test_unanswered_iwant_promise_expires() -> eyre::Result<()> {
@@ -396,6 +398,10 @@ async fn read_frame(stream: &mut Stream) -> Option<Vec<u8>> {
         if byte[0] < 0x80 {
             break;
         }
+    }
+    // a frame from the wire must not size an allocation past the node's 2 MiB transmit limit
+    if len > MAX_FRAME {
+        return None;
     }
     let mut frame = vec![0u8; len as usize];
     stream.read_exact(&mut frame).await.ok()?;
