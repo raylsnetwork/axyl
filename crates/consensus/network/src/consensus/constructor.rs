@@ -128,11 +128,12 @@ where
             // delays seen in those stalls. The cache holds message ids only (~200 B each with
             // the signed id scheme): at the ~20 messages/s mainnet sees across primary and
             // worker topics that is ~4 MB; a storm at 120/s would reach ~20 MB. The cache has
-            // no size cap (gossipsub 0.49 expires entries only on insert) and an id is cached
-            // before the topic-subscription check, so a connected peer can grow it at wire rate
-            // with validly signed messages on topics we never validate, now for 15 min instead
-            // of 60 s. Accepted: ~200 B per id means ~10 MB per minute of sustained spam from
-            // one peer, bounded by `max_peers`, and nothing else in the node keys on it.
+            // no size cap (gossipsub 0.49 and 0.50 expire entries only on insert) and an id is
+            // cached before the topic-subscription check, so a connected peer can grow
+            // it at wire rate with validly signed messages on topics we never validate,
+            // now for 15 min instead of 60 s. Accepted: ~200 B per id means ~10 MB per
+            // minute of sustained spam from one peer, bounded by `max_peers`, and
+            // nothing else in the node keys on it.
             .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
             .build()?;
         let gossipsub = gossipsub::Behaviour::new(
