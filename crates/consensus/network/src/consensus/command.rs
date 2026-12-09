@@ -495,8 +495,11 @@ async fn resolve_relay_circuits(
         match resolver.txt_lookup(name.clone()).await {
             Ok(txts) => {
                 let mut accepted = 0usize;
-                'records: for record in txts.iter() {
-                    for data in record.txt_data() {
+                'records: for record in txts.answers() {
+                    let hickory_resolver::proto::rr::RData::TXT(txt) = &record.data else {
+                        continue;
+                    };
+                    for data in txt.txt_data.iter() {
                         let Ok(s) = std::str::from_utf8(data) else { continue };
                         let Some(rest) = s.strip_prefix("dnsaddr=") else { continue };
                         let Ok(ma) = rest.parse::<Multiaddr>() else { continue };

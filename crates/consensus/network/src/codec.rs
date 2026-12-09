@@ -4,7 +4,6 @@ use crate::{
     admission::{AdmissionClass, RequestPermits},
     PeerExchangeMap,
 };
-use async_trait::async_trait;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::{request_response::Codec, StreamProtocol};
 use rayls_infrastructure_types::encode_into_buffer;
@@ -227,7 +226,6 @@ impl<Req, Res> RLCodec<Req, Res> {
     }
 }
 
-#[async_trait]
 impl<Req, Res> Codec for RLCodec<Req, Res>
 where
     Req: RLMessage,

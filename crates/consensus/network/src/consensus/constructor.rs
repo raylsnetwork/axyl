@@ -181,10 +181,11 @@ where
         // ingested, so direct/`--relay` setups are unaffected.
         let relay_resolver = hickory_resolver::TokioResolver::builder_with_config(
             resolver_cfg.clone(),
-            hickory_resolver::name_server::TokioConnectionProvider::default(),
+            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
         )
         .with_options(resolver_opts.clone())
-        .build();
+        .build()
+        .map_err(|e| NetworkError::DnsConfig(format!("failed to build relay resolver: {e}")))?;
 
         // Relay client transport + behaviour. Built manually (rather than `.with_relay_client`) so
         // we control transport ordering below.
@@ -210,15 +211,6 @@ where
                     relay_transport
                         .upgrade(Version::V1Lazy)
                         .authenticate(libp2p::noise::Config::new(keypair)?)
-                        // YAMUX BACKEND GUARD (CVE-2026-32314): keep this a bare
-                        // `Config::default()` with NO setters
-                        // (set_max_num_streams / set_receive_window_size /
-                        // set_window_update_mode) and NO `Config::client()`/`::server()`.
-                        // libp2p-yamux 0.47 is dual-backend: a bare default selects the patched
-                        // yamux 0.13.10 (Either::Right); any setter silently switches the
-                        // connection to the yamux 0.12.1 backend
-                        // (Either::Left). Re-review before adding yamux
-                        // config here. See .trivyignore (CVE-2026-32314).
                         .multiplex(libp2p::yamux::Config::default()),
                 )
             })
@@ -315,7 +307,9 @@ where
 fn dns_resolver_config(
 ) -> NetworkResult<(hickory_resolver::config::ResolverConfig, hickory_resolver::config::ResolverOpts)>
 {
-    use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
+    use hickory_resolver::config::{
+        ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts,
+    };
 
     let (cfg, mut opts) = match std::env::var("RAYLS_DNS_SERVER") {
         Ok(server) => {
@@ -325,8 +319,11 @@ fn dns_resolver_config(
             // trust_negative_responses=false: don't cache an early NXDOMAIN/empty (e.g. a query
             // racing dnsmasq startup) as authoritative -- retry instead, so a transient miss
             // doesn't lock a name out for the resolver's cache lifetime.
-            let name_servers =
-                NameServerConfigGroup::from_ips_clear(&[addr.ip()], addr.port(), false);
+            let mut udp = ConnectionConfig::udp();
+            udp.port = addr.port();
+            let mut tcp = ConnectionConfig::tcp();
+            tcp.port = addr.port();
+            let name_servers = vec![NameServerConfig::new(addr.ip(), false, vec![udp, tcp])];
             (ResolverConfig::from_parts(None, vec![], name_servers), ResolverOpts::default())
         }
         Err(_) => hickory_resolver::system_conf::read_system_conf()
