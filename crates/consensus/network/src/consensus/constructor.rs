@@ -44,6 +44,43 @@ const GOSSIP_DUPLICATE_CACHE_TIME: Duration = Duration::from_secs(15 * 60);
 /// make the node scan before decoding.
 const GOSSIP_MAX_CONTROL_MESSAGE_SIZE: usize = 512 * 1024;
 
+/// The gossipsub configuration shared by the primary and worker networks.
+fn gossipsub_config() -> NetworkResult<gossipsub::Config> {
+    Ok(gossipsub::ConfigBuilder::default()
+        .max_transmit_size(2 * 1024 * 1024) // 2 MiB
+        // explicitly set default
+        .heartbeat_interval(Duration::from_secs(1))
+        // explicitly set default
+        .validation_mode(gossipsub::ValidationMode::Strict)
+        // RL specific: filter against authorized_publishers for certain topics
+        .validate_messages()
+        // Announce IDONTWANT to mesh peers as soon as we publish, not only on receive:
+        // published batches approach max_transmit_size, and each duplicate a mesh peer sends
+        // back costs a full path transit (doubly so when links hairpin through relay
+        // circuits). Peers negotiate gossipsub v1.2 per connection, so this is a no-op toward
+        // peers that don't support it.
+        .idontwant_on_publish(true)
+        // How long a seen message id is remembered. The default (60 s) is shorter than the
+        // time a message can spend in transit during a stall (in transport buffers on a
+        // stalled connection, or in the receiver's validation backlog): once that delay
+        // passes 60 s, every certificate that then arrives re-enters the receiving node as
+        // new, is re-verified, re-delivered and re-forwarded, and the mesh feeds on its own
+        // backlog until nodes are restarted (mainnet 2026-10-05, 2026-10-06, 2026-10-26:
+        // re-deliveries spaced exactly 60 s). 15 minutes is an order of magnitude above the
+        // delays seen in those stalls. The cache holds message ids only (default ids of ~72 B;
+        // ~200 B per cache entry in memory): at the ~20 messages/s mainnet sees across primary and
+        // worker topics that is ~4 MB; a storm at 120/s would reach ~20 MB. The cache has
+        // no size cap (gossipsub 0.49 and 0.50 expire entries only on insert) and an id is
+        // cached before the topic-subscription check, so a connected peer can grow
+        // it at wire rate with validly signed messages on topics we never validate,
+        // now for 15 min instead of 60 s. Accepted: ~200 B per entry means ~10 MB per
+        // minute of sustained spam from one peer, bounded by `max_peers`, and
+        // nothing else in the node keys on it.
+        .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
+        .max_control_message_size(GOSSIP_MAX_CONTROL_MESSAGE_SIZE)
+        .build()?)
+}
+
 impl<Req, Res, DB, Events> ConsensusNetwork<Req, Res, DB, Events>
 where
     Req: RLMessage,
@@ -119,39 +156,7 @@ where
         network_metrics: Arc<NetworkMetrics>,
         admission: Vec<(AdmissionClass, ClassValues)>,
     ) -> NetworkResult<Self> {
-        let gossipsub_config = gossipsub::ConfigBuilder::default()
-            .max_transmit_size(2 * 1024 * 1024) // 2 MiB
-            // explicitly set default
-            .heartbeat_interval(Duration::from_secs(1))
-            // explicitly set default
-            .validation_mode(gossipsub::ValidationMode::Strict)
-            // RL specific: filter against authorized_publishers for certain topics
-            .validate_messages()
-            // Announce IDONTWANT to mesh peers as soon as we publish, not only on receive:
-            // published batches approach max_transmit_size, and each duplicate a mesh peer sends
-            // back costs a full path transit (doubly so when links hairpin through relay
-            // circuits). Peers negotiate gossipsub v1.2 per connection, so this is a no-op toward
-            // peers that don't support it.
-            .idontwant_on_publish(true)
-            // How long a seen message id is remembered. The default (60 s) is shorter than the
-            // time a message can spend in transit during a stall (in transport buffers on a
-            // stalled connection, or in the receiver's validation backlog): once that delay
-            // passes 60 s, every certificate that then arrives re-enters the receiving node as
-            // new, is re-verified, re-delivered and re-forwarded, and the mesh feeds on its own
-            // backlog until nodes are restarted (mainnet 2026-10-05, 2026-10-06, 2026-10-26:
-            // re-deliveries spaced exactly 60 s). 15 minutes is an order of magnitude above the
-            // delays seen in those stalls. The cache holds message ids only (~200 B each with
-            // the signed id scheme): at the ~20 messages/s mainnet sees across primary and
-            // worker topics that is ~4 MB; a storm at 120/s would reach ~20 MB. The cache has
-            // no size cap (gossipsub 0.49 and 0.50 expire entries only on insert) and an id is
-            // cached before the topic-subscription check, so a connected peer can grow
-            // it at wire rate with validly signed messages on topics we never validate,
-            // now for 15 min instead of 60 s. Accepted: ~200 B per id means ~10 MB per
-            // minute of sustained spam from one peer, bounded by `max_peers`, and
-            // nothing else in the node keys on it.
-            .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
-            .max_control_message_size(GOSSIP_MAX_CONTROL_MESSAGE_SIZE)
-            .build()?;
+        let gossipsub_config = gossipsub_config()?;
         let gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub_config,
@@ -361,22 +366,26 @@ fn dns_resolver_config(
 mod tests {
     use super::*;
 
-    /// The largest IHAVE or IWANT an honest peer sends must fit the control limit, or receivers
-    /// refuse it and, after a few refusals, stop gossiping with that peer.
+    /// The largest IHAVE or IWANT an honest peer sends must fit the control limit the node runs
+    /// with, or receivers refuse it and, after a few refusals, stop gossiping with that peer.
     #[test]
     fn control_limit_fits_largest_honest_ihave() {
+        let cfg = gossipsub_config().expect("gossipsub config builds");
+        assert_eq!(cfg.max_control_message_size(), GOSSIP_MAX_CONTROL_MESSAGE_SIZE);
+
         // default message id: the publisher's base58 peer id and its decimal sequence number
         let peer = PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
         let id_len = peer.to_base58().len() + u64::MAX.to_string().len();
         // one protobuf tag byte and one length byte per id (ids are under 128 bytes)
         let per_id = id_len + 2;
         assert!(id_len < 128);
-        let ids = gossipsub::Config::default().max_control_messages_sent();
+        let ids = cfg.max_control_messages_sent();
         // the topic name and the nested message framing of one IHAVE
         let framing = 1024;
         assert!(
-            ids * per_id + framing <= GOSSIP_MAX_CONTROL_MESSAGE_SIZE,
-            "an IHAVE of {ids} ids of {per_id} B does not fit {GOSSIP_MAX_CONTROL_MESSAGE_SIZE} B"
+            ids * per_id + framing <= cfg.max_control_message_size(),
+            "an IHAVE of {ids} ids of {per_id} B does not fit {} B",
+            cfg.max_control_message_size()
         );
     }
 }
