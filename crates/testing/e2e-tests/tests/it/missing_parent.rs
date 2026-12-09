@@ -2,7 +2,7 @@
 //! of one round in both directions: its own certificate reaches nobody and it receives no one
 //! else's. No live node then holds a quorum of that round's certificates, so nobody proposes a
 //! header that would carry the missing ones as vote parents, and only the certificate fetcher
-//! can get them. The chain must resume within a few max header delays.
+//! can get them. The chain must resume within `MAX_STALL`, well before the fetcher's idle probe.
 //!
 //! The loss comes from a test-only hook in the node (feature `cert-gossip-drop-hook`): creating
 //! the file named by `RAYLS_TEST_CERT_GOSSIP_DROP_FILE` makes it drop every certificate gossip,

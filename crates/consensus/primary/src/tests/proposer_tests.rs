@@ -861,3 +861,72 @@ async fn proposer_without_parents_kicks_on_schedule_then_stops() {
     let more = tokio::time::timeout(IDLE_PROBE * 5, kicks.recv()).await;
     assert!(more.is_err(), "a kick after the schedule: {more:?}");
 }
+
+/// Rounds that each get their parents within 5 s send no kicks, also when every header goes out in
+/// the same loop pass as its parents, and a stall after them still gets its first kick at 5 s.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn slow_rounds_do_not_use_up_the_kicks() {
+    use super::run_loop::MISSING_PARENTS_KICKS;
+    use crate::certificate_fetcher::CertificateFetcherCommand;
+    use assert_matches::assert_matches;
+    use rayls_infrastructure_types::Hash as _;
+
+    // past the whole kick schedule, one round every 3 s
+    const ROUNDS: Round = 8;
+    const ROUND_TIME: Duration = Duration::from_secs(3);
+
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let primary = fixture.authorities().next().unwrap();
+    let config = primary.consensus_config();
+    let batches = config.parameters().header_num_of_batches_threshold;
+
+    let cb = ConsensusBus::new();
+    let mut rx_headers = cb.headers().subscribe();
+    let mut kicks = cb.certificate_fetcher().subscribe();
+    let task_manager = TaskManager::default();
+    let proposer = Proposer::new(
+        config.clone(),
+        config.authority_id().expect("authority"),
+        cb.clone(),
+        LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+        task_manager.get_spawner(),
+    );
+    proposer.spawn(&task_manager);
+    cb.execution_replay_complete().send_replace(true);
+
+    // round 1 is proposed on the genesis parents
+    assert_eq!(rx_headers.recv().await.unwrap().round(), 1);
+    let mut parents: BTreeSet<_> =
+        Certificate::genesis(&committee).iter().map(|cert| cert.digest()).collect();
+    let mut last_header = tokio::time::Instant::now();
+    for round in 1..=ROUNDS {
+        // enough batches that the next header goes out in the pass its parents arrive
+        for _ in 0..batches {
+            let (ack_channel, ack) = tokio::sync::oneshot::channel();
+            cb.our_digests()
+                .send(OurDigestMessage { digest: B256::random(), worker_id: 0, ack_channel })
+                .await
+                .unwrap();
+            assert!(ack.await.is_ok());
+        }
+        tokio::time::sleep(ROUND_TIME).await;
+        let (_, headers) = fixture.headers_round(round - 1, &parents);
+        let certificates: Vec<_> = headers.iter().map(|h| fixture.certificate(h)).collect();
+        parents = certificates.iter().map(|cert| cert.digest()).collect();
+        assert!(cb.parents().send((certificates, round)).await.is_ok());
+        assert_eq!(rx_headers.recv().await.unwrap().round(), round + 1);
+        last_header = tokio::time::Instant::now();
+    }
+    let early = kicks.try_recv();
+    assert!(early.is_err(), "a kick while every round got parents in {ROUND_TIME:?}: {early:?}");
+
+    // the next round gets no parents: its first kick is on time
+    let command = kicks.recv().await.expect("kick");
+    assert_matches!(command, CertificateFetcherCommand::Kick);
+    let waited = last_header.elapsed();
+    assert!(
+        waited.abs_diff(MISSING_PARENTS_KICKS[0]) <= Duration::from_millis(10),
+        "first kick of the stall after {waited:?}"
+    );
+}

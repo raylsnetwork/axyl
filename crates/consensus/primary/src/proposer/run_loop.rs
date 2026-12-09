@@ -19,26 +19,28 @@ use tracing::{debug, info, warn};
 /// A parent lost from gossip is usually fetched through the vote path, when a peer's header names
 /// it. When no node holds a quorum of the round, no such header is ever built, and only a probe of
 /// the peers finds the lost certificate. After the last kick only the fetcher's idle probe looks.
-/// The first kick waits several rounds, so ordinary slow rounds do not probe.
+/// A round kicks only after 5 s without parents, so ordinary slow rounds do not probe.
 pub(super) const MISSING_PARENTS_KICKS: [Duration; 3] =
     [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(20)];
 
-/// A wait for a quorum of parents and the certificate fetcher kicks sent during it.
+/// A wait for a quorum of parents at one round and the certificate fetcher kicks sent during it.
 ///
 /// Known limit: a wait outlasts its kicks when the round waits on a slow authority, and a
 /// certificate lost after that is found by the idle probe, as without the kicks.
 #[derive(Debug)]
 struct MissingParents {
-    /// When the proposer last had no quorum of parents.
+    /// The proposer's round during this wait.
+    round: Round,
+    /// When this wait started.
     since: Instant,
     /// Kicks sent during this wait.
     kicks: usize,
 }
 
 impl MissingParents {
-    /// Start a wait now.
-    fn new() -> Self {
-        Self { since: Instant::now(), kicks: 0 }
+    /// Start a wait at `round` now.
+    fn new(round: Round) -> Self {
+        Self { round, since: Instant::now(), kicks: 0 }
     }
 
     /// When the next kick is due, or None once every kick was sent.
@@ -124,7 +126,10 @@ impl<DB: Database> Proposer<DB> {
         let mut missing_parents: Option<MissingParents> = None;
         loop {
             if self.last_parents.is_empty() {
-                missing_parents.get_or_insert_with(MissingParents::new);
+                // a new round starts a new wait, also when its header went out in the parents' pass
+                if missing_parents.as_ref().is_none_or(|wait| wait.round != self.round) {
+                    missing_parents = Some(MissingParents::new(self.round));
+                }
             } else {
                 missing_parents = None;
             }
