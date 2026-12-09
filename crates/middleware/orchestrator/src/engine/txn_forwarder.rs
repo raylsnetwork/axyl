@@ -15,7 +15,7 @@ use prometheus::{
     default_registry, register_histogram_with_registry, register_int_counter_with_registry,
     Histogram, IntCounter, Registry,
 };
-use rayls_consensus_worker::WorkerNetworkHandle;
+use rayls_consensus_worker::{WorkerNetworkHandle, MAX_SUBMIT_TXNS_ENTRIES};
 use rayls_execution_evm::{
     in_flight::{DuePolicy, ForwardMarks, ForwardProbe},
     PoolTxn, WorkerTxPool,
@@ -34,14 +34,6 @@ use tracing::{debug, warn};
 /// Bytes charged to each transaction on top of its own length, covering the bcs length prefix that
 /// precedes it in the published vector.
 const TXN_FRAME_BYTES: usize = 5;
-
-/// Maximum transactions carried in one forward message.
-///
-/// The byte budget alone lets a ~2 MiB message hold ~19k transactions, which the receiver admits in
-/// a single call. If that admission outruns the submit timeout the sender re-sends the identical
-/// payload to the next validator, fanning the same work across the committee and multiplying
-/// duplicate seals. Capping the count bounds per-message receiver work independently of wire size.
-const MAX_TXNS_PER_MESSAGE: usize = 2_000;
 
 /// How long one direct submit waits for the validator's ack before trying the next live one.
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -428,7 +420,7 @@ impl TxnForwarder {
             by_owner.into_iter().enumerate().filter(|(_, txns)| !txns.is_empty()).map(
                 |(owner, txns)| async move {
                     for message in
-                        Self::chunk_under_budget(txns, self.direct_budget, MAX_TXNS_PER_MESSAGE)
+                        Self::chunk_under_budget(txns, self.direct_budget, MAX_SUBMIT_TXNS_ENTRIES)
                     {
                         self.submit_message(owner as u64, connected, message, anchor).await;
                     }
@@ -445,7 +437,7 @@ impl TxnForwarder {
             for message in Self::chunk_under_budget(
                 Self::nonce_sorted(group),
                 self.gossip_budget,
-                MAX_TXNS_PER_MESSAGE,
+                MAX_SUBMIT_TXNS_ENTRIES,
             ) {
                 self.publish_message(message, anchor).await;
             }

@@ -44,15 +44,16 @@ const MAX_CONCURRENT_BATCH_REQUESTS: usize = 32;
 
 /// Cap on concurrently admitted inbound transaction submits.
 ///
-/// Each submit recovers signers on the shared rayon pool that batch validation also uses, so an
-/// unbounded burst would starve consensus; excess submits are shed back to the sender, which
-/// retries the next validator.
+/// Each submit recovers signers on the dedicated forwarded-recovery pool, so an unbounded burst
+/// would still queue recovery faster than that small pool drains; excess submits are shed back to
+/// the sender, which retries the next validator.
 const MAX_CONCURRENT_SUBMIT_TXNS: usize = 16;
 
-/// Most transactions an honest forwarder puts in one submit (mirrors the orchestrator's private
-/// `MAX_TXNS_PER_MESSAGE` in `engine/txn_forwarder.rs`); a larger submit is refused before
-/// recovery.
-const MAX_SUBMIT_TXNS_ENTRIES: usize = 2_000;
+/// Most transactions one forwarded submit may carry, shared by the forwarder and the receiver so
+/// they cannot drift. The forwarder chunks to this cap (`engine/txn_forwarder.rs`) to bound
+/// per-message receiver work independently of wire size; the receiver refuses a larger submit
+/// before recovery.
+pub const MAX_SUBMIT_TXNS_ENTRIES: usize = 2_000;
 
 /// Encoded size of a [`WorkerRequest::SubmitTxns`] carrying nothing: the envelope every direct
 /// submit pays on top of its transaction bytes.
@@ -379,7 +380,7 @@ pub struct WorkerNetwork<DB, Events> {
     network_handle: WorkerNetworkHandle,
     /// Request handler to process requests and return responses.
     request_handler: RequestHandler<DB>,
-    /// Bounds concurrent inbound submit fan-out onto the shared rayon pool.
+    /// Bounds concurrent inbound submit fan-out onto the dedicated forwarded-recovery pool.
     submit_permits: Arc<Semaphore>,
 }
 
@@ -460,8 +461,9 @@ where
     /// Spawns a task that admits them to the pool and replies with the stale hashes, so the sender
     /// can prune what has already executed instead of re-forwarding it. Any connected peer may
     /// submit (observers are not committee members, so there is no membership gate to apply) and
-    /// pool validation still rejects anything invalid; signer recovery hops to the blocking pool
-    /// inside `submit_forwarded_txns`, so a flood cannot stall the network task.
+    /// pool validation still rejects anything invalid; signer recovery hops off the network task to
+    /// a dedicated pool inside `submit_forwarded_txns`, so a flood cannot stall it or starve
+    /// consensus.
     fn process_submit_txns(
         &self,
         transactions: Vec<Bytes>,
@@ -481,7 +483,7 @@ where
 
         // Shed the submit when the inbound fan-out is at capacity: replying with the existing error
         // variant (no wire change) makes the sender retry the next live validator immediately
-        // instead of queueing behind a rayon backlog that would also delay consensus validation.
+        // instead of waiting out a long recovery backlog on the dedicated pool.
         let Ok(permit) = self.submit_permits.clone().try_acquire_owned() else {
             let network_handle = self.network_handle.clone();
             self.network_handle.get_task_spawner().spawn_task("submit-txns-shed", async move {

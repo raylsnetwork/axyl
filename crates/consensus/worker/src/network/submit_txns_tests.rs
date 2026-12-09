@@ -19,10 +19,6 @@ use tokio::sync::{mpsc, watch};
 /// recovery of it succeeds, so each copy costs the receiver a full recovery.
 const FORGED_TX: [u8; 10] = [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x01, 0x01];
 
-/// The most transactions an honest forwarder puts in one submit (`MAX_TXNS_PER_MESSAGE` in the
-/// orchestrator's `engine/txn_forwarder.rs`).
-const FORWARDER_MAX_TXNS: usize = 2_000;
-
 /// What the validator was asked to recover.
 #[derive(Debug)]
 struct Recoveries {
@@ -203,9 +199,9 @@ async fn submit_txns_over_the_forwarder_cap_is_refused_before_recovery() {
 
     let largest = setup.recoveries.largest.load(Ordering::SeqCst);
     assert!(
-        largest <= FORWARDER_MAX_TXNS,
+        largest <= MAX_SUBMIT_TXNS_ENTRIES,
         "the receiver handed {largest} entries of one submit to signer recovery; an honest \
-         forwarder sends at most {FORWARDER_MAX_TXNS}"
+         forwarder sends at most {MAX_SUBMIT_TXNS_ENTRIES}"
     );
 }
 
@@ -220,9 +216,10 @@ async fn timed_out_submits_keep_their_permit_until_recovery_ends() {
     setup.release.send_replace(false);
 
     // Twice the permits in flight. One entry per request, so size plays no part.
+    let mut submitters = Vec::new();
     for _ in 0..(2 * MAX_CONCURRENT_SUBMIT_TXNS) {
         let (sender, target) = (setup.sender.clone(), setup.target);
-        tokio::spawn(async move {
+        submitters.push(tokio::spawn(async move {
             let entry = vec![Bytes::from_static(&FORGED_TX)];
             loop {
                 if sender.submit_txns(target, entry.clone(), Duration::from_secs(30)).await.is_err()
@@ -230,16 +227,28 @@ async fn timed_out_submits_keep_their_permit_until_recovery_ends() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
-        });
+        }));
     }
 
-    // Past the 10 s request timeout every first request has timed out and been sent again.
+    // Wait on the cap filling, not a blind deadline; then give a build that frees the permit on the
+    // libp2p request timeout its window to admit a 17th recovery, returning as soon as one appears.
     let mut peak = setup.recoveries.peak.subscribe();
     let _ = tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(15),
+        peak.wait_for(|peak| *peak >= MAX_CONCURRENT_SUBMIT_TXNS),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(12),
         peak.wait_for(|peak| *peak > MAX_CONCURRENT_SUBMIT_TXNS),
     )
     .await;
+
+    // Stop the submitters before releasing, so none starts a new recovery while the held ones
+    // drain.
+    for submitter in &submitters {
+        submitter.abort();
+    }
     let peak = *setup.recoveries.peak.borrow();
     setup.release.send_replace(true);
 
