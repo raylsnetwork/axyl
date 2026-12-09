@@ -7,7 +7,8 @@
 //! The loss comes from a test-only hook in the node (feature `cert-gossip-drop-hook`): creating
 //! the file named by `RAYLS_TEST_CERT_GOSSIP_DROP_FILE` makes it drop every certificate gossip,
 //! sent or received, of the second round after the one it is handling. With the feature, every
-//! e2e test in the same run uses that binary; the hook does nothing until the file exists.
+//! e2e test in the same run uses that binary, so nightly runs this test in its own job; the hook
+//! does nothing until the file exists.
 //!
 //! Tunables (environment): `MISSING_PARENT_FAULTS` (losses to inject, default 3),
 //! `MISSING_PARENT_KEEP` (keep the nodes' data and logs, `<datadir>/node.log`).

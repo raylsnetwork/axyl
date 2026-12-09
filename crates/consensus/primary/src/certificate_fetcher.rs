@@ -343,11 +343,8 @@ impl<DB: Database> CertificateFetcher<DB> {
                                     self.consecutive_busy = 0;
                                     self.epoch_mismatch_until = None;
                                 }
-                                FetchOutcome::HardFailure => {
-                                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                                }
-                                FetchOutcome::Empty => {
-                                    // with a target queued, the stale-session fallback is for this case
+                                FetchOutcome::HardFailure | FetchOutcome::Empty => {
+                                    // with a target queued, empty answers also lead to the stale-session fallback
                                     self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                                 }
                                 FetchOutcome::PartialProgress => {
