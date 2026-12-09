@@ -36,10 +36,10 @@ const GOSSIP_DUPLICATE_CACHE_TIME: Duration = Duration::from_secs(15 * 60);
 /// the peer will deliver it within `iwant_followup_time`. The only code that removes a promise
 /// whose message never arrives is the broken-promise check on each heartbeat, and gossipsub runs
 /// it only while scoring is active. Without scoring, a peer that keeps advertising fresh ids it
-/// never sends grows the promise map without bound (up to `max_ihave_length` ids per peer per
-/// heartbeat), and the entries outlive its connection. This holds up to libp2p-gossipsub 0.50.1;
-/// when upgrading, check whether gossipsub now expires promises without scoring, and if so drop
-/// this helper and the per-message delivery records it costs.
+/// never sends grows the promise map without bound (up to `max_control_messages_sent` ids per peer
+/// per heartbeat), and the entries outlive its connection. This holds up to libp2p-gossipsub
+/// 0.50.1; when upgrading, check whether gossipsub now expires promises without scoring, and if so
+/// drop this helper and the per-message delivery records it costs.
 ///
 /// Every weight is 0 and no topic is scored, so the score stays 0 whatever a peer does. With
 /// scoring disabled, gossipsub reads every peer's score as 0, so at 0 the mesh, IHAVE/IWANT,
@@ -93,6 +93,21 @@ fn neutral_peer_score() -> (gossipsub::PeerScoreParams, gossipsub::PeerScoreThre
     };
     (params, thresholds)
 }
+
+/// Largest control part (IHAVE, IWANT, GRAFT, PRUNE and subscriptions) a peer's RPC may carry
+/// (`max_control_message_size`).
+///
+/// gossipsub enforces it on receipt, before decoding: an RPC over it is refused whole, published
+/// messages included, and the inbound stream is closed; the gossip handler disables itself on a
+/// connection at its fifth inbound stream, so a few refusals stop gossip with that peer until it
+/// reconnects. Senders do not split by size: they cap an IHAVE or IWANT at
+/// `max_control_messages_sent` (5000) ids. With the default message id (the publisher's base58 peer
+/// id and its decimal sequence number, at most 74 bytes on the wire), gossipsub's 16 KiB default
+/// refuses an IHAVE or IWANT of more than about 220 ids, which one topic reaches at about 75
+/// messages/s over the 3 s IHAVE window; peers on gossipsub 0.49 apply no limit when sending.
+/// 512 KiB fits the largest honest one (5000 ids, about 362 KiB) and still bounds what a peer can
+/// make the node scan before decoding.
+const GOSSIP_MAX_CONTROL_MESSAGE_SIZE: usize = 512 * 1024;
 
 impl<Req, Res, DB, Events> ConsensusNetwork<Req, Res, DB, Events>
 where
@@ -200,6 +215,7 @@ where
             // minute of sustained spam from one peer, bounded by `max_peers`, and
             // nothing else in the node keys on it.
             .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
+            .max_control_message_size(GOSSIP_MAX_CONTROL_MESSAGE_SIZE)
             .build()?;
         let mut gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
@@ -394,7 +410,9 @@ fn dns_resolver_config(
             udp.port = addr.port();
             let mut tcp = ConnectionConfig::tcp();
             tcp.port = addr.port();
-            let name_servers = vec![NameServerConfig::new(addr.ip(), false, vec![udp, tcp])];
+            let trust_negative_responses = false;
+            let name_servers =
+                vec![NameServerConfig::new(addr.ip(), trust_negative_responses, vec![udp, tcp])];
             (ResolverConfig::from_parts(None, vec![], name_servers), ResolverOpts::default())
         }
         Err(_) => hickory_resolver::system_conf::read_system_conf()
@@ -444,5 +462,24 @@ mod tests {
         ] {
             assert!(threshold <= 0.0, "{name} threshold {threshold} would act on a score of 0");
         }
+    }
+
+    /// The largest IHAVE or IWANT an honest peer sends must fit the control limit, or receivers
+    /// refuse it and, after a few refusals, stop gossiping with that peer.
+    #[test]
+    fn control_limit_fits_largest_honest_ihave() {
+        // default message id: the publisher's base58 peer id and its decimal sequence number
+        let peer = PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
+        let id_len = peer.to_base58().len() + u64::MAX.to_string().len();
+        // one protobuf tag byte and one length byte per id (ids are under 128 bytes)
+        let per_id = id_len + 2;
+        assert!(id_len < 128);
+        let ids = gossipsub::Config::default().max_control_messages_sent();
+        // the topic name and the nested message framing of one IHAVE
+        let framing = 1024;
+        assert!(
+            ids * per_id + framing <= GOSSIP_MAX_CONTROL_MESSAGE_SIZE,
+            "an IHAVE of {ids} ids of {per_id} B does not fit {GOSSIP_MAX_CONTROL_MESSAGE_SIZE} B"
+        );
     }
 }
