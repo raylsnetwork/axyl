@@ -915,7 +915,16 @@ async fn slow_rounds_do_not_use_up_the_kicks() {
         let certificates: Vec<_> = headers.iter().map(|h| fixture.certificate(h)).collect();
         parents = certificates.iter().map(|cert| cert.digest()).collect();
         assert!(cb.parents().send((certificates, round)).await.is_ok());
-        assert_eq!(rx_headers.recv().await.unwrap().round(), round + 1);
+        // a re-proposal of this round's header may already be queued: when the min delay
+        // tick wins the race at startup, the max delay's immediate first tick re-proposes
+        // round 1 as soon as its proposal completes
+        let header = loop {
+            let header = rx_headers.recv().await.unwrap();
+            if header.round() != round {
+                break header;
+            }
+        };
+        assert_eq!(header.round(), round + 1);
         last_header = tokio::time::Instant::now();
     }
     let early = kicks.try_recv();
