@@ -544,7 +544,14 @@ impl RlsFlavourValidator {
             state_nonce: account.nonce,
             bytecode_hash: account.bytecode_hash,
             transaction: ValidTransaction::Valid(transaction),
-            propagate: matches!(origin, TransactionOrigin::External),
+            // same rule as reth's validator
+            propagate: match origin {
+                TransactionOrigin::External => true,
+                TransactionOrigin::Local => {
+                    self.inner.local_transactions_config().propagate_local_transactions
+                }
+                TransactionOrigin::Private => false,
+            },
             authorities,
         }
     }
