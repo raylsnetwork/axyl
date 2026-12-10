@@ -22,14 +22,15 @@ use rayls_infrastructure_types::{
 use reth::transaction_pool::{
     blobstore::DiskFileBlobStore, BlockInfo as RethBlockInfo, TransactionValidationTaskExecutor,
 };
-use reth_chainspec::ChainSpec;
+use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks};
+use reth_evm::ConfigureEvm;
 use reth_node_builder::{NodeConfig, RethTransactionPoolConfig};
 use reth_primitives_traits::{
     transaction::error::InvalidTransactionError, GotExpected, SealedBlock, SignedTransaction,
 };
 use reth_provider::{
     providers::BlockchainProvider, AccountReader as _, BlockReaderIdExt as _,
-    CanonStateSubscriptions as _, ChainSpecProvider, StateProvider as _, StateProviderFactory as _,
+    CanonStateSubscriptions as _, ChainSpecProvider, StateProvider as _, StateProviderFactory,
 };
 use reth_revm::primitives::KECCAK_EMPTY;
 use reth_rpc_eth_types::utils::recover_raw_transaction as reth_recover_raw_transaction;
@@ -41,10 +42,10 @@ use reth_transaction_pool::{
     identifier::TransactionId,
     maintain::{maintain_transaction_pool_future, MaintainPoolConfig},
     validate::{ensure_intrinsic_gas, ValidTransaction},
-    AddedTransactionOutcome, BestTransactions, CoinbaseTipOrdering, EthPooledTransaction, Pool,
-    PoolSize, PoolTransaction, TransactionEvents, TransactionListenerKind, TransactionOrigin,
-    TransactionPool as _, TransactionPoolExt as _, TransactionValidationOutcome,
-    TransactionValidator, ValidPoolTransaction,
+    AddedTransactionOutcome, BestTransactions, CoinbaseTipOrdering, EthPooledTransaction,
+    EthTransactionValidator, Pool, PoolSize, PoolTransaction, TransactionEvents,
+    TransactionListenerKind, TransactionOrigin, TransactionPool as _, TransactionPoolExt as _,
+    TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction,
 };
 use std::{
     collections::HashMap,
@@ -304,6 +305,84 @@ fn drop_unexecutable_rls_txns(
     Ok(dropped)
 }
 
+/// The stateless checks reth's validator runs (`EthTransactionValidator::validate_stateless`)
+/// except the chain id and the local USDr fee cap, with the minimum tip scaled to RLS. A
+/// transaction that passes the pool but fails in revm is skipped without paying, so these must
+/// match: `rls_stateless_matches_reth` in the tests runs malformed transactions through both
+/// and fails if a reth upgrade adds a check this copy lacks. Checked against reth 2.0. reth's
+/// optional `additional_stateless_validation` hook is not run here: axyl doesn't set one.
+fn rls_stateless_checks<Client, Evm>(
+    inner: &EthTransactionValidator<Client, EthPooledTransaction, Evm>,
+    origin: TransactionOrigin,
+    transaction: &EthPooledTransaction,
+) -> Result<(), InvalidPoolTransactionError>
+where
+    Client: ChainSpecProvider<ChainSpec: EthChainSpec + EthereumHardforks> + StateProviderFactory,
+    Evm: ConfigureEvm,
+{
+    // EIP-7702 works as in the USDr flavour: inside an RLS-flavour transaction revm checks
+    // each authorization's chain id against the RLS chain id (or 0)
+    if !matches!(
+        transaction.ty(),
+        LEGACY_TX_TYPE_ID | EIP2930_TX_TYPE_ID | EIP1559_TX_TYPE_ID | EIP7702_TX_TYPE_ID
+    ) {
+        return Err(InvalidTransactionError::TxTypeNotSupported.into());
+    }
+    // EIP-2681: revm refuses a nonce of u64::MAX
+    if transaction.nonce() == u64::MAX {
+        return Err(InvalidPoolTransactionError::Eip2681);
+    }
+    let tx_size = transaction.encoded_length();
+    if tx_size > inner.max_tx_input_bytes() {
+        return Err(InvalidPoolTransactionError::OversizedData {
+            size: tx_size,
+            limit: inner.max_tx_input_bytes(),
+        });
+    }
+    let fork_tracker = inner.fork_tracker();
+    if fork_tracker.is_shanghai_activated() {
+        let max_initcode_size = fork_tracker.max_initcode_size.load(Ordering::Relaxed);
+        transaction.ensure_max_init_code_size(max_initcode_size)?;
+    }
+    let gas_limit = transaction.gas_limit();
+    if gas_limit > inner.block_gas_limit() {
+        return Err(InvalidPoolTransactionError::ExceedsGasLimit(
+            gas_limit,
+            inner.block_gas_limit(),
+        ));
+    }
+    let tx_gas_limit_cap = fork_tracker.tx_gas_limit_cap.load(Ordering::Relaxed);
+    if tx_gas_limit_cap != 0 && gas_limit > tx_gas_limit_cap {
+        return Err(InvalidPoolTransactionError::MaxTxGasLimitExceeded(
+            gas_limit,
+            tx_gas_limit_cap,
+        ));
+    }
+    if transaction.max_priority_fee_per_gas() > Some(transaction.max_fee_per_gas()) {
+        return Err(InvalidTransactionError::TipAboveFeeCap.into());
+    }
+    // the minimum is set in USDr per gas; an RLS tip is in RLS per gas
+    let minimum_rls_tip =
+        inner.minimum_priority_fee().map(|min| min.saturating_mul(rls_flavour::RLS_PER_USDR));
+    if !matches!(origin, TransactionOrigin::Local)
+        && transaction.is_dynamic_fee()
+        && transaction.max_priority_fee_per_gas() < minimum_rls_tip
+    {
+        return Err(InvalidPoolTransactionError::PriorityFeeBelowMinimum {
+            minimum_priority_fee: minimum_rls_tip.unwrap_or_default(),
+        });
+    }
+    if transaction.ty() == EIP7702_TX_TYPE_ID {
+        if !fork_tracker.is_prague_activated() {
+            return Err(InvalidTransactionError::TxTypeNotSupported.into());
+        }
+        if transaction.authorization_list().is_none_or(|list| list.is_empty()) {
+            return Err(Eip7702PoolTransactionError::MissingEip7702AuthorizationList.into());
+        }
+    }
+    ensure_intrinsic_gas(transaction, fork_tracker)
+}
+
 impl RlsFlavourValidator {
     /// Whether `transaction`'s nonce is below its sender's current state nonce. A state read
     /// error counts as not mined, so the caller's guard still applies.
@@ -315,72 +394,13 @@ impl RlsFlavourValidator {
             .is_ok_and(|account| transaction.nonce() < account.map_or(0, |a| a.nonce))
     }
 
-    /// The stateless checks reth's validator runs (`EthTransactionValidator::validate_stateless`)
-    /// except the chain id and the local USDr fee cap. A transaction that passes the pool but fails
-    /// in revm is skipped without paying, so these must match.
+    /// See [`rls_stateless_checks`].
     fn stateless_checks(
         &self,
         origin: TransactionOrigin,
         transaction: &EthPooledTransaction,
     ) -> Result<(), InvalidPoolTransactionError> {
-        let inner = &self.inner;
-        // EIP-7702 works as in the USDr flavour: inside an RLS-flavour transaction revm checks
-        // each authorization's chain id against the RLS chain id (or 0)
-        if !matches!(
-            transaction.ty(),
-            LEGACY_TX_TYPE_ID | EIP2930_TX_TYPE_ID | EIP1559_TX_TYPE_ID | EIP7702_TX_TYPE_ID
-        ) {
-            return Err(InvalidTransactionError::TxTypeNotSupported.into());
-        }
-        let tx_size = transaction.encoded_length();
-        if tx_size > inner.max_tx_input_bytes() {
-            return Err(InvalidPoolTransactionError::OversizedData {
-                size: tx_size,
-                limit: inner.max_tx_input_bytes(),
-            });
-        }
-        let fork_tracker = inner.fork_tracker();
-        if fork_tracker.is_shanghai_activated() {
-            let max_initcode_size = fork_tracker.max_initcode_size.load(Ordering::Relaxed);
-            transaction.ensure_max_init_code_size(max_initcode_size)?;
-        }
-        let gas_limit = transaction.gas_limit();
-        if gas_limit > inner.block_gas_limit() {
-            return Err(InvalidPoolTransactionError::ExceedsGasLimit(
-                gas_limit,
-                inner.block_gas_limit(),
-            ));
-        }
-        let tx_gas_limit_cap = fork_tracker.tx_gas_limit_cap.load(Ordering::Relaxed);
-        if tx_gas_limit_cap != 0 && gas_limit > tx_gas_limit_cap {
-            return Err(InvalidPoolTransactionError::MaxTxGasLimitExceeded(
-                gas_limit,
-                tx_gas_limit_cap,
-            ));
-        }
-        if transaction.max_priority_fee_per_gas() > Some(transaction.max_fee_per_gas()) {
-            return Err(InvalidTransactionError::TipAboveFeeCap.into());
-        }
-        // the minimum is set in USDr per gas; an RLS tip is in RLS per gas
-        let minimum_rls_tip =
-            inner.minimum_priority_fee().map(|min| min.saturating_mul(rls_flavour::RLS_PER_USDR));
-        if !matches!(origin, TransactionOrigin::Local)
-            && transaction.is_dynamic_fee()
-            && transaction.max_priority_fee_per_gas() < minimum_rls_tip
-        {
-            return Err(InvalidPoolTransactionError::PriorityFeeBelowMinimum {
-                minimum_priority_fee: minimum_rls_tip.unwrap_or_default(),
-            });
-        }
-        if transaction.ty() == EIP7702_TX_TYPE_ID {
-            if !fork_tracker.is_prague_activated() {
-                return Err(InvalidTransactionError::TxTypeNotSupported.into());
-            }
-            if transaction.authorization_list().is_none_or(|list| list.is_empty()) {
-                return Err(Eip7702PoolTransactionError::MissingEip7702AuthorizationList.into());
-            }
-        }
-        ensure_intrinsic_gas(transaction, fork_tracker)
+        rls_stateless_checks(&self.inner, origin, transaction)
     }
 
     /// Checks an RLS-flavour transaction: the same nonce, gas and fee rules, with the cost
@@ -976,4 +996,126 @@ pub fn recover_pooled_transaction(
     let recovered = reth_recover_raw_transaction::<TransactionSigned>(tx)?;
     let pooled = EthPooledTransaction::try_from_consensus(recovered)?;
     Ok(pooled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::{
+        consensus::{SignableTransaction as _, TxEip1559, TxEip7702},
+        primitives::{Bytes, TxKind},
+        signers::{local::PrivateKeySigner, SignerSync as _},
+    };
+    use reth_evm_ethereum::EthEvmConfig;
+    use reth_provider::test_utils::MockEthProvider;
+    use reth_transaction_pool::blobstore::InMemoryBlobStore;
+
+    fn pooled(tx: TxEip1559, signer: &PrivateKeySigner) -> EthPooledTransaction {
+        let sig = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let signed: TransactionSigned = tx.into_signed(sig).into();
+        EthPooledTransaction::try_from_consensus(Recovered::new_unchecked(signed, signer.address()))
+            .unwrap()
+    }
+
+    fn base(nonce: u64) -> TxEip1559 {
+        TxEip1559 {
+            chain_id: 1,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            value: U256::from(1),
+            ..Default::default()
+        }
+    }
+
+    /// Every malformed transaction reth's own stateless checks refuse, the RLS copy refuses with
+    /// the same error. If a reth upgrade adds a check, add its case here: a tx that passes the
+    /// RLS pool but fails in revm is skipped without paying.
+    #[test]
+    fn rls_stateless_matches_reth() {
+        let signer = PrivateKeySigner::random();
+        let inner: EthTransactionValidator<_, EthPooledTransaction, _> =
+            reth_transaction_pool::validate::EthTransactionValidatorBuilder::new(
+                MockEthProvider::default().with_genesis_block(),
+                EthEvmConfig::mainnet(),
+            )
+            .set_shanghai(true)
+            .set_prague(true)
+            .with_max_tx_input_bytes(64 * 1024)
+            .build(InMemoryBlobStore::default());
+
+        let calldata = Bytes::from(vec![0xab; 2048]);
+        let mut cases: Vec<(&str, EthPooledTransaction)> = vec![
+            ("nonce u64::MAX (EIP-2681)", pooled(base(u64::MAX), &signer)),
+            (
+                "intrinsic gas too low for the calldata",
+                pooled(TxEip1559 { input: calldata.clone(), ..base(0) }, &signer),
+            ),
+            (
+                "tip above the fee cap",
+                pooled(TxEip1559 { max_priority_fee_per_gas: 3_000_000_000, ..base(0) }, &signer),
+            ),
+            (
+                "gas limit above the block gas limit",
+                pooled(TxEip1559 { gas_limit: inner.block_gas_limit() + 1, ..base(0) }, &signer),
+            ),
+            (
+                "encoded size above the limit",
+                pooled(
+                    TxEip1559 {
+                        input: vec![1; 70 * 1024].into(),
+                        gas_limit: 10_000_000,
+                        ..base(0)
+                    },
+                    &signer,
+                ),
+            ),
+            (
+                "init code above EIP-3860",
+                pooled(
+                    TxEip1559 {
+                        to: TxKind::Create,
+                        input: vec![1; 50_000].into(),
+                        gas_limit: 10_000_000,
+                        ..base(0)
+                    },
+                    &signer,
+                ),
+            ),
+        ];
+        let empty_auth = TxEip7702 {
+            chain_id: 1,
+            gas_limit: 50_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: Address::repeat_byte(0x11),
+            ..Default::default()
+        };
+        let sig = signer.sign_hash_sync(&empty_auth.signature_hash()).unwrap();
+        let signed: TransactionSigned = empty_auth.into_signed(sig).into();
+        cases.push((
+            "EIP-7702 with an empty authorization list",
+            EthPooledTransaction::try_from_consensus(Recovered::new_unchecked(
+                signed,
+                signer.address(),
+            ))
+            .unwrap(),
+        ));
+
+        for (name, tx) in &cases {
+            let reth = inner.validate_stateless(TransactionOrigin::External, tx);
+            let rls = rls_stateless_checks(&inner, TransactionOrigin::External, tx);
+            let (Err(reth), Err(rls)) = (&reth, &rls) else {
+                panic!("{name}: reth {reth:?}, RLS {rls:?}; both must refuse");
+            };
+            assert_eq!(reth.to_string(), rls.to_string(), "{name}");
+        }
+
+        // a well-formed tx passes both, so the cases above fail for their own reason
+        let ok = pooled(base(0), &signer);
+        assert!(inner.validate_stateless(TransactionOrigin::External, &ok).is_ok());
+        assert!(rls_stateless_checks(&inner, TransactionOrigin::External, &ok).is_ok());
+    }
 }

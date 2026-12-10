@@ -7,7 +7,7 @@ USDr stays the only native token; a transaction signed for the chain's own id wo
 today. Plain MetaMask on the RLS chain id shows RLS as the native coin, its Send button moves RLS,
 dapps see the user's own address, and nothing needs a relayer, approval or gas station.
 
-**Status: proof of concept, not for merge.** Built on axyl `main` (`1970747`). Every check below ran
+**Status: proof of concept, not for merge.** Built on axyl `main` (`60a1485`, reth 2.0 / revm 36). Every check below ran
 on a fresh local 4-validator chain built from this branch, with the real rate of ~552 RLS per USDr.
 
 ![MetaMask key screens](demo/key-screens.png)
@@ -60,7 +60,10 @@ The genesis is chain 487, so `RAYLS_NETWORK` must be `local`. The keys in the sc
 public dev keys. `demo/record-metamask.mjs` drives MetaMask with Playwright. The extension path and
 `demo/test-dapp.html` (served on `127.0.0.1:5199`) are set inside it.
 
-## Results (2026-11-11, this branch)
+## Results (re-run 2026-12-10 on `72dc9f3`, after the reth 2.0 merge)
+
+The observer re-sync and the real-MetaMask run are from 2026-11-11, before the merge; they
+were not re-run. Everything else below ran again on a fresh chain.
 
 | Area | Check | Result |
 |---|---|---|
@@ -86,11 +89,11 @@ public dev keys. `demo/record-metamask.mjs` drives MetaMask with Playwright. The
 | | `value = 2^256-1` | Refused (overflow checked) |
 | Consensus | 120 txs from 3 senders, alternating flavours, sent at once | 120/120 mined, 0 reverted; 4 of 5 blocks held both flavours |
 | | State roots | Identical on 4 validators + observer |
-| | Observer wiped and re-synced from genesis | All 71 non-empty blocks identical (58 with RLS txs, 157 RLS txs incl. 7 type-4, 8 mixed blocks) |
+| | Observer wiped and re-synced from genesis (2026-11-11) | All 71 non-empty blocks identical (58 with RLS txs, 157 RLS txs incl. 7 type-4, 8 mixed blocks) |
 | Tracing | `debug_traceTransaction` of an RLS-flavour tx | Same gas as the receipt (34,182) |
-| | `eth_estimateGas` vs actual (`approve`) | 34,541 vs 34,182 |
-| Tests | `cargo test --release -p rayls-execution-evm --lib` | 238 passed (218 existing + 20 new: RLS chain ids, the pause slot, `rls_gas` pricing, max-fee affordability, refusals (pause, contract/precompile recipient, type-4 value), the chain id and base fee restored for a USDr tx after an RLS one, and RLS conservation through `transact_raw` for a send, a revert, a gas refund and a failed debit) |
-| | `review-checks.sh` (review fixes on #386, all rounds) | 16/16 |
+| | `eth_estimateGas` vs actual (`approve`) | 51,674 vs 51,282 |
+| Tests | `cargo test --release -p rayls-execution-evm --lib` | 267 passed (246 from main + 21 new: RLS chain ids, the pause slot, `rls_gas` pricing, max-fee affordability, refusals (pause, contract/precompile recipient, type-4 value), the chain id and base fee restored for a USDr tx after an RLS one, RLS conservation through `transact_raw` for a send, a revert, a gas refund and a failed debit (with and without the journal-reset fork), and the pool's stateless checks matching reth's on 7 malformed txs) |
+| | `review-checks.sh` (review fixes on #386, all rounds) | 17/17 |
 
 ### Real MetaMask
 
@@ -117,12 +120,10 @@ imported.
 1. **Fork gate (required).** It's active from genesis. Before this change a validator skips any
    tx signed for an RLS chain id as invalid; after it, the tx executes. Mixed-version validators,
    or re-executing history that contains such a tx, would diverge. Gate `rls_gas` and the pool
-   behind a `RaylsHardFork`, activating at or after `JournalResetAfterFailedTx`. Item 14 lets
-   anyone get RLS txs sealed and then skipped as invalid for free, and before that fork each
-   skipped tx changes the next successful tx in the block (2,500 more gas for a second touch of
-   a missing account; a contract it creates loses "created in this tx", so `SELFDESTRUCT` keeps
-   it). Every node does the same, so it isn't a split, but it would be a free lever on other
-   users' gas.
+   behind a `RaylsHardFork`. Its order relative to `JournalResetAfterFailedTx` doesn't matter on
+   reth 2.0 (revm 36): there a skipped tx no longer changes the next tx's gas or `SELFDESTRUCT`,
+   with or without that fork (main's `a_skipped_tx_does_not_change_the_gas_after_it`). Skipped
+   RLS txs still take batch space for free (item 14).
 2. **Gas price inside the EVM.** BASEFEE (and GASPRICE) read 0 inside RLS-flavour txs. Divide the
    signed fee fields by the rate before revm instead, so they keep their USDr meaning.
 3. **Rate and fee recipient are constants.** Read the rate from onchain config, governance-set and

@@ -99,5 +99,9 @@ cast send --rpc-url "$NODE" --private-key "$DEV_KEY" "$RLS" "unpause()" >/dev/nu
 st=$(cast send --rpc-url "$RLS_RPC" --private-key "$USER_KEY" "$RECIPIENT" --value 1 --json | jq -r .status)
 check "after unpause() RLS sends work again" "$st" "0x1"
 
+echo "== a nonce of u64::MAX (EIP-2681) is refused at the pool, as for USDr"
+out=$(send_raw "$(cast mktx --rpc-url "$RLS_RPC" --private-key "$USER_KEY" "$RECIPIENT" --value 1 --gas-limit 21000 --nonce 18446744073709551615)"); echo "   $out"
+check "an RLS tx with nonce u64::MAX is refused" "$(refused "$out")" "$REFUSED"
+
 echo "== $pass passed, $fail failed"
 [[ $fail == 0 ]]
