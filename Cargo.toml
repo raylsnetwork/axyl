@@ -288,10 +288,9 @@ backoff = { version = "0.4.0", features = [
     "tokio_1",
 ] }
 
-# patch from v0.55
-libp2p = { version = "0.56.0" }
+libp2p = { version = "0.57.1" }
 # keep in lockstep with the hickory-resolver version libp2p-dns uses (one copy in the build)
-hickory-resolver = { version = "0.25" }
+hickory-resolver = { version = "0.26" }
 bs58 = { version = "0.5.1" }
 blake3 = { version = "1.8.2" }
 

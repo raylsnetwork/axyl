@@ -29,6 +29,58 @@ use std::{
 /// far above the 60 s default.
 const GOSSIP_DUPLICATE_CACHE_TIME: Duration = Duration::from_secs(15 * 60);
 
+/// Largest control part (IHAVE, IWANT, GRAFT, PRUNE and subscriptions) a peer's RPC may carry
+/// (`max_control_message_size`).
+///
+/// gossipsub enforces it on receipt, before decoding: an RPC over it is refused whole, published
+/// messages included, and the inbound stream is closed; the gossip handler disables itself on a
+/// connection at its fifth inbound stream, so a few refusals stop gossip with that peer until it
+/// reconnects. Senders do not split by size: they cap an IHAVE or IWANT at
+/// `max_control_messages_sent` (5000) ids. With the default message id (the publisher's base58 peer
+/// id and its decimal sequence number, at most 74 bytes on the wire), gossipsub's 16 KiB default
+/// refuses an IHAVE or IWANT of more than about 220 ids, which one topic reaches at about 75
+/// messages/s over the 3 s IHAVE window; peers on gossipsub 0.49 apply no limit when sending.
+/// 512 KiB fits the largest honest one (5000 ids, about 362 KiB) and still bounds what a peer can
+/// make the node scan before decoding.
+const GOSSIP_MAX_CONTROL_MESSAGE_SIZE: usize = 512 * 1024;
+
+/// The gossipsub configuration shared by the primary and worker networks.
+fn gossipsub_config() -> NetworkResult<gossipsub::Config> {
+    Ok(gossipsub::ConfigBuilder::default()
+        .max_transmit_size(2 * 1024 * 1024) // 2 MiB
+        // explicitly set default
+        .heartbeat_interval(Duration::from_secs(1))
+        // explicitly set default
+        .validation_mode(gossipsub::ValidationMode::Strict)
+        // RL specific: filter against authorized_publishers for certain topics
+        .validate_messages()
+        // Announce IDONTWANT to mesh peers as soon as we publish, not only on receive:
+        // published batches approach max_transmit_size, and each duplicate a mesh peer sends
+        // back costs a full path transit (doubly so when links hairpin through relay
+        // circuits). Peers negotiate gossipsub v1.2 per connection, so this is a no-op toward
+        // peers that don't support it.
+        .idontwant_on_publish(true)
+        // How long a seen message id is remembered. The default (60 s) is shorter than the
+        // time a message can spend in transit during a stall (in transport buffers on a
+        // stalled connection, or in the receiver's validation backlog): once that delay
+        // passes 60 s, every certificate that then arrives re-enters the receiving node as
+        // new, is re-verified, re-delivered and re-forwarded, and the mesh feeds on its own
+        // backlog until nodes are restarted (mainnet 2026-10-05, 2026-10-06, 2026-10-26:
+        // re-deliveries spaced exactly 60 s). 15 minutes is an order of magnitude above the
+        // delays seen in those stalls. The cache holds message ids only (default ids of ~72 B;
+        // ~200 B per cache entry in memory): at the ~20 messages/s mainnet sees across primary and
+        // worker topics that is ~4 MB; a storm at 120/s would reach ~20 MB. The cache has
+        // no size cap (gossipsub 0.49 and 0.50 expire entries only on insert) and an id is
+        // cached before the topic-subscription check, so a connected peer can grow
+        // it at wire rate with validly signed messages on topics we never validate,
+        // now for 15 min instead of 60 s. Accepted: ~200 B per entry means ~10 MB per
+        // minute of sustained spam from one peer, bounded by `max_peers`, and
+        // nothing else in the node keys on it.
+        .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
+        .max_control_message_size(GOSSIP_MAX_CONTROL_MESSAGE_SIZE)
+        .build()?)
+}
+
 impl<Req, Res, DB, Events> ConsensusNetwork<Req, Res, DB, Events>
 where
     Req: RLMessage,
@@ -104,37 +156,7 @@ where
         network_metrics: Arc<NetworkMetrics>,
         admission: Vec<(AdmissionClass, ClassValues)>,
     ) -> NetworkResult<Self> {
-        let gossipsub_config = gossipsub::ConfigBuilder::default()
-            .max_transmit_size(2 * 1024 * 1024) // 2 MiB
-            // explicitly set default
-            .heartbeat_interval(Duration::from_secs(1))
-            // explicitly set default
-            .validation_mode(gossipsub::ValidationMode::Strict)
-            // RL specific: filter against authorized_publishers for certain topics
-            .validate_messages()
-            // Announce IDONTWANT to mesh peers as soon as we publish, not only on receive:
-            // published batches approach max_transmit_size, and each duplicate a mesh peer sends
-            // back costs a full path transit (doubly so when links hairpin through relay
-            // circuits). Peers negotiate gossipsub v1.2 per connection, so this is a no-op toward
-            // peers that don't support it.
-            .idontwant_on_publish(true)
-            // How long a seen message id is remembered. The default (60 s) is shorter than the
-            // time a message can spend in transit during a stall (in transport buffers on a
-            // stalled connection, or in the receiver's validation backlog): once that delay
-            // passes 60 s, every certificate that then arrives re-enters the receiving node as
-            // new, is re-verified, re-delivered and re-forwarded, and the mesh feeds on its own
-            // backlog until nodes are restarted (mainnet 2026-10-05, 2026-10-06, 2026-10-26:
-            // re-deliveries spaced exactly 60 s). 15 minutes is an order of magnitude above the
-            // delays seen in those stalls. The cache holds message ids only (~200 B each with
-            // the signed id scheme): at the ~20 messages/s mainnet sees across primary and
-            // worker topics that is ~4 MB; a storm at 120/s would reach ~20 MB. The cache has
-            // no size cap (gossipsub 0.49 expires entries only on insert) and an id is cached
-            // before the topic-subscription check, so a connected peer can grow it at wire rate
-            // with validly signed messages on topics we never validate, now for 15 min instead
-            // of 60 s. Accepted: ~200 B per id means ~10 MB per minute of sustained spam from
-            // one peer, bounded by `max_peers`, and nothing else in the node keys on it.
-            .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
-            .build()?;
+        let gossipsub_config = gossipsub_config()?;
         let gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub_config,
@@ -181,10 +203,11 @@ where
         // ingested, so direct/`--relay` setups are unaffected.
         let relay_resolver = hickory_resolver::TokioResolver::builder_with_config(
             resolver_cfg.clone(),
-            hickory_resolver::name_server::TokioConnectionProvider::default(),
+            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
         )
         .with_options(resolver_opts.clone())
-        .build();
+        .build()
+        .map_err(|e| NetworkError::DnsConfig(format!("failed to build relay resolver: {e}")))?;
 
         // Relay client transport + behaviour. Built manually (rather than `.with_relay_client`) so
         // we control transport ordering below.
@@ -210,15 +233,6 @@ where
                     relay_transport
                         .upgrade(Version::V1Lazy)
                         .authenticate(libp2p::noise::Config::new(keypair)?)
-                        // YAMUX BACKEND GUARD (CVE-2026-32314): keep this a bare
-                        // `Config::default()` with NO setters
-                        // (set_max_num_streams / set_receive_window_size /
-                        // set_window_update_mode) and NO `Config::client()`/`::server()`.
-                        // libp2p-yamux 0.47 is dual-backend: a bare default selects the patched
-                        // yamux 0.13.10 (Either::Right); any setter silently switches the
-                        // connection to the yamux 0.12.1 backend
-                        // (Either::Left). Re-review before adding yamux
-                        // config here. See .trivyignore (CVE-2026-32314).
                         .multiplex(libp2p::yamux::Config::default()),
                 )
             })
@@ -315,7 +329,9 @@ where
 fn dns_resolver_config(
 ) -> NetworkResult<(hickory_resolver::config::ResolverConfig, hickory_resolver::config::ResolverOpts)>
 {
-    use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
+    use hickory_resolver::config::{
+        ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts,
+    };
 
     let (cfg, mut opts) = match std::env::var("RAYLS_DNS_SERVER") {
         Ok(server) => {
@@ -325,8 +341,13 @@ fn dns_resolver_config(
             // trust_negative_responses=false: don't cache an early NXDOMAIN/empty (e.g. a query
             // racing dnsmasq startup) as authoritative -- retry instead, so a transient miss
             // doesn't lock a name out for the resolver's cache lifetime.
+            let mut udp = ConnectionConfig::udp();
+            udp.port = addr.port();
+            let mut tcp = ConnectionConfig::tcp();
+            tcp.port = addr.port();
+            let trust_negative_responses = false;
             let name_servers =
-                NameServerConfigGroup::from_ips_clear(&[addr.ip()], addr.port(), false);
+                vec![NameServerConfig::new(addr.ip(), trust_negative_responses, vec![udp, tcp])];
             (ResolverConfig::from_parts(None, vec![], name_servers), ResolverOpts::default())
         }
         Err(_) => hickory_resolver::system_conf::read_system_conf()
@@ -339,4 +360,32 @@ fn dns_resolver_config(
     // arrives in one datagram.
     opts.edns0 = true;
     Ok((cfg, opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The largest IHAVE or IWANT an honest peer sends must fit the control limit the node runs
+    /// with, or receivers refuse it and, after a few refusals, stop gossiping with that peer.
+    #[test]
+    fn control_limit_fits_largest_honest_ihave() {
+        let cfg = gossipsub_config().expect("gossipsub config builds");
+        assert_eq!(cfg.max_control_message_size(), GOSSIP_MAX_CONTROL_MESSAGE_SIZE);
+
+        // default message id: the publisher's base58 peer id and its decimal sequence number
+        let peer = PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
+        let id_len = peer.to_base58().len() + u64::MAX.to_string().len();
+        // one protobuf tag byte and one length byte per id (ids are under 128 bytes)
+        let per_id = id_len + 2;
+        assert!(id_len < 128);
+        let ids = cfg.max_control_messages_sent();
+        // the topic name and the nested message framing of one IHAVE
+        let framing = 1024;
+        assert!(
+            ids * per_id + framing <= cfg.max_control_message_size(),
+            "an IHAVE of {ids} ids of {per_id} B does not fit {} B",
+            cfg.max_control_message_size()
+        );
+    }
 }

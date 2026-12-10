@@ -293,15 +293,14 @@ async fn main() -> eyre::Result<()> {
                 key.public(),
             )),
         })?
-        // CRITICAL: libp2p 0.56 defaults idle_connection_timeout to Duration::ZERO, which makes
-        // the relay drop any connection the instant it has no keep-alive-forcing substream. That
-        // closes peer connections during the brief circuit-setup window (outbound dials then time
-        // out) and tears down active circuits at any idle moment (the destination sees the circuit
-        // stream reset with Stopped(0) ~1ms after it establishes). A relay must never idle-close
-        // its reserving/relaying peers, so disable the idle timeout entirely -- exactly what the
-        // libp2p relay-server example does. (Connections carrying a live reservation/circuit are
-        // kept alive by the relay behaviour anyway; this also protects genuinely-idle ones from
-        // being reaped mid-handshake.)
+        // CRITICAL: the swarm closes a connection once it has had no keep-alive-forcing substream
+        // for `idle_connection_timeout`. On a relay, that drops peer connections during the brief
+        // circuit-setup window (outbound dials then time out) and tears down active circuits at an
+        // idle moment (the destination sees the circuit stream reset with Stopped(0) right after it
+        // establishes). A relay must never idle-close its reserving/relaying peers, so disable the
+        // idle timeout entirely -- exactly what the libp2p relay-server example does. (Connections
+        // carrying a live reservation/circuit are kept alive by the relay behaviour anyway; this
+        // also protects genuinely-idle ones from being reaped mid-handshake.)
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(u64::MAX)))
         .build();
 
@@ -473,10 +472,6 @@ mod tests {
         SwarmBuilder::with_existing_identity(key)
             .with_tokio()
             .with_quic_config(|c| QuicConfig::default().apply(c))
-            // YAMUX BACKEND GUARD (CVE-2026-32314): pass a bare `yamux::Config::default` with no
-            // setters. Any setter (or `yamux::Config::client()/server()`) would flip libp2p-yamux
-            // 0.47's dual backend from the patched yamux 0.13.10 to yamux 0.12.1. See .trivyignore
-            // (CVE-2026-32314).
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .expect("relay client transport")
             .with_behaviour(|_key, relay| RelayClient { relay })
