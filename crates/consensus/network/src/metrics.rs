@@ -1,8 +1,8 @@
 //! Metrics for the network.
 
 use prometheus::{
-    default_registry, register_int_counter_vec_with_registry, register_int_gauge_vec_with_registry,
-    IntCounterVec, IntGaugeVec, Registry,
+    default_registry, register_gauge_vec_with_registry, register_int_counter_vec_with_registry,
+    register_int_gauge_vec_with_registry, GaugeVec, IntCounterVec, IntGaugeVec, Registry,
 };
 
 #[derive(Clone, Debug)]
@@ -17,6 +17,13 @@ pub struct NetworkMetrics {
     pub banned_peers: IntGaugeVec,
     /// peer scores by peer id.
     pub peer_scores: IntGaugeVec,
+    /// gossipsub's own score for each connected peer (`gossipsub::Behaviour::peer_score`).
+    ///
+    /// Scoring runs with every weight at 0 only so that unanswered IWANT promises expire (see
+    /// `neutral_peer_score`), so every series must read 0. Any other value means gossip no longer
+    /// behaves as it does without scoring: a negative score prunes the peer from the mesh, and a
+    /// positive one changes which peers a full mesh keeps.
+    pub gossip_peer_scores: GaugeVec,
     /// Established connections by transport path ("circuit", "relay_direct", "direct_nonrelay").
     ///
     /// In a relayed-only topology "direct_nonrelay" must stay 0: every connection is either a leg
@@ -132,6 +139,12 @@ impl NetworkMetrics {
             peer_scores: register_int_gauge_vec_with_registry!(
                 "peer_scores",
                 "Peer scores by peer id",
+                &["peer_id", "kad_type"],
+                registry
+            )?,
+            gossip_peer_scores: register_gauge_vec_with_registry!(
+                "gossip_peer_scores",
+                "gossipsub score by connected peer id; must stay 0 (neutral scoring)",
                 &["peer_id", "kad_type"],
                 registry
             )?,

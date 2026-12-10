@@ -78,11 +78,20 @@ where
         // `run()` and the `dial_peer_addr_failures` counter is event-driven, not refreshed here.)
         let mut peer_addr_metrics_refresh = tokio::time::interval(Duration::from_secs(15));
 
+        // Refresh `gossip_peer_scores`, an alarm that must read 0 for every peer, once a minute
+        // (every 2 s in unit tests, so they need not wait for it).
+        const GOSSIP_SCORE_METRICS_INTERVAL: Duration =
+            Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+        let mut gossip_score_metrics_refresh = tokio::time::interval(GOSSIP_SCORE_METRICS_INTERVAL);
+
         loop {
             tokio::select! {
                 _ = relay_retry.tick() => {
                     self.retry_relay_reservations();
                 }
+                _ = gossip_score_metrics_refresh.tick() => {
+                    self.refresh_gossip_score_metrics();
+                },
                 _ = peer_addr_metrics_refresh.tick() => {
                     self.refresh_peer_addr_metrics();
                     self.refresh_relay_set_metrics();
