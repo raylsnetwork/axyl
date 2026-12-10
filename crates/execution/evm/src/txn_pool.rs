@@ -1126,4 +1126,55 @@ mod tests {
         assert!(inner.validate_stateless(TransactionOrigin::External, &ok).is_ok());
         assert!(rls_stateless_checks(&inner, TransactionOrigin::External, &ok).is_ok());
     }
+
+    /// The minimum tip is scaled to RLS on purpose, so the parity test can't cover it: who is
+    /// exempt follows reth's `is_local` (origin, `--txpool.locals`, `--txpool.nolocals`).
+    #[test]
+    fn rls_minimum_tip_exemption_follows_reth_local_rules() {
+        let listed = PrivateKeySigner::random();
+        let other = PrivateKeySigner::random();
+        let validator = |no_exemptions: bool| {
+            reth_transaction_pool::validate::EthTransactionValidatorBuilder::new(
+                MockEthProvider::default().with_genesis_block(),
+                EthEvmConfig::mainnet(),
+            )
+            // 1 gwei of USDr tip is 552 gwei of RLS; `base` tips 1 gwei, so it is too low
+            .with_minimum_priority_fee(Some(1_000_000_000))
+            .with_local_transactions_config(reth_transaction_pool::LocalTransactionConfig {
+                no_exemptions,
+                local_addresses: [listed.address()].into_iter().collect(),
+                propagate_local_transactions: true,
+            })
+            .build::<EthPooledTransaction, _>(InMemoryBlobStore::default())
+        };
+        let from_other = pooled(base(0), &other);
+        let from_listed = pooled(base(0), &listed);
+        let cases = [
+            ("External, unlisted sender", TransactionOrigin::External, &from_other, false),
+            ("Local (RPC)", TransactionOrigin::Local, &from_other, true),
+            ("External, listed sender", TransactionOrigin::External, &from_listed, true),
+        ];
+        let inner = validator(false);
+        for (name, origin, tx, exempt) in &cases {
+            let result = rls_stateless_checks(&inner, *origin, tx);
+            if *exempt {
+                assert!(result.is_ok(), "{name}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(InvalidPoolTransactionError::PriorityFeeBelowMinimum { minimum_priority_fee })
+                        if minimum_priority_fee == 1_000_000_000 * rls_flavour::RLS_PER_USDR),
+                    "{name}: {result:?}"
+                );
+            }
+        }
+        // `--txpool.nolocals`: no one is exempt
+        let inner = validator(true);
+        for (name, origin, tx, _) in &cases {
+            let result = rls_stateless_checks(&inner, *origin, tx);
+            assert!(
+                matches!(result, Err(InvalidPoolTransactionError::PriorityFeeBelowMinimum { .. })),
+                "{name} with no exemptions: {result:?}"
+            );
+        }
+    }
 }
