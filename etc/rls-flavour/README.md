@@ -230,3 +230,10 @@ imported.
     because revm applies their authorizations after the recipient check. The precompile rule also
     refuses the burn address `0x…dead`. Integrator docs must say all this.
 17. **Not measured.** State-root cost at mainnet load; MetaMask Mobile.
+18. **The pool copies reth's stateless checks.** `rls_stateless_checks` is a hand-kept copy of
+    `validate_stateless`; its test pins the known checks but can't see one reth adds later, so
+    every reth bump needs a re-diff. Production should drop the copy: a second
+    `EthTransactionValidator` whose client reports the RLS chain id, with no tx fee cap and the
+    minimum tip scaled to RLS, fed `on_new_head_block` like the first, and call its
+    `validate_stateless`. Not covered by the test today: EIP-7825 (`tx_gas_limit_cap`; Osaka is off
+    on Rayls) and a type-4 tx before Prague.

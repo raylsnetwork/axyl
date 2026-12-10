@@ -308,9 +308,10 @@ fn drop_unexecutable_rls_txns(
 /// The stateless checks reth's validator runs (`EthTransactionValidator::validate_stateless`)
 /// except the chain id and the local USDr fee cap, with the minimum tip scaled to RLS. A
 /// transaction that passes the pool but fails in revm is skipped without paying, so these must
-/// match: `rls_stateless_matches_reth` in the tests runs malformed transactions through both
-/// and fails if a reth upgrade adds a check this copy lacks. Checked against reth 2.0. reth's
-/// optional `additional_stateless_validation` hook is not run here: axyl doesn't set one.
+/// match. `rls_stateless_matches_reth` pins the known checks against reth's own; it can't see a
+/// check reth adds later, so re-diff this against `validate_stateless` on every reth bump.
+/// Checked against reth 2.0. reth's optional `additional_stateless_validation` hook is not run
+/// here: axyl doesn't set one.
 fn rls_stateless_checks<Client, Evm>(
     inner: &EthTransactionValidator<Client, EthPooledTransaction, Evm>,
     origin: TransactionOrigin,
