@@ -44,6 +44,10 @@ mod types;
 #[path = "../tests/network_tests.rs"]
 mod network_tests;
 
+#[cfg(test)]
+#[path = "../tests/gossip_promises.rs"]
+mod gossip_promises;
+
 /// The network type for consensus messages.
 ///
 /// The primary and workers use separate instances of this network to reliably send messages to
