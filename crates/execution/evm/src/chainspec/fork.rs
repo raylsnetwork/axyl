@@ -71,12 +71,14 @@ hardfork!(
         /// the old request stays.
         CertifiedTipV1,
         /// Reset the revm journal after a transaction that fails in the EVM (a batch transaction
-        /// the block builder skips), as upstream revm does. Without the reset the journal keeps
-        /// a raised transaction id, and the next transaction that succeeds in the same block
-        /// sees an account it loaded as missing as cold again on the second access. It pays
-        /// 2,500 gas more, and an account it created loses the mark "created in this
-        /// transaction", so a `SELFDESTRUCT` in the same transaction does not remove it. Gated
-        /// because it changes the gas and the state of such a transaction.
+        /// the block builder skips), as upstream revm does. On reth 1.11 (revm 34) the journal
+        /// kept a raised transaction id without the reset, and the next transaction that
+        /// succeeded in the same block saw an account it loaded as missing as cold again on the
+        /// second access: 2,500 gas more, and an account it created lost the mark "created in
+        /// this transaction", so a `SELFDESTRUCT` in the same transaction did not remove it.
+        /// revm 36 does not have the cause, so on this version the result is the same with and
+        /// without the reset. The fork is kept so that both versions accept the same schedule
+        /// and stamp the same version byte.
         JournalResetAfterFailedTx,
     }
 );
