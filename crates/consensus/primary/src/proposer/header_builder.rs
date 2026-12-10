@@ -6,28 +6,14 @@ use crate::{
 use rayls_consensus_primary_metrics::PrimaryMetrics;
 use rayls_infrastructure_storage::ProposerStore;
 use rayls_infrastructure_types::{
-    now, now_in_millis, AuthorityIdentifier, Certificate, Database, Epoch, Hash as _, Header,
-    RaylsSender, Round,
+    now, AuthorityIdentifier, Certificate, Database, Epoch, Hash as _, Header, RaylsSender, Round,
 };
 use std::{collections::VecDeque, sync::Arc};
 use tokio::{
     sync::oneshot,
-    time::{sleep, Duration},
+    time::{sleep, Duration, Instant},
 };
-#[cfg(feature = "dev-single-node-setup")]
-use tracing::warn;
 use tracing::{debug, enabled, error, info, trace};
-
-/// Largest backward wall-clock step the proposer tolerates (dev only) by clamping
-/// the proposal timestamp to stay monotonic, instead of failing.
-///
-/// `now_in_millis()` is wall-clock (`SystemTime`) and can legitimately step
-/// backward on NTP / VM time-sync corrections. On a single-validator dev chain
-/// running inside WSL2 or a VM the corrections can be large (tens of seconds) and
-/// frequent because the node runs as fast as the CPU allows. Production keeps the
-/// original strict behavior: any backward step fails the round (epoch restart).
-#[cfg(feature = "dev-single-node-setup")]
-const MAX_CLOCK_REGRESSION_MS: u64 = 60_000; // WSL2/VM time-sync jitter on fast dev chains
 
 impl<DB: Database> Proposer<DB> {
     /// Make a new header, store it in the proposer store, and forward it to the certifier.
@@ -198,64 +184,19 @@ impl<DB: Database> Proposer<DB> {
 
         // Update the metrics
         self.consensus_bus.primary_metrics().node_metrics.current_round.set(self.round as i64);
-        // Production: strict monotonicity — any backward wall-clock step fails the
-        // round (triggers an epoch restart). Unchanged from before dev mode.
-        #[cfg(not(feature = "dev-single-node-setup"))]
-        let current_timestamp = {
-            let current_timestamp = now_in_millis();
-            if let Some(t) = &self.last_round_timestamp {
-                if current_timestamp < *t {
-                    // this error will trigger a epoch restart
-                    return Err(ProposerError::OldTimestamp(current_timestamp, *t));
-                }
-
-                self.consensus_bus
-                    .primary_metrics()
-                    .node_metrics
-                    .proposal_latency
-                    .with_label_values(&[&reason])
-                    .observe(Duration::from_millis(current_timestamp - t).as_secs_f64());
-            }
-            current_timestamp
-        };
-
-        // Dev (single-node): tolerate large/frequent NTP/VM time-sync jitter by
-        // clamping benign backward steps to stay monotonic instead of dying.
-        #[cfg(feature = "dev-single-node-setup")]
-        let current_timestamp = {
-            let mut current_timestamp = now_in_millis();
-            if let Some(t) = self.last_round_timestamp {
-                if current_timestamp < t {
-                    let backward_ms = t - current_timestamp;
-                    if backward_ms > MAX_CLOCK_REGRESSION_MS {
-                        // Clock is grossly wrong — refuse rather than emit a wildly
-                        // back-dated block. Surfaces as a critical exit.
-                        return Err(ProposerError::OldTimestamp(current_timestamp, t));
-                    }
-                    // Benign backward step (NTP / VM time-sync, common under load):
-                    // hold the timestamp monotonic instead of dying. Block time must
-                    // never move backward, and a clock blip must not kill the node.
-                    warn!(
-                        target: "primary::proposer",
-                        now_ms = current_timestamp,
-                        last_ms = t,
-                        backward_ms,
-                        "wall clock stepped backward; clamping proposal timestamp to stay monotonic"
-                    );
-                    current_timestamp = t;
-                }
-
-                self.consensus_bus
-                    .primary_metrics()
-                    .node_metrics
-                    .proposal_latency
-                    .with_label_values(&[&reason])
-                    .observe(Duration::from_millis(current_timestamp - t).as_secs_f64());
-            }
-            current_timestamp
-        };
-
-        self.last_round_timestamp = Some(current_timestamp);
+        // Monotonic clock: a wall-clock step (NTP, VM pause, host suspend) must
+        // not fail the round. The header's own `created_at` is kept consistent
+        // with its parents in `propose_header`.
+        let proposed_at = Instant::now();
+        if let Some(last) = self.last_proposal_at {
+            self.consensus_bus
+                .primary_metrics()
+                .node_metrics
+                .proposal_latency
+                .with_label_values(&[&reason])
+                .observe(proposed_at.duration_since(last).as_secs_f64());
+        }
+        self.last_proposal_at = Some(proposed_at);
         debug!(target: "primary::proposer", authority=?self.authority_id, round=self.round, "advanced round - proposing next block...");
 
         // oneshot channel to spawn a task

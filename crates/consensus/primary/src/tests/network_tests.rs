@@ -1279,6 +1279,46 @@ fn test_requested_authorities_stay_within_the_decoding_limit() {
     }
 }
 
+/// Issue #456: decoding a vote request refuses more than MAX_VOTE_PARENTS parents, before the
+/// sender is known, while a list at the bound still decodes.
+#[test]
+fn test_vote_request_decode_bounds_parents() {
+    use super::message::MAX_VOTE_PARENTS;
+    use rayls_infrastructure_types::try_decode;
+
+    let request = |count: usize| PrimaryRequest::Vote {
+        header: Default::default(),
+        parents: vec![Certificate::default(); count],
+    };
+    let parents = |bytes: &[u8]| match try_decode::<PrimaryRequest>(bytes) {
+        Ok(PrimaryRequest::Vote { parents, .. }) => Ok(parents.len()),
+        Ok(other) => panic!("decoded as another request: {other:?}"),
+        Err(e) => Err(e.to_string()),
+    };
+    let refused = |bytes: &[u8], what: &str| {
+        let err = parents(bytes).expect_err(what);
+        assert!(err.contains("parents"), "{what}: refused for the wrong reason: {err}");
+    };
+
+    assert_eq!(parents(&encode(&request(MAX_VOTE_PARENTS))), Ok(MAX_VOTE_PARENTS));
+
+    // One over the bound fits well under the message limit, and is refused.
+    let over = encode(&request(MAX_VOTE_PARENTS + 1));
+    assert!(over.len() < LibP2pConfig::default().max_rpc_message_size);
+    refused(&over, "one parent over the bound");
+
+    // The parents are the last field, so the list length is the last byte of an empty list.
+    // A declared length over the bound is refused before any certificate is read, so the
+    // refusal names the bound rather than the missing certificates.
+    let empty = encode(&request(0));
+    assert_eq!(empty.last(), Some(&0));
+    for declared in [MAX_VOTE_PARENTS + 1, bcs::MAX_SEQUENCE_LENGTH] {
+        let mut bytes = empty[..empty.len() - 1].to_vec();
+        bytes.extend(uleb128(declared));
+        refused(&bytes, "declared length over the bound");
+    }
+}
+
 /// Serialized roaring bitmap made of `containers` full run containers.
 ///
 /// Each container holds every value of its 16-bit range, using the portable run-container format.

@@ -30,6 +30,7 @@ pub(crate) use block::*;
 pub(crate) use config::*;
 pub(crate) use context::*;
 pub(crate) use factory::*;
+pub(crate) use hardforks::apply_activated_migrations;
 
 use crate::{
     evm::handler::{RaylsEvmHandler, RlsGas},
@@ -177,15 +178,15 @@ where
     /// Run one transaction and take its state changes out of the journal.
     ///
     /// A transaction that fails here (not valid: a used nonce, not enough balance, ...) leaves
-    /// no state changes: revm discards them and raises the journal's transaction id. Before the
-    /// `JournalResetAfterFailedTx` fork the journal is left like that, and the next transaction
-    /// that succeeds in the same block runs with transaction id 1. revm 34 gives an account it
-    /// loads as missing the id of the first such load in the process, normally 0, so the second
-    /// access to such an address in that transaction counts as cold again. Two effects: it costs
-    /// 2,500 gas more, and an account the transaction created loses the mark "created in this
-    /// transaction", so a `SELFDESTRUCT` in the same transaction does not remove it. From the
-    /// fork on, the journal is reset after a failed transaction too, which is what revm's own
-    /// `transact` does.
+    /// no state changes: revm discards them and raises the journal's transaction id. From the
+    /// `JournalResetAfterFailedTx` fork on, the journal is reset after a failed transaction
+    /// too, which is what revm's own `transact` does.
+    ///
+    /// On reth 1.11 (revm 34) the missing reset changed the next transaction that succeeded in
+    /// the same block: 2,500 gas more for a second access to an account it loaded as missing,
+    /// and a contract it created was not removed by a `SELFDESTRUCT` in that transaction. On
+    /// revm 36 the result is the same with and without the reset (see the tests), so here the
+    /// fork only keeps the code path the same as on the old version.
     fn transact_raw(&mut self, mut tx: Self::Tx) -> Result<ResultAndState, Self::Error> {
         let simulating = self.cfg.disable_base_fee;
         let rls = match rls_gas(&mut tx, self.cfg.chain_id, self.block.basefee, simulating) {

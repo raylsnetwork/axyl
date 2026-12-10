@@ -3,7 +3,8 @@
 Scripted historical replay from a Rayls snapshot into a fresh archive datadir.
 
 `rayls-replay` rebuilds a full (unpruned) execution datadir by re-executing every
-block of a snapshot on a clean reth environment. The snapshot's reth datadir is
+block of a snapshot on a clean reth environment. With `--prune-full` it prunes that
+datadir at the end, for a node that runs with `--full` (see below). The snapshot's reth datadir is
 read as a totally-ordered execution plan; the consensus DB supplies the batch
 payloads. Correctness is gated on a per-block state-root match against the
 snapshot. On completion the rebuilt datadir is ready to boot via
@@ -17,12 +18,13 @@ snapshot. On completion the rebuilt datadir is ready to boot via
 
 ## How it works
 
-The replay is a single-reader, single-writer pipeline over two reth environments:
+The replay is a single-reader, single-writer pipeline:
 
-- **snapshot env** (read-only): the authoritative source. Supplies the canonical
-  header for every block and the committed close-epoch withdrawals tally.
-- **archive env** (read-write): the target. Each block is rebuilt on top of the
-  archive's growing state.
+- **snapshot reader** (read-only): the authoritative source. Supplies the canonical
+  header for every block and the committed close-epoch withdrawals tally. It is not
+  a node environment. See [The snapshot is only read](#the-snapshot-is-only-read).
+- **archive env** (read-write): the target, a full reth environment. Each block is
+  rebuilt on top of the archive's growing state.
 
 ```mermaid
 sequenceDiagram
@@ -31,7 +33,7 @@ sequenceDiagram
     participant Chan as Bounded channel
     participant Exec as Executor loop
     participant Arch as Archive env
-    participant Snap as Snapshot env
+    participant Snap as Snapshot reader
 
     Note over Prod,Snap: plan derivation, overlaps execution
     loop each window
@@ -111,6 +113,46 @@ must be empty; reth initializes its EVM DB from genesis.
 Full per-block detail is written to `<archive-out>/rayls-replay.log` (honors
 `RUST_LOG`). stdout shows calm progress and warnings only.
 
+### The snapshot is only read
+
+The replay does not change the snapshot datadir. This matters most when the
+snapshot was written by an older reth version: start-up code from a newer reth
+(consistency check, history heal, unwind) can damage it.
+
+- `db/` and `consensus-db/` are opened read-only and exclusive (`MDBX_RDONLY`,
+  `MDBX_EXCLUSIVE`). `static_files/` and the consensus cold tier are opened
+  read-only. The snapshot's `rocksdb/` is not opened at all.
+- Nothing is repaired, unwound or created. No table, no directory, no lock file
+  of reth.
+- From `db/` and `static_files/` the replay reads only the headers, the
+  `BlockWithdrawals` table and the `Finish` stage checkpoint. These have the same
+  layout in reth 1.11 and reth 2.0, so a reth 2.0 build can replay a reth 1.11
+  snapshot.
+- The snapshot tip is the `Finish` checkpoint. Headers above it (a node stopped in
+  the middle of a save) are ignored.
+
+What this means when you run it:
+
+- The snapshot must not be in use. On a writable snapshot directory a snapshot
+  that a running node holds is refused, and so is a second replay on the same
+  snapshot.
+- On a read-only mount MDBX works without its lock file. Two replays can then
+  read the same snapshot at the same time, which is harmless. The check for a
+  running node may not work there either, so make sure no node uses the snapshot.
+- A snapshot that needs a repair is refused with an error that names the problem.
+  Examples: MDBX needs a recovery (the node was killed, or the files were copied
+  from a running node), or the header files end before the last saved block. Fix a
+  copy first, for example with `rayls-db-inspect --recover` for the consensus DB.
+- `--archive-out` must not be the snapshot datadir or a directory inside it.
+- MDBX keeps a lock file, `mdbx.lck`, next to each `mdbx.dat`. It holds no data.
+  A read-only open still sets its length (so its change time moves), and creates
+  it, empty, if the snapshot came without one.
+- On a read-only filesystem (a read-only mount) the replay works with and without
+  the lock file, and nothing is touched.
+- A snapshot directory that is write-protected by permissions on a writable
+  filesystem is a special case: there the lock file must already exist. Put an
+  empty `mdbx.lck` next to each `mdbx.dat`.
+
 ### Config resolution
 
 `genesis.yaml` and `parameters.yaml` are read from the snapshot datadir
@@ -120,7 +162,7 @@ no embedded fallback. The committee is read from the on-chain `ConsensusRegistry
 at the archive tip (as the live node does), so no `committee.yaml` is needed and
 committee rotations are tracked.
 
-`--network` selects the baked-in Rayls hardfork schedule applied to both envs
+`--network` selects the baked-in Rayls hardfork schedule the blocks are rebuilt with
 (the node's `--network` flag); its chain-id must match the snapshot genesis or
 the boot refuses. To replay a network that historically ran a different
 schedule, pass `--config-file <PATH> --subnet <NAME>` (the node's network
@@ -152,7 +194,7 @@ resume from the unwound tip. Use this to retry a run that diverged partway.
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--snapshot-datadir <PATH>` | required | Snapshot rayls datadir (`db/`, `consensus-db/`, `genesis/`). |
-| `--archive-out <PATH>` | required | Fresh datadir to rebuild into. |
+| `--archive-out <PATH>` | required | Fresh datadir to rebuild into. Not the snapshot datadir and not inside it. |
 | `--consensus-db <PATH>` | `<snapshot>/consensus-db` | Override consensus DB path. |
 | `--genesis <PATH>` | `<snapshot>/genesis/genesis.yaml` | Override genesis YAML. Must exist (no embedded fallback). |
 | `--parameters <PATH>` | `<snapshot>/parameters.yaml` | Override parameters YAML. Must exist (no embedded fallback). Sets `basefee_address`, critical for state parity. |
@@ -162,9 +204,10 @@ resume from the unwound tip. Use this to retry a run that diverged partway.
 | `--from-block <N>` | `1` | First block to replay (inclusive). |
 | `--to-block <N>` | snapshot tip | Last block to replay (inclusive). Clamped to the tip. |
 | `--unwind-to <BLOCK>` | off | Unwind the archive to this block and exit. |
+| `--prune-full` | off | Prune the archive once at the end, the way a node with `--full` does. For a datadir a pruned node will start on. |
 | `--verify-every-block` | off | Verify the state root after every block, not just epoch boundaries. |
 | `--progress-interval <N>` | `500` | Emit a progress line every N blocks. |
-| `--storage-v2 <BOOL>` | `true` | v2 storage layout (`static_files` + RocksDB), matching `--storage.v2` snapshots. |
+| `--storage-v2 <BOOL>` | `true` | Storage layout of the archive that is written: v2 (`static_files` + RocksDB), as nodes run with `--storage.v2`. |
 | `--persistence-threshold <N>` | `512` | Deferred-persistence flush threshold, in blocks. |
 | `--log-file <PATH>` | `<archive-out>/rayls-replay.log` | Full async log file. |
 
@@ -174,6 +217,35 @@ On success the archive datadir contains the rebuilt EVM `db/` plus the snapshot'
 consensus and config artifacts (`consensus-db/`, `genesis/`, `parameters.yaml`,
 `node-info.yaml`, `node-keys/`, `network-config/`), copied so the datadir is
 self-contained for Observer boot.
+
+### A datadir for a pruned node (`--prune-full`)
+
+A replay writes a full datadir. A node with `--full` (a validator) that starts on it prunes the
+whole chain in one run, right after its first saved block. That run has no limit, and no block
+reaches the disk while it runs. Measured on a laptop: 6 minutes for 15 million blocks and 9
+minutes for 25 million.
+
+With `--prune-full` the replay does that prune itself as its last step. The node then starts
+with nothing left to prune. Do not use the flag for an archive node or an Observer that must
+serve old state: they need the full data.
+
+The prune runs only on a run that reaches the last block. It is one call into reth, so the tool
+only logs `still pruning` every 10 seconds, with no counts.
+
+A stop signal (SIGTERM, ctrl-c) cannot interrupt the prune. The prune finishes first, then the
+tool exits without the artifact copy. Run it again with the same flags to finish. With Docker,
+set a stop timeout longer than the prune (`docker stop -t 1200`): the default of 10 seconds
+ends in a kill in the middle of the prune.
+
+A pruned datadir is final for this tool:
+
+- A second run with nothing left to replay works (checked on a pruned mainnet rebuild).
+- `--unwind-to` is refused. An unwind needs the pruned data.
+- Adding blocks is refused (a newer snapshot, or a higher `--to-block`). The replay would write
+  the senders of the new blocks next to static files that the prune removed.
+
+So replay to the block you want first, and prune on that last run. `--prune-full` cannot be
+combined with `--unwind-to`.
 
 ## Module layout
 
@@ -189,7 +261,7 @@ self-contained for Observer boot.
 | `error.rs` | `ReplayError` surface. |
 
 The archive-specific execution support (`new_for_archive_replay`, `unwind_to`,
-the from-leaves heal, and the replay accessors) lives in
+the from-leaves heal, the replay accessors, and the read-only `SnapshotReader`) lives in
 `crates/execution/evm` behind the off-by-default `archive-replay` feature, so the
 live node is unaffected.
 
@@ -200,6 +272,6 @@ live node is unaffected.
   and the schedule-record cross-check (when the snapshot has a record) surface
   the common cases up front; anything they cannot see still diverges state
   silently at the first affected block. `verify_chainspec_compatibility` checks
-  genesis agreement between the two envs.
+  that the archive's genesis block is the snapshot's genesis block.
 - Replay is sequential and CPU-bound on execution plus state-root computation;
   speculative prewarming is disabled because it is wasted work here.

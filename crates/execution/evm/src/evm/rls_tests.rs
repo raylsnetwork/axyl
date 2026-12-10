@@ -132,10 +132,7 @@ fn test_state(user_rls: U256) -> State<CacheDB<EmptyDBTyped<Infallible>>> {
     );
     db.insert_account_storage(RLS_TOKEN, balance_slot(RECIPIENT), U256::from(10u128.pow(21)))
         .unwrap();
-    let mut state =
-        State::builder().with_database(db).with_bundle_update().without_state_clear().build();
-    state.set_state_clear_flag(true);
-    state
+    State::builder().with_database(db).with_bundle_update().build()
 }
 
 /// Runs `txs` in order on one EVM (as a block does), committing each result like
@@ -237,9 +234,10 @@ fn gas_refund_is_paid_back_in_rls() {
     tx.kind = TxKind::Call(CLEARER);
     tx.gas_limit = 60_000;
     let (result, before, after) = run(tx);
-    let ExecutionResult::Success { gas_refunded, gas_used, .. } = result else {
+    let ExecutionResult::Success { gas, .. } = result else {
         panic!("clearing a slot succeeds: {result:?}");
     };
+    let (gas_refunded, gas_used) = (gas.final_refunded(), gas.used());
     assert!(gas_refunded > 0, "clearing a set slot earns a refund");
     assert_eq!(total(before), total(after));
     // gas_used is net of the refund; the sender pays exactly that, the rest comes back

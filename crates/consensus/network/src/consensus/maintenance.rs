@@ -7,7 +7,9 @@ use crate::{
     types::NetworkEvent,
     ConsensusNetwork,
 };
+use prometheus::core::Collector as _;
 use rayls_infrastructure_types::{Database, RaylsSender};
+use std::collections::HashSet;
 use tracing::warn;
 
 impl<Req, Res, DB, Events> ConsensusNetwork<Req, Res, DB, Events>
@@ -177,6 +179,41 @@ where
         reservation_gauge.reset();
         for (addr, active) in reservation_entries {
             reservation_gauge.with_label_values(&[addr.as_str()]).set(active);
+        }
+    }
+
+    /// Publish gossipsub's score for every connected peer as `gossip_peer_scores{peer_id,
+    /// kad_type}`, and drop the series of peers of this swarm that are no longer connected.
+    /// Every value must be 0 (see `NetworkMetrics::gossip_peer_scores`).
+    pub(super) fn refresh_gossip_score_metrics(&self) {
+        let gauge = &self.network_metrics.gossip_peer_scores;
+        let gossipsub = &self.swarm.behaviour().gossipsub;
+        let mut current = HashSet::new();
+        for peer_id in self.swarm.connected_peers() {
+            if let Some(score) = gossipsub.peer_score(peer_id) {
+                let peer_id = peer_id.to_string();
+                gauge.with_label_values(&[peer_id.as_str(), self.network_label]).set(score);
+                current.insert(peer_id);
+            }
+        }
+
+        // The vec is shared by the primary and worker swarms, so remove only this swarm's departed
+        // peers instead of resetting it.
+        let departed: Vec<String> = gauge
+            .collect()
+            .iter()
+            .flat_map(|family| family.get_metric())
+            .filter_map(|metric| {
+                let label = |name: &str| {
+                    metric.get_label().iter().find(|l| l.get_name() == name).map(|l| l.get_value())
+                };
+                let peer_id = label("peer_id")?;
+                (label("kad_type") == Some(self.network_label) && !current.contains(peer_id))
+                    .then(|| peer_id.to_string())
+            })
+            .collect();
+        for peer_id in departed {
+            let _ = gauge.remove_label_values(&[peer_id.as_str(), self.network_label]);
         }
     }
 

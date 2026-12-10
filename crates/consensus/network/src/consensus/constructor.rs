@@ -29,6 +29,71 @@ use std::{
 /// far above the 60 s default.
 const GOSSIP_DUPLICATE_CACHE_TIME: Duration = Duration::from_secs(15 * 60);
 
+/// Gossipsub peer scoring that keeps every peer's score at exactly 0.
+///
+/// Scoring is enabled only for its heartbeat bookkeeping. When a peer advertises a message id
+/// (IHAVE) that this node has not seen, gossipsub asks for it (IWANT) and records a promise that
+/// the peer will deliver it within `iwant_followup_time`. The only code that removes a promise
+/// whose message never arrives is the broken-promise check on each heartbeat, and gossipsub runs
+/// it only while scoring is active. Without scoring, a peer that keeps advertising fresh ids it
+/// never sends grows the promise map without bound (up to `max_ihave_length` ids per peer per
+/// heartbeat), and the entries outlive its connection. This holds up to libp2p-gossipsub 0.50.1;
+/// when upgrading, check whether gossipsub now expires promises without scoring, and if so drop
+/// this helper and the per-message delivery records it costs.
+///
+/// Every weight is 0 and no topic is scored, so the score stays 0 whatever a peer does. With
+/// scoring disabled, gossipsub reads every peer's score as 0, so at 0 the mesh, IHAVE/IWANT,
+/// publish and graylist decisions are the ones made without scoring. The thresholds are set so
+/// that none of them triggers at 0: the library defaults are not neutral (IP colocation alone
+/// sends a peer on a shared host below the gossip and publish thresholds). Penalties and bans
+/// stay with the peer manager.
+///
+/// Every field is spelled out, without `..Default::default()`: a gossipsub release that adds a
+/// score term with a non-zero default weight must fail to compile here rather than move scores
+/// off 0. A score that carries no information is not kept after the peer disconnects
+/// (`retain_score` 0), so the cost is the score's per-message delivery record, kept for 2 minutes
+/// (~400 B per message). gossipsub creates that record before it checks the topic subscription,
+/// so a peer sending validly signed messages on topics this node never joined fills it at wire
+/// rate, not at the honest message rate: the same exposure as the duplicate cache
+/// ([`GOSSIP_DUPLICATE_CACHE_TIME`]), held for 2 minutes instead of 15.
+fn neutral_peer_score() -> (gossipsub::PeerScoreParams, gossipsub::PeerScoreThresholds) {
+    // The thresholds, counts and decays next to a weight of 0 have no effect; they are set only
+    // because every field is spelled out. Tuning them changes nothing.
+    let params = gossipsub::PeerScoreParams {
+        // no per-topic scores (P1-P4)
+        topics: HashMap::new(),
+        topic_score_cap: 0.0,
+        // P5: application score
+        app_specific_weight: 0.0,
+        // P6: peers sharing an IP
+        ip_colocation_factor_weight: 0.0,
+        ip_colocation_factor_threshold: 10.0,
+        ip_colocation_factor_whitelist: HashSet::new(),
+        // P7: broken promises and GRAFTs during backoff
+        behaviour_penalty_weight: 0.0,
+        behaviour_penalty_threshold: 0.0,
+        behaviour_penalty_decay: 0.2,
+        // messages dropped from a slow peer's send queue
+        slow_peer_weight: 0.0,
+        slow_peer_threshold: 0.0,
+        slow_peer_decay: 0.2,
+        decay_interval: Duration::from_secs(1),
+        decay_to_zero: 0.1,
+        retain_score: Duration::ZERO,
+    };
+    // gossipsub acts on `score < threshold`. The negative thresholds sit far below any score, so
+    // none of them would trigger even if a weight became non-zero by mistake; the two that must be
+    // >= 0 are exactly 0, which a score of 0 does not fall below.
+    let thresholds = gossipsub::PeerScoreThresholds {
+        gossip_threshold: -1e12,
+        publish_threshold: -1e12,
+        graylist_threshold: -1e12,
+        accept_px_threshold: 0.0,
+        opportunistic_graft_threshold: 0.0,
+    };
+    (params, thresholds)
+}
+
 impl<Req, Res, DB, Events> ConsensusNetwork<Req, Res, DB, Events>
 where
     Req: RLMessage,
@@ -135,11 +200,16 @@ where
             // one peer, bounded by `max_peers`, and nothing else in the node keys on it.
             .duplicate_cache_time(GOSSIP_DUPLICATE_CACHE_TIME)
             .build()?;
-        let gossipsub = gossipsub::Behaviour::new(
+        let mut gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub_config,
         )
         .map_err(NetworkError::GossipBehavior)?;
+        // Expires IWANT promises that are never answered; scores stay 0 (see the helper).
+        let (score_params, score_thresholds) = neutral_peer_score();
+        gossipsub
+            .with_peer_score(score_params, score_thresholds)
+            .map_err(NetworkError::EnablePeerScoreBehavior)?;
 
         let rayls_codec =
             RLCodec::<Req, Res>::new(network_config.libp2p_config().max_rpc_message_size);
@@ -339,4 +409,42 @@ fn dns_resolver_config(
     // arrives in one datagram.
     opts.edns0 = true;
     Ok((cfg, opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The promise-expiry fix relies on every peer's gossipsub score staying exactly 0: no scored
+    /// topic, every weight 0, and no threshold that a score of 0 falls below. A weight edited to
+    /// gossipsub's default would still expire promises, but a broken promise would then push an
+    /// honest peer below the gossip threshold and cut gossip with it.
+    #[test]
+    fn neutral_peer_score_never_moves_or_acts_on_a_score() {
+        let (params, thresholds) = neutral_peer_score();
+        params.validate().expect("params pass gossipsub's validation");
+        thresholds.validate().expect("thresholds pass gossipsub's validation");
+
+        assert!(params.topics.is_empty(), "a scored topic adds P1-P4 to the score");
+        for (name, weight) in [
+            ("app_specific_weight", params.app_specific_weight),
+            ("ip_colocation_factor_weight", params.ip_colocation_factor_weight),
+            ("behaviour_penalty_weight", params.behaviour_penalty_weight),
+            ("slow_peer_weight", params.slow_peer_weight),
+        ] {
+            assert!(weight == 0.0, "{name} is {weight}, must be 0");
+        }
+        assert_eq!(params.retain_score, Duration::ZERO, "a zero score is not worth keeping");
+
+        // gossipsub acts on `score < threshold`; a score of 0 must trigger none of them
+        for (name, threshold) in [
+            ("gossip", thresholds.gossip_threshold),
+            ("publish", thresholds.publish_threshold),
+            ("graylist", thresholds.graylist_threshold),
+            ("accept_px", thresholds.accept_px_threshold),
+            ("opportunistic_graft", thresholds.opportunistic_graft_threshold),
+        ] {
+            assert!(threshold <= 0.0, "{name} threshold {threshold} would act on a score of 0");
+        }
+    }
 }
