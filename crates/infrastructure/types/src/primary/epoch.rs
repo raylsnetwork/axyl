@@ -87,7 +87,15 @@ impl EpochRecord {
         }
         if self.has_duplicate_committee_key() {
             // The quorum is counted over this committee, so a key listed more than once would
-            // count one signer as several.
+            // count one signer as several. No genuine record repeats a key, so this one was made
+            // up by whoever signed it.
+            tracing::warn!(
+                target: "epoch-manager",
+                epoch = self.epoch,
+                epoch_hash = %cert.epoch_hash,
+                listed_keys = self.committee.len(),
+                "refusing epoch record whose committee lists a key more than once",
+            );
             return false;
         }
 
@@ -118,6 +126,8 @@ impl EpochRecord {
     }
 
     /// Return true if a key appears more than once in the committee, whatever its order.
+    /// Decoded records are sorted, but records built in memory (the epoch manager's own
+    /// certificate among them) may not be, so this must not rely on adjacent keys.
     fn has_duplicate_committee_key(&self) -> bool {
         let mut seen = HashSet::with_capacity(self.committee.len());
         !self.committee.iter().all(|key| seen.insert(key))

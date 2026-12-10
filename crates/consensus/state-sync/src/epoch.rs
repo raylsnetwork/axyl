@@ -65,6 +65,8 @@ pub fn epoch_committee_valid(epoch_rec: &EpochRecord, committee: &[BlsPublicKey]
                 // A record may omit a few members that were booted, never most of them: its
                 // committee must still be a super-majority of the one we derived, or a
                 // bogus record with a handful of signers would pass the subset check below.
+                // This counts listed keys, not distinct ones: a record that repeats a key is
+                // refused by `EpochRecord::verify_with_cert`, which every caller also runs.
                 false
             } else {
                 let derived: HashSet<&BlsPublicKey> = committee.iter().collect();
@@ -1013,6 +1015,12 @@ mod tests {
             signed_authorities,
         };
 
+        // Every other check passes, so only the repeated key can be what refuses it.
+        assert_eq!(forged.parent_hash, chain[1].0.digest(), "the forgery anchors to its parent");
+        assert!(
+            epoch_committee_valid(&forged, &chain[1].0.next_committee),
+            "the forgery's committee passes the subset check",
+        );
         assert!(!forged.verify_with_cert(&cert), "a repeated key must not count as more signers");
         assert!(!epoch_record_valid(&db, 2, &forged, &cert), "one member cannot certify a record");
     }
