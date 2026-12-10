@@ -1167,6 +1167,16 @@ mod tests {
                 );
             }
         }
+        // an unlisted sender whose tip meets the scaled minimum gets through
+        let at_minimum = pooled(
+            TxEip1559 {
+                max_fee_per_gas: 1_000_000_000 * rls_flavour::RLS_PER_USDR,
+                max_priority_fee_per_gas: 1_000_000_000 * rls_flavour::RLS_PER_USDR,
+                ..base(0)
+            },
+            &other,
+        );
+        assert!(rls_stateless_checks(&inner, TransactionOrigin::External, &at_minimum).is_ok());
         // `--txpool.nolocals`: no one is exempt
         let inner = validator(true);
         for (name, origin, tx, _) in &cases {
