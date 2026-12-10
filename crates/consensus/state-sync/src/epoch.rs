@@ -974,6 +974,49 @@ mod tests {
         assert!(epoch_record_valid(&chain_db, 5, r5, c5));
     }
 
+    /// One committee member cannot vouch for a record alone by listing its own key several
+    /// times: the repeats would make up the quorum, since that is counted over the record's own
+    /// committee, and a committee shorter than the derived one is allowed in case members were
+    /// booted.
+    #[test]
+    fn record_validation_rejects_a_record_that_repeats_one_key() {
+        let fixture = CommitteeFixture::builder(MemDatabase::default)
+            .randomize_ports(true)
+            .committee_size(NonZeroUsize::new(4).unwrap())
+            .build();
+        let configs: Vec<_> = fixture.authorities().map(|a| a.consensus_config()).collect();
+        let signers: Vec<_> = configs.iter().map(|c| c.key_config()).collect();
+        let chain = multi_signed_chain(&signers, 2);
+        let db = MemDatabase::default();
+        for (record, cert) in &chain {
+            db.save_epoch_record_with_cert(record, cert).unwrap();
+        }
+
+        // Member 0 alone: its key three times (a super-majority of the four derived), its own
+        // signature three times, and a next committee of its choosing.
+        let rogue = signers[0];
+        let key = rogue.public_key();
+        let forged = EpochRecord {
+            epoch: 2,
+            committee: vec![key; 3],
+            next_committee: vec![key],
+            parent_hash: chain[1].0.digest(),
+            ..Default::default()
+        };
+        let signature = forged.sign_vote(rogue).signature;
+        let aggregate = BlsAggregateSignature::aggregate(&[signature; 3], true).expect("aggregate");
+        let mut signed_authorities = roaring::RoaringBitmap::new();
+        signed_authorities.insert_range(0..3);
+        let cert = EpochCertificate {
+            epoch_hash: forged.digest(),
+            signature: aggregate.to_signature(),
+            signed_authorities,
+        };
+
+        assert!(!forged.verify_with_cert(&cert), "a repeated key must not count as more signers");
+        assert!(!epoch_record_valid(&db, 2, &forged, &cert), "one member cannot certify a record");
+    }
+
     /// A four-validator record chain with records 0 and 1 on disk and a hole at 2 that no peer
     /// serves; `serve` names the validators that hold record 3 and answer for it by name.
     fn hole_at_two(
