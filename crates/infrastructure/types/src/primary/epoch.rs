@@ -87,15 +87,7 @@ impl EpochRecord {
         }
         if self.has_duplicate_committee_key() {
             // The quorum is counted over this committee, so a key listed more than once would
-            // count one signer as several. No genuine record repeats a key, so this one was made
-            // up by whoever signed it.
-            tracing::warn!(
-                target: "epoch-manager",
-                epoch = self.epoch,
-                epoch_hash = %cert.epoch_hash,
-                listed_keys = self.committee.len(),
-                "refusing epoch record whose committee lists a key more than once",
-            );
+            // count one signer as several.
             return false;
         }
 
