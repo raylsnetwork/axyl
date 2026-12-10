@@ -365,7 +365,7 @@ where
     // the minimum is set in USDr per gas; an RLS tip is in RLS per gas
     let minimum_rls_tip =
         inner.minimum_priority_fee().map(|min| min.saturating_mul(rls_flavour::RLS_PER_USDR));
-    if !matches!(origin, TransactionOrigin::Local)
+    if !inner.local_transactions_config().is_local(origin, transaction.sender_ref())
         && transaction.is_dynamic_fee()
         && transaction.max_priority_fee_per_gas() < minimum_rls_tip
     {
