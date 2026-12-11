@@ -1355,7 +1355,6 @@ mod tests {
     }
 
     /// Forwarded signer recovery runs on the validator's own pool for every submit size.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn forwarded_txn_recovery_runs_on_the_validator_recovery_pool() {
         // Legacy, every field empty, v=27, r=1, s=1: no key needed, and recovery succeeds.

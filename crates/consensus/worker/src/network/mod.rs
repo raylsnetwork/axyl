@@ -49,10 +49,10 @@ const MAX_CONCURRENT_BATCH_REQUESTS: usize = 32;
 /// the sender, which retries the next validator.
 const MAX_CONCURRENT_SUBMIT_TXNS: usize = 16;
 
-/// Most transactions one forwarded submit may carry, shared by the forwarder and the receiver so
-/// they cannot drift. The forwarder chunks to this cap (`engine/txn_forwarder.rs`) to bound
-/// per-message receiver work independently of wire size; the receiver refuses a larger submit
-/// before recovery and penalizes the sender.
+/// Most transactions one forwarded submit may carry, shared by the forwarder and the receiver. The
+/// forwarder chunks to this cap (`engine/txn_forwarder.rs`) to bound per-message receiver work
+/// independently of wire size; the receiver refuses a larger submit before recovery and penalizes
+/// the sender. Changing it is a wire change, since a receiver penalizes any submit above its cap.
 pub const MAX_SUBMIT_TXNS_ENTRIES: usize = 2_000;
 
 /// Encoded size of a [`WorkerRequest::SubmitTxns`] carrying nothing: the envelope every direct
@@ -514,7 +514,7 @@ where
             let response = WorkerResponse::Error(WorkerRPCError(reason.into()));
             let _ = network_handle.handle.send_response(response, channel).await;
             if let Some(peer) = offender {
-                network_handle.report_penalty(peer, Penalty::Medium).await;
+                network_handle.report_penalty(peer, Penalty::Severe).await;
             }
         });
     }

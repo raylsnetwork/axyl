@@ -6,7 +6,7 @@
 //! work on a blocking thread that keeps running when the request is dropped.
 
 use super::*;
-use rayls_consensus_network::{ConsensusNetwork, NetworkMetrics};
+use rayls_consensus_network::{types::NetworkCommand, ConsensusNetwork, NetworkMetrics};
 use rayls_infrastructure_storage::mem_db::MemDatabase;
 use rayls_infrastructure_types::{
     BatchValidationError, CommitteeSlots, SubmitBatchError, TaskManager,
@@ -78,6 +78,10 @@ impl BatchValidation for RecordingValidator {
 struct Setup {
     /// The sending peer's worker handle.
     sender: WorkerNetworkHandle,
+    /// The sender's BLS key.
+    sender_key: BlsPublicKey,
+    /// Penalties the target's handler reported, with the peer they were reported against.
+    penalties: mpsc::UnboundedReceiver<(BlsPublicKey, Penalty)>,
     /// The target's BLS key.
     target: BlsPublicKey,
     /// The target's message size cap.
@@ -136,13 +140,34 @@ async fn setup() -> Setup {
     });
     let validator =
         Arc::new(RecordingValidator { recoveries: recoveries.clone(), release: release_rx });
+    // The handler's commands pass through a proxy that records penalties and forwards replies.
+    let (commands, mut proxied) = mpsc::channel(1_000);
+    let (record, penalties) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(command) = proxied.recv().await {
+            match command {
+                NetworkCommand::SendResponse { response, channel, reply } => {
+                    let _ = target_handle.send_response(response, channel).await;
+                    let _ = reply.send(Ok(()));
+                }
+                NetworkCommand::ReportPenalty { peer, penalty } => {
+                    let _ = record.send((peer, penalty));
+                }
+                other => panic!("the submit handler sent an unexpected command: {other:?}"),
+            }
+        }
+    });
     let max_rpc_message_size = target_config.network_config().libp2p_config().max_rpc_message_size;
-    let target_worker =
-        WorkerNetworkHandle::new(target_handle, task_manager.get_spawner(), max_rpc_message_size);
+    let target_worker = WorkerNetworkHandle::new(
+        NetworkHandle::new(commands),
+        task_manager.get_spawner(),
+        max_rpc_message_size,
+    );
     WorkerNetwork::new(target_events, target_worker, target_config.clone(), 0, validator)
         .spawn(&task_manager.get_spawner());
 
     let target = target_config.key_config().primary_public_key();
+    let sender_key = sender_config.key_config().primary_public_key();
     let sender =
         WorkerNetworkHandle::new(sender_handle, task_manager.get_spawner(), max_rpc_message_size);
     sender
@@ -169,6 +194,8 @@ async fn setup() -> Setup {
 
     Setup {
         sender,
+        sender_key,
+        penalties,
         target,
         max_rpc_message_size,
         recoveries,
@@ -178,14 +205,13 @@ async fn setup() -> Setup {
     }
 }
 
-/// Fails on main.
-/// An honest forwarder never puts more than 2,000 transactions in one submit, but the receiver
-/// hands a submit of any length to signer recovery. One request of 190,000 forged 10-byte entries
-/// fits the 2 MiB message cap and costs the receiver about 7 core-seconds of recovery, so the
-/// receiver must refuse it before recovery.
+/// An honest forwarder never puts more than 2,000 transactions in one submit. One request of
+/// 190,000 forged 10-byte entries fits the 2 MiB message cap and would cost the receiver about 7
+/// core-seconds of recovery, so the receiver must refuse it before recovery and penalize the
+/// sender.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn submit_txns_over_the_forwarder_cap_is_refused_before_recovery() {
-    let setup = setup().await;
+    let mut setup = setup().await;
     let entries = vec![Bytes::from_static(&FORGED_TX); 190_000];
     // the request fits the message cap, so the codec delivers it
     let request_len = encode(&WorkerRequest::SubmitTxns { transactions: entries.clone() }).len();
@@ -195,7 +221,7 @@ async fn submit_txns_over_the_forwarder_cap_is_refused_before_recovery() {
         setup.max_rpc_message_size
     );
 
-    let _ = setup.sender.submit_txns(setup.target, entries, Duration::from_secs(10)).await;
+    let reply = setup.sender.submit_txns(setup.target, entries, Duration::from_secs(10)).await;
 
     let largest = setup.recoveries.largest.load(Ordering::SeqCst);
     assert!(
@@ -203,16 +229,26 @@ async fn submit_txns_over_the_forwarder_cap_is_refused_before_recovery() {
         "the receiver handed {largest} entries of one submit to signer recovery; an honest \
          forwarder sends at most {MAX_SUBMIT_TXNS_ENTRIES}"
     );
+    assert!(
+        matches!(&reply, Err(NetworkError::RPCError(reason)) if reason == "submit too large"),
+        "expected the submit too large reply, got {reply:?}"
+    );
+    // The handler reports the penalty right after the reply; the timeout only guards a hang.
+    let penalty = tokio::time::timeout(Duration::from_secs(5), setup.penalties.recv()).await;
+    assert!(
+        matches!(penalty, Ok(Some((peer, Penalty::Severe))) if peer == setup.sender_key),
+        "expected a Severe penalty against the sender, got {penalty:?}"
+    );
 }
 
-/// Fails on main.
-/// The receiver admits at most 16 submits at once, but it frees a submit's permit when the request
-/// ends (libp2p's 10 s request timeout, or a closed connection) while the recovery the submit
-/// started keeps running on its blocking thread. A peer that lets its requests time out keeps
-/// starting new recoveries on top of the abandoned ones, so the cap must hold until recovery ends.
+/// The receiver admits at most 16 submits at once. A request ends on libp2p's 10 s request timeout
+/// or a closed connection, but the recovery it started keeps running on its blocking thread. If
+/// the permit were freed when the request ends, a peer that lets its requests time out would keep
+/// starting new recoveries on top of the abandoned ones, so the permit must be held until recovery
+/// ends. A submit shed for backlog is not the sender's fault, so it costs no penalty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timed_out_submits_keep_their_permit_until_recovery_ends() {
-    let setup = setup().await;
+    let mut setup = setup().await;
     setup.release.send_replace(false);
 
     // Twice the permits in flight. One entry per request, so size plays no part.
@@ -257,5 +293,9 @@ async fn timed_out_submits_keep_their_permit_until_recovery_ends() {
         peak <= MAX_CONCURRENT_SUBMIT_TXNS,
         "{peak} recoveries ran at once, past the {MAX_CONCURRENT_SUBMIT_TXNS}-permit cap: a \
          timed-out submit freed its permit while its recovery kept running"
+    );
+    assert!(
+        matches!(setup.penalties.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "a submit shed for backlog penalized its sender"
     );
 }
