@@ -52,7 +52,7 @@ const MAX_CONCURRENT_SUBMIT_TXNS: usize = 16;
 /// Most transactions one forwarded submit may carry, shared by the forwarder and the receiver so
 /// they cannot drift. The forwarder chunks to this cap (`engine/txn_forwarder.rs`) to bound
 /// per-message receiver work independently of wire size; the receiver refuses a larger submit
-/// before recovery.
+/// before recovery and penalizes the sender.
 pub const MAX_SUBMIT_TXNS_ENTRIES: usize = 2_000;
 
 /// Encoded size of a [`WorkerRequest::SubmitTxns`] carrying nothing: the envelope every direct
@@ -437,7 +437,7 @@ where
                     warn!(target: "worker::network", "worker application received unexpected peer exchange message");
                 }
                 WorkerRequest::SubmitTxns { transactions } => {
-                    self.process_submit_txns(transactions, channel, cancel);
+                    self.process_submit_txns(peer, transactions, channel, cancel);
                 }
             },
             NetworkEvent::Gossip(msg, gossip_source) => {
@@ -462,22 +462,19 @@ where
     /// can prune what has already executed instead of re-forwarding it. Any connected peer may
     /// submit (observers are not committee members, so there is no membership gate to apply) and
     /// pool validation still rejects anything invalid; signer recovery hops off the network task to
-    /// a dedicated pool inside `submit_forwarded_txns`, so a flood cannot stall it or starve
-    /// consensus.
+    /// a dedicated pool inside `submit_forwarded_txns`, so a flood cannot stall it and its signer
+    /// recovery is held to that pool's few threads.
     fn process_submit_txns(
         &self,
+        peer: BlsPublicKey,
         transactions: Vec<Bytes>,
         channel: ResponseChannel<WorkerResponse>,
         mut cancel: oneshot::Receiver<()>,
     ) {
         // Refuse a submit larger than any honest forwarder sends, before it contends for a permit
-        // or reaches signer recovery: one oversized request would otherwise cost seconds of CPU.
+        // or reaches signer recovery, and penalize the sender: no release ever sends more.
         if transactions.len() > MAX_SUBMIT_TXNS_ENTRIES {
-            let network_handle = self.network_handle.clone();
-            self.network_handle.get_task_spawner().spawn_task("submit-txns-shed", async move {
-                let response = WorkerResponse::Error(WorkerRPCError("submit too large".into()));
-                let _ = network_handle.handle.send_response(response, channel).await;
-            });
+            self.shed_submit(channel, "submit too large", Some(peer));
             return;
         }
 
@@ -485,11 +482,7 @@ where
         // variant (no wire change) makes the sender retry the next live validator immediately
         // instead of waiting out a long recovery backlog on the dedicated pool.
         let Ok(permit) = self.submit_permits.clone().try_acquire_owned() else {
-            let network_handle = self.network_handle.clone();
-            self.network_handle.get_task_spawner().spawn_task("submit-txns-shed", async move {
-                let response = WorkerResponse::Error(WorkerRPCError("submit backlog".into()));
-                let _ = network_handle.handle.send_response(response, channel).await;
-            });
+            self.shed_submit(channel, "submit backlog", None);
             return;
         };
 
@@ -505,6 +498,23 @@ where
             if !matches!(cancel.try_recv(), Ok(())) {
                 let response = WorkerResponse::SubmitTxns { stale };
                 let _ = network_handle.handle.send_response(response, channel).await;
+            }
+        });
+    }
+
+    /// Refuse a submit with an error reply (no wire change), penalizing `offender` if given.
+    fn shed_submit(
+        &self,
+        channel: ResponseChannel<WorkerResponse>,
+        reason: &'static str,
+        offender: Option<BlsPublicKey>,
+    ) {
+        let network_handle = self.network_handle.clone();
+        self.network_handle.get_task_spawner().spawn_task("submit-txns-shed", async move {
+            let response = WorkerResponse::Error(WorkerRPCError(reason.into()));
+            let _ = network_handle.handle.send_response(response, channel).await;
+            if let Some(peer) = offender {
+                network_handle.report_penalty(peer, Penalty::Medium).await;
             }
         });
     }
