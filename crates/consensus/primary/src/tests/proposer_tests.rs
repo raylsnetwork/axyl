@@ -557,3 +557,385 @@ async fn digests_survive_gc_advance_and_later_round_commit() {
         "gc-evicted headers requeue their digests oldest-round-first, ahead of the queue"
     );
 }
+
+/// How peers answer certificate requests while round 1 waits with nothing missing.
+#[derive(Clone, Copy, Debug)]
+enum WaitingAnswers {
+    /// Every peer has nothing to send.
+    Empty,
+    /// One peer is busy, the others have nothing to send.
+    OneBusy,
+    /// One peer sends a malformed answer, the others have nothing to send.
+    OneMalformed,
+    /// Every peer is busy.
+    AllBusy,
+}
+
+impl WaitingAnswers {
+    /// The answer of one peer; `odd` marks the peer that differs from the others.
+    fn answer(
+        self,
+        odd: bool,
+    ) -> Result<crate::network::PrimaryResponse, rayls_consensus_network::error::NetworkError> {
+        use crate::network::PrimaryResponse;
+        use rayls_consensus_network::{error::NetworkError, OutboundFailure};
+        match (self, odd) {
+            (Self::AllBusy, _) | (Self::OneBusy, true) => Ok(PrimaryResponse::Busy),
+            (Self::OneMalformed, true) => {
+                let io = std::io::Error::new(std::io::ErrorKind::InvalidData, "bad answer");
+                Err(NetworkError::Outbound(OutboundFailure::Io(io)))
+            }
+            _ => Ok(PrimaryResponse::RequestedCertificates(vec![])),
+        }
+    }
+}
+
+/// What [lost_parent_after_wait] saw.
+struct LostParentRun {
+    /// From round 1 forming to the round 2 header.
+    waited: Duration,
+    /// From round 1 forming to the first request answered with the lost certificate.
+    first_fetch: Option<Duration>,
+    /// Certificate requests while round 1 waited with nothing missing.
+    requests_while_waiting: usize,
+    /// Peers one probe can ask.
+    peers: usize,
+    /// The node's max header delay.
+    max_header_delay: Duration,
+}
+
+/// The node proposes round 1 on the genesis parents and waits `wait` with nothing missing, then
+/// for the next probe if `after_probe`. Until round 1 forms, peers answer certificate requests as
+/// `waiting` says.
+///
+/// Then round 1 forms: authorities 1 and 3 arrive by gossip, the certificate from authority 2 is
+/// lost, and nobody proposes a round-2 header that would bring it along as a vote parent. From then
+/// on, peers answer every certificate request with it. With exactly a quorum of validators up,
+/// every round waits for the node that lost a certificate.
+async fn lost_parent_after_wait(
+    wait: Duration,
+    after_probe: bool,
+    waiting: WaitingAnswers,
+) -> LostParentRun {
+    use crate::{
+        certificate_fetcher::CertificateFetcher,
+        consensus_bus::NodeMode,
+        network::{PrimaryRequest, PrimaryResponse},
+        state_sync::StateSynchronizer,
+    };
+    use rayls_consensus_network::types::{NetworkCommand, NetworkHandle};
+    use rayls_infrastructure_storage::{CertificateStore, PayloadStore};
+    use rayls_infrastructure_types::Hash as _;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, OnceLock,
+    };
+    use tokio::{
+        sync::{mpsc, Notify},
+        time::Instant,
+    };
+
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let primary = fixture.authorities().next().unwrap();
+    let config = primary.consensus_config();
+    let max_header_delay = config.parameters().max_header_delay;
+    let store = config.node_storage().clone();
+
+    let genesis = Certificate::genesis(&committee);
+    for cert in &genesis {
+        store.write(cert.clone()).expect("write genesis");
+    }
+    let genesis_digests: BTreeSet<_> = genesis.iter().map(|cert| cert.digest()).collect();
+    let (_, headers) = fixture.headers_round(0, &genesis_digests);
+    for (digest, worker_id) in headers.iter().flat_map(|h| h.payload().iter()) {
+        store.write_payload(digest, worker_id).expect("write payload");
+    }
+    let round_1: Vec<_> = headers.iter().map(|h| fixture.certificate(h)).collect();
+    let lost = round_1[2].clone();
+
+    let cb = ConsensusBus::new();
+    cb.node_mode().send_replace(NodeMode::CvvActive);
+    let mut rx_headers = cb.headers().subscribe();
+    let task_manager = TaskManager::default();
+    let synchronizer =
+        StateSynchronizer::new(config.clone(), cb.clone(), task_manager.get_spawner());
+    synchronizer.spawn(&task_manager);
+    let (sender, mut requests) = mpsc::channel(1000);
+    let network: NetworkHandle<PrimaryRequest, PrimaryResponse> = NetworkHandle::new(sender);
+    CertificateFetcher::spawn(
+        config.clone(),
+        network.into(),
+        cb.clone(),
+        synchronizer.clone(),
+        &task_manager,
+    );
+
+    // Peers: `waiting` answers before round 1 forms, then the lost certificate on every request.
+    let round_1_formed = Arc::new(AtomicBool::new(false));
+    let first_fetch = Arc::new(OnceLock::<Instant>::new());
+    let requests_while_waiting = Arc::new(AtomicUsize::new(0));
+    let probed = Arc::new(Notify::new());
+    {
+        let round_1_formed = round_1_formed.clone();
+        let first_fetch = first_fetch.clone();
+        let requests_while_waiting = requests_while_waiting.clone();
+        let probed = probed.clone();
+        let lost = lost.clone();
+        tokio::spawn(async move {
+            // the first peer asked is the one that answers differently
+            let odd_peer = OnceLock::new();
+            while let Some(command) = requests.recv().await {
+                if let NetworkCommand::SendRequest {
+                    peer,
+                    request: PrimaryRequest::MissingCertificates { .. },
+                    reply,
+                } = command
+                {
+                    let answer = if round_1_formed.load(Ordering::SeqCst) {
+                        let _ = first_fetch.set(Instant::now());
+                        Ok(PrimaryResponse::RequestedCertificates(vec![lost.clone()]))
+                    } else {
+                        requests_while_waiting.fetch_add(1, Ordering::SeqCst);
+                        probed.notify_waiters();
+                        waiting.answer(*odd_peer.get_or_init(|| peer.clone()) == peer)
+                    };
+                    let _ = reply.send(answer);
+                }
+            }
+        });
+    }
+
+    let proposer = Proposer::new(
+        config.clone(),
+        config.authority_id().expect("authority"),
+        cb.clone(),
+        LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+        task_manager.get_spawner(),
+    );
+    proposer.spawn(&task_manager);
+    cb.execution_replay_complete().send_replace(true);
+
+    // round 1 is proposed on the genesis parents, then waits for round 1 to form
+    assert_eq!(rx_headers.recv().await.unwrap().round(), 1);
+    let gossiped = vec![round_1[1].clone(), round_1[3].clone()];
+    tokio::time::sleep(wait).await;
+    if after_probe {
+        // right after a probe that found nothing, the next one is furthest away
+        probed.notified().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    // round 1 forms: the other gossiped certificates arrive, authority 2's is lost
+    round_1_formed.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    for cert in gossiped {
+        synchronizer.process_peer_certificate(cert).await.expect("gossiped certificate");
+    }
+
+    let round_2 = tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            let header = rx_headers.recv().await.expect("headers channel open");
+            if header.round() >= 2 {
+                return header;
+            }
+        }
+    })
+    .await
+    .expect("the lost certificate is never fetched");
+    let waited = start.elapsed();
+    assert!(store.contains(&lost.digest()).expect("store read"), "lost certificate fetched");
+    assert_eq!(round_2.round(), 2);
+    LostParentRun {
+        waited,
+        first_fetch: first_fetch.get().map(|at| at.duration_since(start)),
+        requests_while_waiting: requests_while_waiting.load(Ordering::SeqCst),
+        peers: committee.size() - 1,
+        max_header_delay,
+    }
+}
+
+/// The fetcher's idle probe interval for a synced active node.
+const IDLE_PROBE: Duration = Duration::from_secs(60);
+
+/// A parent certificate lost from gossip is fetched at the proposer's first kick, not only by the
+/// certificate fetcher's idle probe once a minute.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn parent_lost_from_gossip_is_fetched_at_the_first_kick() {
+    use super::run_loop::MISSING_PARENTS_KICKS;
+
+    // long enough for the boot probe's requests to be answered with nothing
+    let run = lost_parent_after_wait(Duration::from_secs(1), false, WaitingAnswers::Empty).await;
+    let LostParentRun { waited, first_fetch, max_header_delay, .. } = run;
+    let bound = MISSING_PARENTS_KICKS[0] + max_header_delay;
+    assert!(
+        waited <= bound,
+        "round 2 proposed {waited:?} after round 1 formed (first fetch of the lost certificate \
+         after {first_fetch:?}); expected within {bound:?}"
+    );
+}
+
+/// Five minutes with nothing missing and peers answering as `waiting` says, then the loss right
+/// after a probe: the proposer's kicks are spent, so only the idle probe asks peers, and the lost
+/// certificate is fetched by it, as without the kicks.
+async fn kicks_stop_after_the_schedule(waiting: WaitingAnswers) {
+    use super::run_loop::MISSING_PARENTS_KICKS;
+    const WAIT: Duration = Duration::from_secs(300);
+
+    let run = lost_parent_after_wait(WAIT, true, waiting).await;
+    let LostParentRun { waited, first_fetch, requests_while_waiting, peers, max_header_delay } =
+        run;
+    // the boot probe, the kicks, then once a minute
+    let probes = 1 + MISSING_PARENTS_KICKS.len() + (WAIT.as_secs() / IDLE_PROBE.as_secs()) as usize;
+    assert!(
+        requests_while_waiting <= peers * probes,
+        "{waiting:?}: {requests_while_waiting} certificate requests to {peers} peers in {WAIT:?}"
+    );
+    let bound = IDLE_PROBE + max_header_delay;
+    assert!(
+        waited <= bound,
+        "{waiting:?}: round 2 proposed {waited:?} after round 1 formed (first fetch of the lost \
+         certificate after {first_fetch:?}); expected within {bound:?}"
+    );
+}
+
+/// While a round waits with nothing missing, the kicks stop after the schedule.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_stop_while_nothing_is_missing() {
+    kicks_stop_after_the_schedule(WaitingAnswers::Empty).await;
+}
+
+/// The kicks stop the same way while one peer is busy and the others have nothing to send.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_stop_while_one_peer_is_busy() {
+    kicks_stop_after_the_schedule(WaitingAnswers::OneBusy).await;
+}
+
+/// The kicks stop the same way while one peer sends a malformed answer.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_stop_while_one_peer_sends_a_malformed_answer() {
+    kicks_stop_after_the_schedule(WaitingAnswers::OneMalformed).await;
+}
+
+/// The kicks stop the same way while every peer is busy.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kicks_stop_while_every_peer_is_busy() {
+    kicks_stop_after_the_schedule(WaitingAnswers::AllBusy).await;
+}
+
+/// A proposer without parents kicks the certificate fetcher at 5, 10 and 20 s, then stops, however
+/// many max header delays pass.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn proposer_without_parents_kicks_on_schedule_then_stops() {
+    use super::run_loop::MISSING_PARENTS_KICKS;
+    use crate::certificate_fetcher::CertificateFetcherCommand;
+    use assert_matches::assert_matches;
+
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let primary = fixture.authorities().next().unwrap();
+    let config = primary.consensus_config();
+
+    // a committed round leaves the proposer without parents, and it has proposed nothing
+    let cb = ConsensusBus::new();
+    cb.committed_round_updates().send_replace(5);
+    let mut kicks = cb.certificate_fetcher().subscribe();
+    let task_manager = TaskManager::default();
+    let proposer = Proposer::new(
+        config.clone(),
+        config.authority_id().expect("authority"),
+        cb.clone(),
+        LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+        task_manager.get_spawner(),
+    );
+    let start = tokio::time::Instant::now();
+    proposer.spawn(&task_manager);
+    cb.execution_replay_complete().send_replace(true);
+
+    for at in MISSING_PARENTS_KICKS {
+        let command = kicks.recv().await.expect("kick");
+        assert_matches!(command, CertificateFetcherCommand::Kick);
+        let late = start.elapsed().checked_sub(at).expect("kick before its time");
+        assert!(late <= Duration::from_millis(10), "kick due at {at:?} came {late:?} late");
+    }
+    let more = tokio::time::timeout(IDLE_PROBE * 5, kicks.recv()).await;
+    assert!(more.is_err(), "a kick after the schedule: {more:?}");
+}
+
+/// Rounds that each get their parents within 5 s send no kicks, also when every header goes out in
+/// the same loop pass as its parents, and a stall after them still gets its first kick at 5 s.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn slow_rounds_do_not_use_up_the_kicks() {
+    use super::run_loop::MISSING_PARENTS_KICKS;
+    use crate::certificate_fetcher::CertificateFetcherCommand;
+    use assert_matches::assert_matches;
+    use rayls_infrastructure_types::Hash as _;
+
+    // past the whole kick schedule, one round every 3 s
+    const ROUNDS: Round = 8;
+    const ROUND_TIME: Duration = Duration::from_secs(3);
+
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let primary = fixture.authorities().next().unwrap();
+    let config = primary.consensus_config();
+    let batches = config.parameters().header_num_of_batches_threshold;
+
+    let cb = ConsensusBus::new();
+    let mut rx_headers = cb.headers().subscribe();
+    let mut kicks = cb.certificate_fetcher().subscribe();
+    let task_manager = TaskManager::default();
+    let proposer = Proposer::new(
+        config.clone(),
+        config.authority_id().expect("authority"),
+        cb.clone(),
+        LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+        task_manager.get_spawner(),
+    );
+    proposer.spawn(&task_manager);
+    cb.execution_replay_complete().send_replace(true);
+
+    // round 1 is proposed on the genesis parents
+    assert_eq!(rx_headers.recv().await.unwrap().round(), 1);
+    let mut parents: BTreeSet<_> =
+        Certificate::genesis(&committee).iter().map(|cert| cert.digest()).collect();
+    let mut last_header = tokio::time::Instant::now();
+    for round in 1..=ROUNDS {
+        // enough batches that the next header goes out in the pass its parents arrive
+        for _ in 0..batches {
+            let (ack_channel, ack) = tokio::sync::oneshot::channel();
+            cb.our_digests()
+                .send(OurDigestMessage { digest: B256::random(), worker_id: 0, ack_channel })
+                .await
+                .unwrap();
+            assert!(ack.await.is_ok());
+        }
+        tokio::time::sleep(ROUND_TIME).await;
+        let (_, headers) = fixture.headers_round(round - 1, &parents);
+        let certificates: Vec<_> = headers.iter().map(|h| fixture.certificate(h)).collect();
+        parents = certificates.iter().map(|cert| cert.digest()).collect();
+        assert!(cb.parents().send((certificates, round)).await.is_ok());
+        // a re-proposal of this round's header may already be queued: when the min delay
+        // tick wins the race at startup, the max delay's immediate first tick re-proposes
+        // round 1 as soon as its proposal completes
+        let header = loop {
+            let header = rx_headers.recv().await.unwrap();
+            if header.round() != round {
+                break header;
+            }
+        };
+        assert_eq!(header.round(), round + 1);
+        last_header = tokio::time::Instant::now();
+    }
+    let early = kicks.try_recv();
+    assert!(early.is_err(), "a kick while every round got parents in {ROUND_TIME:?}: {early:?}");
+
+    // the next round gets no parents: its first kick is on time
+    let command = kicks.recv().await.expect("kick");
+    assert_matches!(command, CertificateFetcherCommand::Kick);
+    let waited = last_header.elapsed();
+    assert!(
+        waited.abs_diff(MISSING_PARENTS_KICKS[0]) <= Duration::from_millis(10),
+        "first kick of the stall after {waited:?}"
+    );
+}

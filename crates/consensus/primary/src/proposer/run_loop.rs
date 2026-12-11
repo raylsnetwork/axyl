@@ -1,4 +1,5 @@
 use crate::{
+    certificate_fetcher::CertificateFetcherCommand,
     error::ProposerResult,
     proposer::{
         Proposer, BACKPRESSURE_DELAY, EXECUTION_BACKPRESSURE_DELAY, EXECUTION_LAG_THRESHOLD,
@@ -7,8 +8,46 @@ use crate::{
 };
 use rayls_infrastructure_storage::ProposerStore;
 use rayls_infrastructure_types::{Database, Epoch, RaylsReceiver, RaylsSender, Round};
-use tokio::sync::oneshot;
+use tokio::{
+    sync::oneshot,
+    time::{Duration, Instant},
+};
 use tracing::{debug, info, warn};
+
+/// Time without a quorum of parents at which the proposer kicks the certificate fetcher.
+///
+/// A parent lost from gossip is usually fetched through the vote path, when a peer's header names
+/// it. When no node holds a quorum of the round, no such header is ever built, and only a probe of
+/// the peers finds the lost certificate. After the last kick only the fetcher's idle probe looks.
+/// A round kicks only after 5 s without parents, so ordinary slow rounds do not probe.
+pub(super) const MISSING_PARENTS_KICKS: [Duration; 3] =
+    [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(20)];
+
+/// A wait for a quorum of parents at one round and the certificate fetcher kicks sent during it.
+///
+/// Known limit: a wait outlasts its kicks when the round waits on a slow authority, and a
+/// certificate lost after that is found by the idle probe, as without the kicks.
+#[derive(Debug)]
+struct MissingParents {
+    /// The proposer's round during this wait.
+    round: Round,
+    /// When this wait started.
+    since: Instant,
+    /// Kicks sent during this wait.
+    kicks: usize,
+}
+
+impl MissingParents {
+    /// Start a wait at `round` now.
+    fn new(round: Round) -> Self {
+        Self { round, since: Instant::now(), kicks: 0 }
+    }
+
+    /// When the next kick is due, or None once every kick was sent.
+    fn next_kick(&self) -> Option<Instant> {
+        MISSING_PARENTS_KICKS.get(self.kicks).map(|at| self.since + *at)
+    }
+}
 
 /// Whether a stored `last_proposed` header is stale relative to the proposer's current position,
 /// and therefore must not be re-proposed on the max-delay retransmit path.
@@ -83,7 +122,18 @@ impl<DB: Database> Proposer<DB> {
         // select! and only skips proposing; a bare sleep here would freeze intake for the whole
         // delay, stalling batch sealing exactly when the node is already behind.
         let mut throttle_until: Option<tokio::time::Instant> = None;
+        // set while the proposer has no quorum of parents for its next header
+        let mut missing_parents: Option<MissingParents> = None;
         loop {
+            if self.last_parents.is_empty() {
+                // a new round starts a new wait, also when its header went out in the parents' pass
+                if missing_parents.as_ref().is_none_or(|wait| wait.round != self.round) {
+                    missing_parents = Some(MissingParents::new(self.round));
+                }
+            } else {
+                missing_parents = None;
+            }
+            let next_kick = missing_parents.as_ref().and_then(MissingParents::next_kick);
             tokio::select! {
                 _ = &self.rx_shutdown => {
                     return Ok(())
@@ -134,6 +184,24 @@ impl<DB: Database> Proposer<DB> {
                 // tick intervals to ensure they advance
                 _ = self.max_delay_interval.tick() => {
                     max_delay_timed_out = true;
+                }
+                // no quorum of parents for a while: ask peers for missing certificates
+                _ = tokio::time::sleep_until(next_kick.unwrap_or_else(Instant::now)), if next_kick.is_some() => {
+                    if let Some(wait) = missing_parents.as_mut() {
+                        wait.kicks += 1;
+                        info!(
+                            target: "primary::proposer",
+                            authority=?self.authority_id,
+                            round=self.round,
+                            waited=?wait.since.elapsed(),
+                            kick=wait.kicks,
+                            "no quorum of parents, kicking the certificate fetcher"
+                        );
+                        let _ = self
+                            .consensus_bus
+                            .certificate_fetcher()
+                            .try_send(CertificateFetcherCommand::Kick);
+                    }
                 }
                 _ = self.min_delay_interval.tick() => {
                     min_delay_timed_out = true;

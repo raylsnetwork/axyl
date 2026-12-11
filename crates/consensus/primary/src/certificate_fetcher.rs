@@ -57,7 +57,7 @@ const EPOCH_MISMATCH_BACKOFF: Duration = Duration::from_secs(30);
 enum FetchOutcome {
     /// All certificates accepted successfully.
     Success,
-    /// Hard failure (network error, empty response, etc.).
+    /// Hard failure (network error, malformed answer, rejected certificates, etc.).
     HardFailure,
     /// Some certificates accepted, others pending parents.
     PartialProgress,
@@ -65,6 +65,8 @@ enum FetchOutcome {
     EpochMismatch,
     /// Every peer that answered was busy.
     Busy,
+    /// Every peer that answered had nothing to send.
+    Empty,
 }
 
 /// Why a round of fetch requests brought back no certificates.
@@ -72,7 +74,9 @@ enum FetchOutcome {
 enum FetchFailure {
     /// Every peer that answered was busy.
     Busy,
-    /// Peers failed, had nothing to send, or none answered.
+    /// Every peer that answered had nothing to send.
+    Empty,
+    /// A peer failed, the answers were mixed, or none answered.
     Failed,
 }
 
@@ -81,14 +85,16 @@ enum FetchFailure {
 struct FetchAnswers {
     /// A peer answered that it was busy.
     busy: bool,
-    /// A peer failed, or had nothing to send.
+    /// A peer had nothing to send.
+    empty: bool,
+    /// A peer failed.
     failed: bool,
 }
 
 impl FetchAnswers {
     /// Record a peer that had no certificates to send.
     fn record_empty(&mut self) {
-        self.failed = true;
+        self.empty = true;
     }
 
     /// Record a failed request.
@@ -118,10 +124,10 @@ impl FetchAnswers {
 
     /// Why the round brought back no certificates.
     fn failure(&self) -> FetchFailure {
-        if self.busy && !self.failed {
-            FetchFailure::Busy
-        } else {
-            FetchFailure::Failed
+        match (self.busy, self.empty, self.failed) {
+            (true, false, false) => FetchFailure::Busy,
+            (false, true, false) => FetchFailure::Empty,
+            _ => FetchFailure::Failed,
         }
     }
 }
@@ -130,7 +136,7 @@ impl FetchAnswers {
 pub enum CertificateFetcherCommand {
     /// Fetch the certificate and its ancestors.
     Ancestors(Arc<Certificate>),
-    /// Fetch once from a random primary.
+    /// Probe peers for missing certificates, even with no targets.
     Kick,
 }
 
@@ -259,19 +265,23 @@ impl<DB: Database> CertificateFetcher<DB> {
                     let certificate = match command {
                         CertificateFetcherCommand::Ancestors(certificate) => certificate,
                         CertificateFetcherCommand::Kick => {
-                            // Kick start a fetch task if there is no other task running.
-                            if self.fetch_certificates_task.is_empty() {
+                            // probe even without targets, unless fetching or backing off; the
+                            // proposer spaces its kicks, so the fetcher does not limit them
+                            let mismatch =
+                                self.epoch_mismatch_until.is_some_and(|end| end > Instant::now());
+                            if self.fetch_certificates_task.is_empty() && !mismatch {
                                 info!(
                                     target: "primary::cert_fetcher",
                                     targets = self.targets.len(),
-                                    "GC kick received, attempting kickstart"
+                                    "kick received, probing peers"
                                 );
-                                self.kickstart().await;
+                                self.probe().await;
                             } else {
                                 info!(
                                     target: "primary::cert_fetcher",
                                     fetch_tasks = self.fetch_certificates_task.len(),
-                                    "GC kick received but fetch task already running"
+                                    mismatch,
+                                    "kick skipped: fetch running or epoch mismatch backoff"
                                 );
                             }
                             continue;
@@ -333,7 +343,8 @@ impl<DB: Database> CertificateFetcher<DB> {
                                     self.consecutive_busy = 0;
                                     self.epoch_mismatch_until = None;
                                 }
-                                FetchOutcome::HardFailure => {
+                                FetchOutcome::HardFailure | FetchOutcome::Empty => {
+                                    // with a target queued, empty answers also lead to the stale-session fallback
                                     self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                                 }
                                 FetchOutcome::PartialProgress => {
@@ -672,6 +683,14 @@ impl<DB: Database> CertificateFetcher<DB> {
                 );
                 FetchOutcome::Busy
             }
+            Err(CertManagerError::PeersEmpty) => {
+                info!(
+                    target: "primary::cert_fetcher",
+                    "every peer that answered had nothing to send, elapsed = {}s",
+                    now.elapsed().as_secs_f64()
+                );
+                FetchOutcome::Empty
+            }
             Err(CertManagerError::FutureEpoch { ours, theirs, count }) => {
                 warn!(
                     target: "primary::cert_fetcher",
@@ -766,6 +785,7 @@ async fn run_fetch_task<DB: Database>(
     {
         Ok(response) => response,
         Err(FetchFailure::Busy) => return Err(CertManagerError::PeersBusy),
+        Err(FetchFailure::Empty) => return Err(CertManagerError::PeersEmpty),
         Err(FetchFailure::Failed) => {
             error!(target: "primary::cert_fetcher", "error awaiting fetch_certificates_helper");
             return Err(CertManagerError::NoCertificateFetched);
@@ -926,9 +946,15 @@ async fn fetch_certificates_helper(
                 }
             }
             if merged.is_empty() {
-                warn!(target: "primary::cert_fetcher", "all peers exhausted (multi-peer), no certificates fetched");
+                let failure = answers.failure();
+                // peers that all had nothing are normal once this node is caught up
+                if failure == FetchFailure::Empty {
+                    info!(target: "primary::cert_fetcher", "all peers exhausted (multi-peer), no certificates fetched");
+                } else {
+                    warn!(target: "primary::cert_fetcher", "all peers exhausted (multi-peer), no certificates fetched");
+                }
                 sleep(request_interval).await;
-                return Err(answers.failure());
+                return Err(failure);
             }
             // sort by round for causal processing order
             merged.sort_by_key(|c| c.round());
@@ -981,11 +1007,17 @@ async fn fetch_certificates_helper(
                         continue;
                     }
                     None => {
-                        warn!(target: "primary::cert_fetcher", "all peers exhausted, no certificates fetched");
+                        let failure = answers.failure();
+                        // peers that all had nothing are normal while a round waits for votes
+                        if failure == FetchFailure::Empty {
+                            info!(target: "primary::cert_fetcher", "all peers exhausted, no certificates fetched");
+                        } else {
+                            warn!(target: "primary::cert_fetcher", "all peers exhausted, no certificates fetched");
+                        }
                         // Last or all requests to peers may have failed immediately, so wait
                         // before returning to avoid retrying fetching immediately.
                         sleep(request_interval).await;
-                        return Err(answers.failure());
+                        return Err(failure);
                     }
                 },
                 _ = &mut interval => {

@@ -340,6 +340,8 @@ impl<Ext: clap::Args + fmt::Debug> NodeCommand<Ext> {
 
         debug!(target: "cli", validator = ?rayls_infrastructure_config.node_info.name, "rl datadir for node command: {rl_datadir:?}");
         info!(target: "cli", validator = ?rayls_infrastructure_config.node_info.name, "config loaded");
+        #[cfg(feature = "cert-gossip-drop-hook")]
+        warn!(target: "cli", "built with the test-only cert-gossip-drop-hook feature - NOT FOR PRODUCTION");
 
         // Single-validator gating (dev builds only): `--dev` is the explicit opt-in for a
         // single-validator network (the committee-size assert allows n=1) and may never
