@@ -7,7 +7,7 @@
 compile_error!("Rayls Network requires a 64-bit target");
 
 mod validator;
-pub use validator::BatchValidator;
+pub use validator::{BatchValidator, ForwardedRecoveryPool};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use validator::NoopBatchValidator;
