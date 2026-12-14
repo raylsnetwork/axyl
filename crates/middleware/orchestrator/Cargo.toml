@@ -65,6 +65,8 @@ dev-single-node-setup = [
     "rayls-middleware-bridge/dev-single-node-setup",
     "rayls-infrastructure-types/dev-single-node-setup",
 ]
+# Forwards the worker's test-only reported-batch flood hook. Off by default.
+report-flood-hook = ["rayls-consensus-worker/report-flood-hook"]
 
 [dev-dependencies]
 rand = { workspace = true }

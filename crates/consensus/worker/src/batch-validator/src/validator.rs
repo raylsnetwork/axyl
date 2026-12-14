@@ -429,6 +429,10 @@ impl BatchValidation for NoopBatchValidator {
 }
 
 #[cfg(test)]
+#[path = "reported_batch_tests.rs"]
+mod reported_batch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
@@ -773,15 +777,15 @@ mod tests {
     }
 
     /// Convenience type for creating test assets.
-    struct TestTools {
+    pub(super) struct TestTools {
         /// The expected sealed batch.
         valid_batch: SealedBatch,
         /// Validator
-        validator: BatchValidator,
+        pub(super) validator: BatchValidator,
     }
 
     /// Create an instance of block validator for tests.
-    async fn test_tools(path: &Path, task_manager: &TaskManager) -> TestTools {
+    pub(super) async fn test_tools(path: &Path, task_manager: &TaskManager) -> TestTools {
         // genesis with default TransactionFactory funded
         let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
         let reth_env =

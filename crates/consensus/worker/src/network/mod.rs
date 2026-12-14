@@ -27,6 +27,10 @@ use tracing::{debug, trace, warn};
 pub(crate) mod error;
 pub(crate) mod handler;
 pub(crate) mod message;
+#[cfg(test)]
+mod report_batch_tests;
+#[cfg(feature = "report-flood-hook")]
+mod report_flood;
 
 /// Request type of the worker network.
 pub(crate) type Req = WorkerRequest;
@@ -374,6 +378,13 @@ pub struct WorkerNetwork<DB, Events> {
     request_handler: RequestHandler<DB>,
     /// Bounds concurrent inbound submit fan-out onto the shared rayon pool.
     submit_permits: Arc<Semaphore>,
+    /// Committee addresses and keys, epoch and worker id, for the test-only report flood hook.
+    #[cfg(feature = "report-flood-hook")]
+    report_flood_target: (
+        Vec<(rayls_infrastructure_types::Address, BlsPublicKey)>,
+        rayls_infrastructure_types::Epoch,
+        WorkerId,
+    ),
 }
 
 impl<DB, Events> WorkerNetwork<DB, Events>
@@ -389,14 +400,43 @@ where
         id: WorkerId,
         validator: Arc<dyn BatchValidation>,
     ) -> Self {
+        #[cfg(feature = "report-flood-hook")]
+        let report_flood_target = (
+            consensus_config
+                .committee()
+                .authorities()
+                .iter()
+                .map(|a| (a.execution_address(), *a.protocol_key()))
+                .collect(),
+            consensus_config.committee().epoch(),
+            id,
+        );
         let request_handler =
             RequestHandler::new(id, validator, consensus_config, network_handle.clone());
         let submit_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SUBMIT_TXNS));
-        Self { network_events, network_handle, request_handler, submit_permits }
+        Self {
+            network_events,
+            network_handle,
+            request_handler,
+            submit_permits,
+            #[cfg(feature = "report-flood-hook")]
+            report_flood_target,
+        }
     }
 
     /// Run the network for the epoch.
     pub fn spawn(mut self, epoch_task_spawner: &TaskSpawner) {
+        #[cfg(feature = "report-flood-hook")]
+        {
+            let (committee, epoch, worker_id) = std::mem::take(&mut self.report_flood_target);
+            report_flood::maybe_spawn(
+                &self.network_handle,
+                epoch_task_spawner,
+                committee,
+                epoch,
+                worker_id,
+            );
+        }
         epoch_task_spawner.spawn_classified_task(
             "worker network events",
             async move {
