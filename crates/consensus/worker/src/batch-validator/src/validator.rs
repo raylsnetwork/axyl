@@ -3,7 +3,7 @@
 use rayls_execution_evm::{
     bytes_to_txn, chainspec::RaylsHardforks, recover_pooled_transaction,
     recover_signed_transaction, reth_env::RethEnv, EthPooledTransaction, FixedBytes, PoolErrorKind,
-    PoolTransaction as _, WorkerTxPool,
+    PoolTransaction as _, WorkerTxPool, MIN_TRANSACTION_GAS,
 };
 use rayls_infrastructure_types::{
     fxhash_slot_digest, gas_accumulator::BaseFeeContainer, legacy_slot_digest, max_batch_size,
@@ -11,9 +11,12 @@ use rayls_infrastructure_types::{
     SubmitBatchError, TransactionSigned, TransactionTrait as _, WorkerId,
 };
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use dashmap::DashMap;
-use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
 /// Result alias for batch validation.
@@ -45,6 +48,29 @@ impl ForwardedRecoveryPool {
             .thread_name(|i| format!("submit-recover-{i}"))
             .build()
             .map(|pool| Self(Arc::new(pool)))
+    }
+}
+
+/// Threads for the batch recovery pool. Small so a batch flood cannot starve block execution.
+const REPORTED_BATCH_THREADS: usize = 2;
+
+/// Batch signer recovery runs on its own small pool, not the global rayon pool execution uses.
+static REPORTED_BATCH_POOL: std::sync::LazyLock<rayon::ThreadPool> =
+    std::sync::LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(REPORTED_BATCH_THREADS)
+            .thread_name(|i| format!("batch-recover-{i}"))
+            .build()
+            .expect("batch-recovery pool builds")
+    });
+
+/// Sets its flag when dropped, so a batch validation whose caller went away stops its pooled
+/// signer recovery instead of running to completion detached.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -96,55 +122,17 @@ impl BatchValidation for BatchValidator {
     ///
     /// Workers do not execute full batches. This method validates the required information.
     async fn validate_batch(&self, sealed_batch: &SealedBatch) -> Result<(), BatchValidationError> {
-        // ensure digest matches batch
-        let batch = &sealed_batch.batch;
-        let digest = sealed_batch.digest();
+        // the vote path: recover on the global pool, the same one block execution uses
+        self.validate_batch_inner(sealed_batch, false).await
+    }
 
-        let verified_hash = batch.digest();
-        if digest != verified_hash {
-            return Err(BatchValidationError::InvalidDigest);
-        }
-        if self.validated_batches.contains_key(&digest) {
-            // already validated recently
-            return Ok(());
-        }
-
-        // A validator belongs to a worker and that worker only handles batches with its id.
-        if batch.worker_id != self.worker_id {
-            return Err(BatchValidationError::InvalidWorkerId {
-                expected_worker_id: self.worker_id,
-                worker_id: batch.worker_id,
-            });
-        }
-
-        if batch.epoch != self.epoch {
-            return Err(BatchValidationError::InvalidEpoch {
-                expected: self.epoch,
-                found: batch.epoch,
-            });
-        }
-
-        // obtain info for validation
-        let transactions = batch.transactions();
-
-        self.validate_batch_size_bytes(transactions, batch.epoch)?;
-
-        let decoded_txs = self.decode_transactions(transactions, digest)?;
-
-        self.validate_no_blob_txs(&decoded_txs)?;
-
-        self.validate_batch_gas(&decoded_txs)?;
-
-        // all batches for a worker and epoch share one base fee
-        self.validate_basefee(batch.base_fee_per_gas)?;
-
-        // `now()` is in seconds, so the dedup window is 60; sweep before insert so the map
-        // stays bounded by the recent-batch rate.
-        let now = rayls_infrastructure_types::now();
-        self.validated_batches.retain(|_, v| *v > now.saturating_sub(60));
-        self.validated_batches.insert(digest, now);
-
-        Ok(())
+    async fn validate_reported_batch(
+        &self,
+        sealed_batch: &SealedBatch,
+    ) -> Result<(), BatchValidationError> {
+        // the untrusted report path: recover on the small dedicated pool so a member flooding
+        // reports cannot starve the global pool the vote path and block execution share
+        self.validate_batch_inner(sealed_batch, true).await
     }
 
     /// Admit a gossiped transaction message to the pool when this node owns its committee slot,
@@ -301,6 +289,82 @@ impl BatchValidator {
         }
     }
 
+    /// Shared batch validation. `use_dedicated_pool` routes signer recovery onto the small
+    /// reported-batch pool (the untrusted report path), off the global pool the vote path and
+    /// block execution use.
+    async fn validate_batch_inner(
+        &self,
+        sealed_batch: &SealedBatch,
+        use_dedicated_pool: bool,
+    ) -> Result<(), BatchValidationError> {
+        // ensure digest matches batch
+        let batch = &sealed_batch.batch;
+        // refuse an over-count batch before hashing or recovering anything
+        self.validate_batch_tx_count(batch.transactions())?;
+        let digest = sealed_batch.digest();
+
+        let verified_hash = batch.digest();
+        if digest != verified_hash {
+            return Err(BatchValidationError::InvalidDigest);
+        }
+        if self.validated_batches.contains_key(&digest) {
+            // already validated recently
+            return Ok(());
+        }
+
+        // A validator belongs to a worker and that worker only handles batches with its id.
+        if batch.worker_id != self.worker_id {
+            return Err(BatchValidationError::InvalidWorkerId {
+                expected_worker_id: self.worker_id,
+                worker_id: batch.worker_id,
+            });
+        }
+
+        if batch.epoch != self.epoch {
+            return Err(BatchValidationError::InvalidEpoch {
+                expected: self.epoch,
+                found: batch.epoch,
+            });
+        }
+
+        // obtain info for validation
+        let transactions = batch.transactions();
+
+        self.validate_batch_size_bytes(transactions, batch.epoch)?;
+
+        // recover signers off the async runtime
+        let txs = transactions.clone();
+        // a dropped caller (the vote path selects on cancel) sets this so recovery stops instead
+        // of running to completion detached
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+        let decoded_txs = tokio::task::spawn_blocking(move || {
+            // the report path uses the small pool; the vote path stays on the global one
+            if use_dedicated_pool {
+                REPORTED_BATCH_POOL.install(|| Self::decode_transactions(&txs, digest, &cancelled))
+            } else {
+                Self::decode_transactions(&txs, digest, &cancelled)
+            }
+        })
+        .await
+        .map_err(|e| BatchValidationError::Internal(format!("batch-recovery join error: {e}")))??;
+
+        self.validate_no_blob_txs(&decoded_txs)?;
+
+        self.validate_batch_gas(&decoded_txs)?;
+
+        // all batches for a worker and epoch share one base fee
+        self.validate_basefee(batch.base_fee_per_gas)?;
+
+        // `now()` is in seconds, so the dedup window is 60; sweep before insert so the map
+        // stays bounded by the recent-batch rate.
+        let now = rayls_infrastructure_types::now();
+        self.validated_batches.retain(|_, v| *v > now.saturating_sub(60));
+        self.validated_batches.insert(digest, now);
+
+        Ok(())
+    }
+
     /// Validate the size of transactions (in bytes).
     fn validate_batch_size_bytes(
         &self,
@@ -323,18 +387,37 @@ impl BatchValidator {
         Ok(())
     }
 
+    /// Refuse more transactions than the gas limit pays for, before any signer recovery.
+    fn validate_batch_tx_count(&self, transactions: &[Bytes]) -> BatchValidationResult<()> {
+        let max = self.gas_limit / MIN_TRANSACTION_GAS;
+        if transactions.len() as u64 > max {
+            return Err(BatchValidationError::TooManyTransactions {
+                count: transactions.len(),
+                max,
+            });
+        }
+        Ok(())
+    }
+
     /// Decode transactions to ensure encode/decode is valid.
     ///
     /// The decoded transactions are then used to validate max batch gas.
     #[inline]
     fn decode_transactions(
-        &self,
-        transactions: &Vec<Bytes>,
+        transactions: &[Bytes],
         digest: BlockHash,
+        cancelled: &AtomicBool,
     ) -> BatchValidationResult<Vec<TransactionSigned>> {
         transactions
             .par_iter()
-            .map(|tx| Self::recover_and_validate(tx, digest))
+            .map(|tx| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(BatchValidationError::Internal(
+                        "batch validation cancelled".into(),
+                    ));
+                }
+                Self::recover_and_validate(tx, digest)
+            })
             .collect::<BatchValidationResult<Vec<_>>>()
     }
 
@@ -467,6 +550,10 @@ impl BatchValidation for NoopBatchValidator {
         Vec::new()
     }
 }
+
+#[cfg(test)]
+#[path = "reported_batch_tests.rs"]
+mod reported_batch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -816,11 +903,11 @@ mod tests {
     }
 
     /// Convenience type for creating test assets.
-    struct TestTools {
+    pub(super) struct TestTools {
         /// The expected sealed batch.
         valid_batch: SealedBatch,
         /// Validator
-        validator: BatchValidator,
+        pub(super) validator: BatchValidator,
     }
 
     /// A one-thread recovery pool for tests.
@@ -829,7 +916,7 @@ mod tests {
     }
 
     /// Create an instance of block validator for tests.
-    async fn test_tools(path: &Path, task_manager: &TaskManager) -> TestTools {
+    pub(super) async fn test_tools(path: &Path, task_manager: &TaskManager) -> TestTools {
         // genesis with default TransactionFactory funded
         let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
         let reth_env =
@@ -965,9 +1052,12 @@ mod tests {
             received_at,
         };
 
-        let decoded_txs = validator
-            .decode_transactions(invalid_batch.transactions(), invalid_batch.digest())
-            .expect("txs decode correctly");
+        let decoded_txs = BatchValidator::decode_transactions(
+            invalid_batch.transactions(),
+            invalid_batch.digest(),
+            &AtomicBool::new(false),
+        )
+        .expect("txs decode correctly");
 
         assert_matches!(
             validator.validate_batch_gas(&decoded_txs),
@@ -1023,9 +1113,12 @@ mod tests {
             received_at,
         };
 
-        let decoded_txs = validator
-            .decode_transactions(invalid_batch.transactions(), invalid_batch.digest())
-            .expect("txs decode correctly");
+        let decoded_txs = BatchValidator::decode_transactions(
+            invalid_batch.transactions(),
+            invalid_batch.digest(),
+            &AtomicBool::new(false),
+        )
+        .expect("txs decode correctly");
 
         assert_matches!(
             validator.validate_batch_gas(&decoded_txs),
@@ -1143,6 +1236,32 @@ mod tests {
         assert_matches!(
             validator.validate_batch(&batch.clone().seal_slow()).await,
             Err(BatchValidationError::EmptyBatch)
+        );
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn test_invalid_batch_too_many_transactions_refused_before_recovery() {
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let TestTools { valid_batch, mut validator } =
+            test_tools(tmp_dir.path(), &task_manager).await;
+        let (mut batch, _) = valid_batch.split();
+        validator.gas_limit = 2 * MIN_TRANSACTION_GAS;
+
+        // undecodable entries: a count refusal proves no signer was recovered
+        let bad: Bytes = b"this is a bad tx".to_vec().into();
+        batch.transactions = vec![bad.clone(); 3];
+        assert_matches!(
+            validator.validate_batch(&batch.clone().seal_slow()).await,
+            Err(BatchValidationError::TooManyTransactions { count: 3, max: 2 })
+        );
+
+        // at the cap, the batch reaches recovery
+        batch.transactions = vec![bad; 2];
+        assert_matches!(
+            validator.validate_batch(&batch.clone().seal_slow()).await,
+            Err(BatchValidationError::RecoverTransaction(_, _))
         );
     }
 

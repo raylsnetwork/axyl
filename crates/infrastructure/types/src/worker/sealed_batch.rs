@@ -283,6 +283,13 @@ pub trait BatchValidation: Send + Sync + Debug {
     /// Determines whether this batch can be voted on.
     async fn validate_batch(&self, b: &SealedBatch) -> Result<(), BatchValidationError>;
 
+    /// Validate a batch reported by a committee member. Behaves like `validate_batch`; the real
+    /// validator overrides it to recover signers on a small dedicated pool, so a member flooding
+    /// forged reports cannot starve the global pool the vote path and block execution share.
+    async fn validate_reported_batch(&self, b: &SealedBatch) -> Result<(), BatchValidationError> {
+        self.validate_batch(b).await
+    }
+
     /// Submits encoded transactions to this node's pool, but only before sender affinity is active
     /// and when the first transaction maps to this validator's own slot (exact ownership, no
     /// failover).
@@ -338,6 +345,14 @@ pub enum BatchValidationError {
     /// Error when peer's transaction list exceeds the maximum bytes allowed.
     #[error("Peer's transactions exceed max byte size: {0}")]
     HeaderTransactionBytesExceedsMax(usize),
+    /// The batch carries more transactions than its gas limit can pay for.
+    #[error("Peer's batch carries {count} transactions, more than the gas limit allows ({max})")]
+    TooManyTransactions {
+        /// The number of transactions in the batch.
+        count: usize,
+        /// The most transactions the gas limit allows at the minimum gas per transaction.
+        max: u64,
+    },
     /// Error trying to decode a transaction in a peer's batch.
     /// If any transaction fails to decode, the entire batch validation fails.
     #[error("Failed to decode transaction for batch {0}: {1}")]
@@ -372,6 +387,9 @@ pub enum BatchValidationError {
         /// The epoch the batch carries.
         found: Epoch,
     },
+    /// Validation could not finish on this node.
+    #[error("Batch validation did not complete: {0}")]
+    Internal(String),
 }
 
 #[cfg(test)]

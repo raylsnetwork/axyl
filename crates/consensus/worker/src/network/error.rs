@@ -57,9 +57,10 @@ impl From<WorkerNetworkError> for Option<Penalty> {
                     | BatchValidationError::GasOverflow
                     | BatchValidationError::CalculateMaxPossibleGas
                     | BatchValidationError::HeaderMaxGasExceedsGasLimit { .. }
-                    | BatchValidationError::HeaderTransactionBytesExceedsMax(_) => {
-                        Some(Penalty::Fatal)
-                    }
+                    | BatchValidationError::HeaderTransactionBytesExceedsMax(_)
+                    | BatchValidationError::TooManyTransactions { .. } => Some(Penalty::Fatal),
+                    // local failure, not the peer's fault
+                    BatchValidationError::Internal(_) => None,
                 }
             }
             WorkerNetworkError::InvalidRequest(_) => Some(Penalty::Mild),

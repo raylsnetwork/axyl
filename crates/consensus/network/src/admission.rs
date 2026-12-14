@@ -61,6 +61,9 @@ pub enum AdmissionClass {
     /// is done writing the answer. Each one holds up to the largest response in memory while the
     /// requester leaves it unread, at most until its request times out.
     MissingCertificateResponses,
+    /// Batches a worker reports to the other workers: each one recovers every transaction signer
+    /// on a blocking thread.
+    ReportedBatches,
 }
 
 impl AdmissionClass {
@@ -69,6 +72,7 @@ impl AdmissionClass {
         match self {
             Self::MissingCertificates => "missing_certificates",
             Self::MissingCertificateResponses => "missing_certificate_responses",
+            Self::ReportedBatches => "reported_batches",
         }
     }
 

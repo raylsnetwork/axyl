@@ -77,6 +77,13 @@ impl QuorumWaiter {
                     );
                     Err(WaiterError::Rejected(deliver))
                 }
+                Err(NetworkError::PeerBusy) => {
+                    tracing::debug!(
+                        target = "worker::quorum_waiter",
+                        "peer {bls} is busy, counting as a network miss"
+                    );
+                    Err(WaiterError::Network(deliver))
+                }
                 Err(err) => {
                     tracing::error!(
                         target = "worker::quorum_waiter",
