@@ -60,6 +60,7 @@ rayls-infrastructure-storage = { workspace = true }
 rayls-testing-test-utils = { workspace = true }
 rayls-infrastructure-types = { workspace = true, features = ["test-utils"] }
 rayls-infrastructure-config = { workspace = true, features = ["test-utils"] }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

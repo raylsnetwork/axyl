@@ -27,11 +27,22 @@ use libp2p::{
 use rayls_execution_evm::test_utils::fixture_batch_with_transactions;
 use rayls_infrastructure_config::{ConsensusConfig, NetworkConfig, GOSSIP_TOPIC_TXN};
 use rayls_infrastructure_storage::mem_db::MemDatabase;
-use rayls_infrastructure_types::{encode, now, BlsSigner, Certificate, Header, TaskManager};
+use rayls_infrastructure_types::{
+    encode, now, BlockHash, BlsSigner, Certificate, Header, TaskManager,
+};
 use rayls_testing_test_utils::CommitteeFixture;
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{sync::mpsc, time::timeout};
 use tracing::debug;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 /// Test topic for gossip.
 const TEST_TOPIC: &str = "test-topic";
@@ -303,6 +314,79 @@ async fn test_valid_req_restt() -> eyre::Result<()> {
     let response = timeout(max_time, response_from_peer).await?.expect("outbound id recv")?;
     assert_eq!(response, batch_res);
 
+    Ok(())
+}
+
+/// Records the longest `request` value of the swarm's "request received" log line.
+struct LoggedRequestLen(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LoggedRequestLen {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        #[derive(Default)]
+        struct Fields {
+            message: String,
+            request_len: usize,
+        }
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                match field.name() {
+                    "message" => self.message = format!("{value:?}"),
+                    "request" => self.request_len = format!("{value:?}").len(),
+                    _ => {}
+                }
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if fields.message == "request received" {
+            self.0.fetch_max(fields.request_len, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A peer's request of any size makes a log line of bounded size.
+#[tokio::test]
+async fn test_request_received_log_line_is_bounded() -> eyre::Result<()> {
+    // the network tasks run on this test's thread, so they log to this subscriber
+    let logged = Arc::new(AtomicUsize::new(0));
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(LoggedRequestLen(logged.clone())),
+    );
+
+    let TestTypes { peer1, peer2, .. } =
+        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let NetworkPeer { config: config_1, network_handle: peer1, network, .. } = peer1;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    let NetworkPeer {
+        config: config_2,
+        network_handle: peer2,
+        network_events: mut network_events_2,
+        network,
+        ..
+    } = peer2;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+    peer1.start_listening(config_1.primary_address()).await?;
+    peer2.start_listening(config_2.primary_address()).await?;
+    let peer2_bls = config_2.key_config().primary_public_key();
+    peer1
+        .add_explicit_peer(peer2_bls, config_2.primary_networkkey(), config_2.primary_address())
+        .await?;
+    peer1.dial_by_bls(peer2_bls).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // about 1.3 MB on the wire, under the 2 MiB codec limit; its full Debug form is about 2.7 MB
+    let request = TestWorkerRequest::MissingBatches(vec![BlockHash::repeat_byte(7); 40_000]);
+    let _response = peer1.send_request(request, peer2_bls).await?;
+    let event = timeout(Duration::from_secs(10), network_events_2.recv()).await?.expect("event");
+    assert_matches!(event, NetworkEvent::Request { .. });
+
+    let len = logged.load(Ordering::Relaxed);
+    assert!(len > 0, "the request was not logged");
+    assert!(len <= 4 * 1024, "the request was logged with a {len}-byte value");
     Ok(())
 }
 
