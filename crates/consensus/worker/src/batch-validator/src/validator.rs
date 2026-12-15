@@ -132,12 +132,16 @@ impl BatchValidation for BatchValidator {
 
         self.validate_batch_size_bytes(transactions, batch.epoch)?;
 
-        // recover signers off the async runtime
+        // Recover signers off the async runtime. A drop cannot stop a blocking task, so the task
+        // watches `caller_rx`: if this future is dropped, `caller_rx` goes with it and recovery
+        // stops at the next transaction rather than running on unowned.
+        let (caller_tx, _caller_rx) = tokio::sync::oneshot::channel::<()>();
         let txs = transactions.clone();
-        let decoded_txs =
-            tokio::task::spawn_blocking(move || Self::decode_transactions(&txs, digest))
-                .await
-                .map_err(|e| BatchValidationError::Internal(format!("join error: {e}")))??;
+        let decoded_txs = tokio::task::spawn_blocking(move || {
+            Self::decode_transactions(&txs, digest, &caller_tx)
+        })
+        .await
+        .map_err(|e| BatchValidationError::Internal(format!("join error: {e}")))??;
 
         self.validate_no_blob_txs(&decoded_txs)?;
 
@@ -347,14 +351,24 @@ impl BatchValidator {
     /// Decode transactions to ensure encode/decode is valid.
     ///
     /// The decoded transactions are then used to validate max batch gas.
+    /// `caller_tx` is checked before each transaction: once it is closed the caller is gone and
+    /// nobody waits for the result, so recovery stops and returns `Internal`.
     #[inline]
     fn decode_transactions(
         transactions: &[Bytes],
         digest: BlockHash,
+        caller_tx: &tokio::sync::oneshot::Sender<()>,
     ) -> BatchValidationResult<Vec<TransactionSigned>> {
         transactions
             .par_iter()
-            .map(|tx| Self::recover_and_validate(tx, digest))
+            .map(|tx| {
+                // The caller can drop right after this check; each rayon worker then finishes at
+                // most the one recovery it started, and the next check stops it.
+                if caller_tx.is_closed() {
+                    return Err(BatchValidationError::Internal("caller dropped".into()));
+                }
+                Self::recover_and_validate(tx, digest)
+            })
             .collect::<BatchValidationResult<Vec<_>>>()
     }
 
@@ -990,9 +1004,12 @@ mod tests {
             received_at,
         };
 
+        // a caller that still waits for the result
+        let (caller_tx, _caller_rx) = tokio::sync::oneshot::channel();
         let decoded_txs = BatchValidator::decode_transactions(
             invalid_batch.transactions(),
             invalid_batch.digest(),
+            &caller_tx,
         )
         .expect("txs decode correctly");
 
@@ -1050,9 +1067,12 @@ mod tests {
             received_at,
         };
 
+        // a caller that still waits for the result
+        let (caller_tx, _caller_rx) = tokio::sync::oneshot::channel();
         let decoded_txs = BatchValidator::decode_transactions(
             invalid_batch.transactions(),
             invalid_batch.digest(),
+            &caller_tx,
         )
         .expect("txs decode correctly");
 
@@ -1198,6 +1218,29 @@ mod tests {
         assert_matches!(
             validator.validate_batch(&batch.clone().seal_slow()).await,
             Err(BatchValidationError::RecoverTransaction(_, _))
+        );
+    }
+
+    /// Once the caller is gone, recovery stops: undecodable entries end in `Internal`, not in the
+    /// `RecoverTransaction` a recovery attempt would give.
+    #[test]
+    fn test_decode_transactions_stops_once_caller_is_gone() {
+        let bad: Bytes = b"this is a bad tx".to_vec().into();
+        let txs = vec![bad; 1_000];
+        let digest = BlockHash::ZERO;
+
+        // the caller still waits: recovery is attempted
+        let (caller_tx, caller_rx) = tokio::sync::oneshot::channel();
+        assert_matches!(
+            BatchValidator::decode_transactions(&txs, digest, &caller_tx),
+            Err(BatchValidationError::RecoverTransaction(_, _))
+        );
+
+        // the caller is gone: nothing is recovered
+        drop(caller_rx);
+        assert_matches!(
+            BatchValidator::decode_transactions(&txs, digest, &caller_tx),
+            Err(BatchValidationError::Internal(_))
         );
     }
 
