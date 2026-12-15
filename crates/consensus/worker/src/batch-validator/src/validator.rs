@@ -98,8 +98,6 @@ impl BatchValidation for BatchValidator {
     async fn validate_batch(&self, sealed_batch: &SealedBatch) -> Result<(), BatchValidationError> {
         // ensure digest matches batch
         let batch = &sealed_batch.batch;
-        // refuse an over-count batch before hashing or recovering anything
-        self.validate_batch_tx_count(batch.transactions())?;
         let digest = sealed_batch.digest();
 
         let verified_hash = batch.digest();
@@ -128,6 +126,9 @@ impl BatchValidation for BatchValidator {
 
         // obtain info for validation
         let transactions = batch.transactions();
+
+        // refuse an over-count batch before recovering anything
+        self.validate_batch_tx_count(transactions)?;
 
         self.validate_batch_size_bytes(transactions, batch.epoch)?;
 
@@ -330,7 +331,8 @@ impl BatchValidator {
         Ok(())
     }
 
-    /// Refuse more transactions than the gas limit pays for, before any signer recovery.
+    /// Refuse more transactions than the gas limit pays for, before any signer recovery. Every
+    /// transaction costs at least `MIN_TRANSACTION_GAS`, so an honest batch never trips this.
     fn validate_batch_tx_count(&self, transactions: &[Bytes]) -> BatchValidationResult<()> {
         let max = self.gas_limit / MIN_TRANSACTION_GAS;
         if transactions.len() as u64 > max {

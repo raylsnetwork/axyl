@@ -291,7 +291,8 @@ impl SyncConfig {
         NonZeroUsize::new(4).expect("4 is not zero")
     }
 
-    /// One live report per member, plus one it gave up on that is still validating.
+    /// One live report per member, plus one it gave up on that is still validating. A receiver
+    /// further behind answers `Busy` and fetches the batch before it votes on it.
     fn default_max_report_batch_jobs_per_peer() -> NonZeroUsize {
         NonZeroUsize::new(2).expect("2 is not zero")
     }

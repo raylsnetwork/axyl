@@ -20,8 +20,8 @@ use tokio::sync::{mpsc, watch};
 /// recovery of it succeeds.
 const FORGED_TX: [u8; 10] = [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x01, 0x01];
 
-/// The most reports of one member a receiver should validate at once. An honest member has one
-/// batch in flight per receiver, plus a few still waiting out the 10 s vote timeout.
+/// The most reports of one member a receiver should validate at once. Loose on purpose: the
+/// default limit is 2, and on main nothing bounds it.
 const MEMBER_BOUND: usize = 16;
 
 /// Sequence numbers for reported batches, so every report has its own digest.

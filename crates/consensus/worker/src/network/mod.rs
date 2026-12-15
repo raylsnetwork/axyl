@@ -525,7 +525,8 @@ where
     /// Process a new reported batch.
     ///
     /// Spawn a task to validate the peer's batch and return a response.
-    /// The task keeps the network's admission `permits` until validation ends.
+    /// The task keeps the network's admission `permits` until it ends, so they bound all of a
+    /// report's work: recovery, the store write and the report to the primary.
     fn process_report_batch(
         &self,
         peer: BlsPublicKey,
