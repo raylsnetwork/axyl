@@ -262,6 +262,48 @@ impl fmt::Debug for NexthopFmt {
     }
 }
 
+/// The most bytes of a peer's message that one log line carries.
+pub const LOGGED_VALUE_MAX_BYTES: usize = 1024;
+
+/// Logging wrapper that renders at most [`LOGGED_VALUE_MAX_BYTES`] of a value's `Debug` form.
+pub struct CappedDebug<'a, T: ?Sized>(pub &'a T);
+
+impl<T: fmt::Debug + ?Sized> fmt::Debug for CappedDebug<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = CappedWriter { text: String::new(), cut: false };
+        // the writer fails past the cap, which stops formatting the rest of the value
+        let _ = fmt::write(&mut out, format_args!("{:?}", self.0));
+        f.write_str(&out.text)?;
+        if out.cut {
+            f.write_str("...")?;
+        }
+        Ok(())
+    }
+}
+
+/// Keeps the first [`LOGGED_VALUE_MAX_BYTES`] written to it and fails after them.
+struct CappedWriter {
+    text: String,
+    cut: bool,
+}
+
+impl fmt::Write for CappedWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = LOGGED_VALUE_MAX_BYTES - self.text.len();
+        if s.len() <= room {
+            self.text.push_str(s);
+            return Ok(());
+        }
+        let mut end = room;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&s[..end]);
+        self.cut = true;
+        Err(fmt::Error)
+    }
+}
+
 /// The transport (L4) protocol of a connection endpoint, read from the multiaddr's typed protocols
 /// (QUIC runs over UDP but is kept distinct from raw UDP).
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,9 @@
 //! Unit tests for network types.rs
 
-use super::{dnsaddr_entry_matches, ConnectionPath, Endpoint, NodeRecord, Transport};
+use super::{
+    dnsaddr_entry_matches, CappedDebug, ConnectionPath, Endpoint, NodeRecord, Transport,
+    LOGGED_VALUE_MAX_BYTES,
+};
 use crate::common::create_multiaddr;
 use libp2p::{core::ConnectedPoint, Multiaddr, PeerId};
 use rayls_infrastructure_config::KeyConfig;
@@ -138,4 +141,23 @@ fn test_connection_path_classification() {
             }),
         }
     );
+}
+
+/// A value whose `Debug` form fits the cap is logged unchanged.
+#[test]
+fn capped_debug_keeps_a_short_value() {
+    let value = vec![1u8, 2, 3];
+    assert_eq!(format!("{:?}", CappedDebug(&value)), format!("{value:?}"));
+}
+
+/// A longer value is cut at the cap, on a character boundary, and marked as cut.
+#[test]
+fn capped_debug_cuts_a_long_value() {
+    // 'é' is two bytes, so the cap falls inside a character
+    let value = "é".repeat(LOGGED_VALUE_MAX_BYTES);
+    let logged = format!("{:?}", CappedDebug(&value));
+    let kept = logged.strip_suffix("...").expect("a cut value ends with ...");
+    assert!(kept.len() <= LOGGED_VALUE_MAX_BYTES);
+    assert!(kept.len() > LOGGED_VALUE_MAX_BYTES - 2);
+    assert!(format!("{value:?}").starts_with(kept));
 }
