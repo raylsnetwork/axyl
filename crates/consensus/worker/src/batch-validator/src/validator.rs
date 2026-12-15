@@ -11,12 +11,9 @@ use rayls_infrastructure_types::{
     SubmitBatchError, TransactionSigned, TransactionTrait as _, WorkerId,
 };
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 
 use dashmap::DashMap;
+use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
 /// Result alias for batch validation.
@@ -48,29 +45,6 @@ impl ForwardedRecoveryPool {
             .thread_name(|i| format!("submit-recover-{i}"))
             .build()
             .map(|pool| Self(Arc::new(pool)))
-    }
-}
-
-/// Threads for the batch recovery pool. Small so a batch flood cannot starve block execution.
-const REPORTED_BATCH_THREADS: usize = 2;
-
-/// Batch signer recovery runs on its own small pool, not the global rayon pool execution uses.
-static REPORTED_BATCH_POOL: std::sync::LazyLock<rayon::ThreadPool> =
-    std::sync::LazyLock::new(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(REPORTED_BATCH_THREADS)
-            .thread_name(|i| format!("batch-recover-{i}"))
-            .build()
-            .expect("batch-recovery pool builds")
-    });
-
-/// Sets its flag when dropped, so a batch validation whose caller went away stops its pooled
-/// signer recovery instead of running to completion detached.
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -122,17 +96,62 @@ impl BatchValidation for BatchValidator {
     ///
     /// Workers do not execute full batches. This method validates the required information.
     async fn validate_batch(&self, sealed_batch: &SealedBatch) -> Result<(), BatchValidationError> {
-        // the vote path: recover on the global pool, the same one block execution uses
-        self.validate_batch_inner(sealed_batch, false).await
-    }
+        // ensure digest matches batch
+        let batch = &sealed_batch.batch;
+        // refuse an over-count batch before hashing or recovering anything
+        self.validate_batch_tx_count(batch.transactions())?;
+        let digest = sealed_batch.digest();
 
-    async fn validate_reported_batch(
-        &self,
-        sealed_batch: &SealedBatch,
-    ) -> Result<(), BatchValidationError> {
-        // the untrusted report path: recover on the small dedicated pool so a member flooding
-        // reports cannot starve the global pool the vote path and block execution share
-        self.validate_batch_inner(sealed_batch, true).await
+        let verified_hash = batch.digest();
+        if digest != verified_hash {
+            return Err(BatchValidationError::InvalidDigest);
+        }
+        if self.validated_batches.contains_key(&digest) {
+            // already validated recently
+            return Ok(());
+        }
+
+        // A validator belongs to a worker and that worker only handles batches with its id.
+        if batch.worker_id != self.worker_id {
+            return Err(BatchValidationError::InvalidWorkerId {
+                expected_worker_id: self.worker_id,
+                worker_id: batch.worker_id,
+            });
+        }
+
+        if batch.epoch != self.epoch {
+            return Err(BatchValidationError::InvalidEpoch {
+                expected: self.epoch,
+                found: batch.epoch,
+            });
+        }
+
+        // obtain info for validation
+        let transactions = batch.transactions();
+
+        self.validate_batch_size_bytes(transactions, batch.epoch)?;
+
+        // recover signers off the async runtime
+        let txs = transactions.clone();
+        let decoded_txs =
+            tokio::task::spawn_blocking(move || Self::decode_transactions(&txs, digest))
+                .await
+                .map_err(|e| BatchValidationError::Internal(format!("join error: {e}")))??;
+
+        self.validate_no_blob_txs(&decoded_txs)?;
+
+        self.validate_batch_gas(&decoded_txs)?;
+
+        // all batches for a worker and epoch share one base fee
+        self.validate_basefee(batch.base_fee_per_gas)?;
+
+        // `now()` is in seconds, so the dedup window is 60; sweep before insert so the map
+        // stays bounded by the recent-batch rate.
+        let now = rayls_infrastructure_types::now();
+        self.validated_batches.retain(|_, v| *v > now.saturating_sub(60));
+        self.validated_batches.insert(digest, now);
+
+        Ok(())
     }
 
     /// Admit a gossiped transaction message to the pool when this node owns its committee slot,
@@ -289,82 +308,6 @@ impl BatchValidator {
         }
     }
 
-    /// Shared batch validation. `use_dedicated_pool` routes signer recovery onto the small
-    /// reported-batch pool (the untrusted report path), off the global pool the vote path and
-    /// block execution use.
-    async fn validate_batch_inner(
-        &self,
-        sealed_batch: &SealedBatch,
-        use_dedicated_pool: bool,
-    ) -> Result<(), BatchValidationError> {
-        // ensure digest matches batch
-        let batch = &sealed_batch.batch;
-        // refuse an over-count batch before hashing or recovering anything
-        self.validate_batch_tx_count(batch.transactions())?;
-        let digest = sealed_batch.digest();
-
-        let verified_hash = batch.digest();
-        if digest != verified_hash {
-            return Err(BatchValidationError::InvalidDigest);
-        }
-        if self.validated_batches.contains_key(&digest) {
-            // already validated recently
-            return Ok(());
-        }
-
-        // A validator belongs to a worker and that worker only handles batches with its id.
-        if batch.worker_id != self.worker_id {
-            return Err(BatchValidationError::InvalidWorkerId {
-                expected_worker_id: self.worker_id,
-                worker_id: batch.worker_id,
-            });
-        }
-
-        if batch.epoch != self.epoch {
-            return Err(BatchValidationError::InvalidEpoch {
-                expected: self.epoch,
-                found: batch.epoch,
-            });
-        }
-
-        // obtain info for validation
-        let transactions = batch.transactions();
-
-        self.validate_batch_size_bytes(transactions, batch.epoch)?;
-
-        // recover signers off the async runtime
-        let txs = transactions.clone();
-        // a dropped caller (the vote path selects on cancel) sets this so recovery stops instead
-        // of running to completion detached
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = CancelOnDrop(cancelled.clone());
-        let decoded_txs = tokio::task::spawn_blocking(move || {
-            // the report path uses the small pool; the vote path stays on the global one
-            if use_dedicated_pool {
-                REPORTED_BATCH_POOL.install(|| Self::decode_transactions(&txs, digest, &cancelled))
-            } else {
-                Self::decode_transactions(&txs, digest, &cancelled)
-            }
-        })
-        .await
-        .map_err(|e| BatchValidationError::Internal(format!("batch-recovery join error: {e}")))??;
-
-        self.validate_no_blob_txs(&decoded_txs)?;
-
-        self.validate_batch_gas(&decoded_txs)?;
-
-        // all batches for a worker and epoch share one base fee
-        self.validate_basefee(batch.base_fee_per_gas)?;
-
-        // `now()` is in seconds, so the dedup window is 60; sweep before insert so the map
-        // stays bounded by the recent-batch rate.
-        let now = rayls_infrastructure_types::now();
-        self.validated_batches.retain(|_, v| *v > now.saturating_sub(60));
-        self.validated_batches.insert(digest, now);
-
-        Ok(())
-    }
-
     /// Validate the size of transactions (in bytes).
     fn validate_batch_size_bytes(
         &self,
@@ -406,18 +349,10 @@ impl BatchValidator {
     fn decode_transactions(
         transactions: &[Bytes],
         digest: BlockHash,
-        cancelled: &AtomicBool,
     ) -> BatchValidationResult<Vec<TransactionSigned>> {
         transactions
             .par_iter()
-            .map(|tx| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(BatchValidationError::Internal(
-                        "batch validation cancelled".into(),
-                    ));
-                }
-                Self::recover_and_validate(tx, digest)
-            })
+            .map(|tx| Self::recover_and_validate(tx, digest))
             .collect::<BatchValidationResult<Vec<_>>>()
     }
 
@@ -552,10 +487,6 @@ impl BatchValidation for NoopBatchValidator {
 }
 
 #[cfg(test)]
-#[path = "reported_batch_tests.rs"]
-mod reported_batch_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
@@ -566,7 +497,12 @@ mod tests {
         U256,
     };
     use serial_test::serial;
-    use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
+    use std::{
+        path::Path,
+        str::FromStr,
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
     use tempfile::TempDir;
 
     // Pinned-mapping tests for committee-slot dispatch. If rustc-hash changes
@@ -903,11 +839,11 @@ mod tests {
     }
 
     /// Convenience type for creating test assets.
-    pub(super) struct TestTools {
+    struct TestTools {
         /// The expected sealed batch.
         valid_batch: SealedBatch,
         /// Validator
-        pub(super) validator: BatchValidator,
+        validator: BatchValidator,
     }
 
     /// A one-thread recovery pool for tests.
@@ -916,7 +852,7 @@ mod tests {
     }
 
     /// Create an instance of block validator for tests.
-    pub(super) async fn test_tools(path: &Path, task_manager: &TaskManager) -> TestTools {
+    async fn test_tools(path: &Path, task_manager: &TaskManager) -> TestTools {
         // genesis with default TransactionFactory funded
         let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
         let reth_env =
@@ -1055,7 +991,6 @@ mod tests {
         let decoded_txs = BatchValidator::decode_transactions(
             invalid_batch.transactions(),
             invalid_batch.digest(),
-            &AtomicBool::new(false),
         )
         .expect("txs decode correctly");
 
@@ -1116,7 +1051,6 @@ mod tests {
         let decoded_txs = BatchValidator::decode_transactions(
             invalid_batch.transactions(),
             invalid_batch.digest(),
-            &AtomicBool::new(false),
         )
         .expect("txs decode correctly");
 
@@ -1263,6 +1197,59 @@ mod tests {
             validator.validate_batch(&batch.clone().seal_slow()).await,
             Err(BatchValidationError::RecoverTransaction(_, _))
         );
+    }
+
+    /// Hold every global rayon worker until the returned senders are dropped.
+    fn hold_global_rayon_workers() -> Vec<mpsc::SyncSender<()>> {
+        let workers = rayon::current_num_threads();
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut release = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(0);
+            release.push(release_tx);
+            let started = started_tx.clone();
+            rayon::spawn(move || {
+                let _ = started.send(());
+                let _ = release_rx.recv();
+            });
+        }
+        for _ in 0..workers {
+            started_rx.recv_timeout(Duration::from_secs(10)).expect("every rayon worker is held");
+        }
+        release
+    }
+
+    /// Signer recovery must not hold the async runtime thread: with every rayon worker busy, a
+    /// timer on a single-thread runtime still fires while a batch waits for recovery.
+    #[serial]
+    #[tokio::test]
+    async fn test_batch_recovery_does_not_block_the_async_runtime() {
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let TestTools { valid_batch, validator } = test_tools(tmp_dir.path(), &task_manager).await;
+        let validator = Arc::new(validator);
+
+        let release = hold_global_rayon_workers();
+        let (fired_tx, fired_rx) = mpsc::channel();
+        // release the held workers once the timer fires, or after 10 s if it never does
+        let watchdog = std::thread::spawn(move || {
+            let fired = fired_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            drop(release);
+            fired
+        });
+
+        let validation = tokio::spawn(async move { validator.validate_batch(&valid_batch).await });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = fired_tx.send(());
+        });
+        let result = validation.await.expect("validation task");
+        let fired = tokio::task::spawn_blocking(move || watchdog.join().expect("watchdog"))
+            .await
+            .expect("watchdog join");
+
+        assert!(fired, "a 50 ms timer could not fire while batch recovery waited for rayon");
+        assert!(result.is_ok(), "the batch is valid: {result:?}");
     }
 
     #[serial]

@@ -427,7 +427,7 @@ where
         match event {
             NetworkEvent::Request { peer, request, channel, cancel, permits } => match request {
                 WorkerRequest::ReportBatch { sealed_batch } => {
-                    self.process_report_batch(peer, sealed_batch, permits, channel, cancel);
+                    self.process_report_batch(peer, sealed_batch, permits, channel);
                 }
                 WorkerRequest::RequestBatches { batch_digests, max_response_size } => {
                     self.process_request_batches(
@@ -532,7 +532,6 @@ where
         sealed_batch: SealedBatch,
         permits: Option<RequestPermits>,
         channel: ResponseChannel<WorkerResponse>,
-        mut cancel: oneshot::Receiver<()>,
     ) {
         // The swarm admits this class, so missing permits are a bug; dropping fails the request.
         let Some(permits) = permits else {
@@ -556,10 +555,8 @@ where
                     WorkerResponse::Error(message::WorkerRPCError(error))
                 }
             };
-            // Skip the reply only if the sender already gave up.
-            if !matches!(cancel.try_recv(), Ok(())) {
-                let _ = network_handle.handle.send_response(response, channel).await;
-            }
+            // Always reply: if the sender already gave up, the send just fails.
+            let _ = network_handle.handle.send_response(response, channel).await;
         });
     }
 

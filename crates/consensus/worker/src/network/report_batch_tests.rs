@@ -267,7 +267,6 @@ fn flood(
     }
 }
 
-/// Fails on main.
 /// An honest member has about one report in validation per receiver, but the receiver starts a
 /// validation for every report a member sends, with no limit. Each validation of a forged batch
 /// is about 190,000 signer recoveries, so one member must not have more than a few at once.
@@ -315,7 +314,6 @@ async fn one_members_concurrent_report_validations_are_bounded() {
     );
 }
 
-/// Fails on main.
 /// A report's slot must last until its validation ends, not until the request ends (libp2p's 10 s
 /// request timeout, or a closed connection): blocking work cannot be stopped, so if a timed-out
 /// request freed its slot the member's resent reports would start new validations on top of the
@@ -359,7 +357,6 @@ async fn timed_out_reports_keep_their_slot_until_validation_ends() {
     );
 }
 
-/// Fails on main.
 /// A flooding member must be held to its own share, and must not take the slots another member's
 /// reports need: the honest report must reach validation while the flood is still held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
