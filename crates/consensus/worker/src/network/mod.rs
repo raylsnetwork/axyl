@@ -437,7 +437,7 @@ where
                     warn!(target: "worker::network", "worker application received unexpected peer exchange message");
                 }
                 WorkerRequest::SubmitTxns { transactions } => {
-                    self.process_submit_txns(peer, transactions, channel, cancel);
+                    self.process_submit_txns(peer, transactions, channel);
                 }
             },
             NetworkEvent::Gossip(msg, gossip_source) => {
@@ -469,7 +469,6 @@ where
         peer: BlsPublicKey,
         transactions: Vec<Bytes>,
         channel: ResponseChannel<WorkerResponse>,
-        mut cancel: oneshot::Receiver<()>,
     ) {
         // Refuse a submit larger than any honest forwarder sends, before it contends for a permit
         // or reaches signer recovery, and penalize the sender: no release ever sends more.
@@ -494,11 +493,9 @@ where
             // the permit early would let abandoned-but-running recoveries exceed the cap.
             let _permit = permit;
             let stale = request_handler.submit_forwarded_txns(transactions).await;
-            // Skip the reply only if the sender already gave up (request timeout or closed peer).
-            if !matches!(cancel.try_recv(), Ok(())) {
-                let response = WorkerResponse::SubmitTxns { stale };
-                let _ = network_handle.handle.send_response(response, channel).await;
-            }
+            // Always reply: if the sender already gave up, the send just fails.
+            let response = WorkerResponse::SubmitTxns { stale };
+            let _ = network_handle.handle.send_response(response, channel).await;
         });
     }
 
