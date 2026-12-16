@@ -384,8 +384,8 @@ impl<DB: Database> Subscriber<DB> {
     /// database starts slowing producers down, large enough that the writer is rarely idle. Very
     /// large outputs can still pass that depth, and then the database slows them down.
     ///
-    /// An observer at the tip runs the same loop and waits too, which is cheap: its queue is
-    /// nearly empty.
+    /// The wait covers everything queued, not only this loop's writes. An observer at the tip runs
+    /// the same loop: its wait is usually short, but can be longer while cold archival is writing.
     const CATCHUP_PERSIST_INTERVAL: usize = 32;
 
     /// Throttle `try_rejoin_consensus` waiting-gate logs to once per this many headers.

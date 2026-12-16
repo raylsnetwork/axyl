@@ -22,6 +22,7 @@ use crate::{
 };
 
 use crate::mem_db::{EvictionHeap, EvictionStats, MemDatabase, MemDbTx, MemDbTxMut};
+use parking_lot::Mutex;
 use prometheus::{default_registry, register_int_gauge_with_registry, IntGauge, Registry};
 use rayls_infrastructure_types::{
     decode_key, encode, encode_key, DBIter, DBRawIter, Database, DbTx, DbTxMut, Table,
@@ -797,6 +798,11 @@ const QUEUE_PACE_SLEEP: Duration = Duration::from_millis(1);
 /// Drain time past which a `persist`/`sync_persist` is logged at `warn` rather than `debug`.
 const PERSIST_SLOW_WARN: Duration = Duration::from_secs(1);
 
+/// Minimum time between two slow-drain warnings. Catch-up waits on the barrier every few outputs,
+/// so on a slow disk each wait would warn for the whole replay. A drain longer than this is
+/// reported unless another one warned while it ran.
+const PERSIST_SLOW_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
 /// A [`DBMessage`] sender that tracks the writer queue's depth: every enqueue bumps a shared
 /// counter `db_run` decrements as it drains, feeding the depth gauge and the
 /// [`QUEUE_HIGH_WATER_MARK`] pacing. It also carries the poison latch: once the writer observes
@@ -807,11 +813,18 @@ struct QueueSender<DB: Database> {
     /// The first fatal writer failure, if any. Once set the DB is poisoned: the writer applies
     /// nothing further and every write attempt fails fast with this error.
     fatal: Arc<OnceLock<String>>,
+    /// When a slow drain was last logged at `warn` (see [`PERSIST_SLOW_WARN_INTERVAL`]).
+    last_slow_persist_warn: Arc<Mutex<Option<Instant>>>,
 }
 
 impl<DB: Database> Clone for QueueSender<DB> {
     fn clone(&self) -> Self {
-        Self { tx: self.tx.clone(), depth: Arc::clone(&self.depth), fatal: Arc::clone(&self.fatal) }
+        Self {
+            tx: self.tx.clone(),
+            depth: Arc::clone(&self.depth),
+            fatal: Arc::clone(&self.fatal),
+            last_slow_persist_warn: Arc::clone(&self.last_slow_persist_warn),
+        }
     }
 }
 
@@ -859,6 +872,37 @@ impl<DB: Database> QueueSender<DB> {
     fn fatal(&self) -> Option<&String> {
         self.fatal.get()
     }
+
+    /// Logs a `persist`/`sync_persist` drain: `warn` past [`PERSIST_SLOW_WARN`] (a backlog that
+    /// stalled the barrier), at most once per [`PERSIST_SLOW_WARN_INTERVAL`], `debug` otherwise.
+    /// `depth` is the queue depth observed when the barrier enqueued.
+    fn log_persist_latency(&self, elapsed: Duration, depth: usize) {
+        if self.slow_persist_warn_due(elapsed, Instant::now()) {
+            tracing::warn!(
+                target: "storage",
+                ?elapsed,
+                depth,
+                "consensus DB persist drained a slow writer backlog"
+            );
+        } else {
+            tracing::debug!(target: "storage", ?elapsed, depth, "consensus DB persist");
+        }
+    }
+
+    /// Returns whether a drain that took `elapsed` and ended at `now` should warn, and records the
+    /// warning if so.
+    fn slow_persist_warn_due(&self, elapsed: Duration, now: Instant) -> bool {
+        if elapsed < PERSIST_SLOW_WARN {
+            return false;
+        }
+        let mut last = self.last_slow_persist_warn.lock();
+        let due =
+            last.is_none_or(|at| now.saturating_duration_since(at) >= PERSIST_SLOW_WARN_INTERVAL);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
 }
 
 /// Builds the fail-fast error every write path returns once the DB is poisoned, carrying the
@@ -886,21 +930,6 @@ fn writer_queue_depth_gauge() -> IntGauge {
             registry,
         )
     })
-}
-
-/// Logs a `persist`/`sync_persist` drain: `warn` past [`PERSIST_SLOW_WARN`] (a backlog that stalled
-/// the barrier), `debug` otherwise. `depth` is the queue depth observed when the barrier enqueued.
-fn log_persist_latency(elapsed: Duration, depth: usize) {
-    if elapsed >= PERSIST_SLOW_WARN {
-        tracing::warn!(
-            target: "storage",
-            ?elapsed,
-            depth,
-            "consensus DB persist drained a slow writer backlog"
-        );
-    } else {
-        tracing::debug!(target: "storage", ?elapsed, depth, "consensus DB persist");
-    }
 }
 
 /// Runs one eviction pass and logs its outcome at `info`: the cache size before and after and
@@ -1212,7 +1241,12 @@ impl<DB: Database> LayeredDatabase<DB> {
         Self {
             mem_db,
             db,
-            tx: QueueSender { tx, depth, fatal },
+            tx: QueueSender {
+                tx,
+                depth,
+                fatal,
+                last_slow_persist_warn: Arc::new(Mutex::new(None)),
+            },
             thread,
             fatal_signal,
             #[cfg(feature = "cold-storage")]
@@ -1639,7 +1673,7 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
             match send_result {
                 Ok(()) => match ca_rx.await {
                     Ok(Ok(())) => {
-                        log_persist_latency(started.elapsed(), depth_at_send);
+                        tx.log_persist_latency(started.elapsed(), depth_at_send);
                         Ok(())
                     }
                     Ok(Err(e)) => {
@@ -1688,7 +1722,7 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
                         return Err(eyre::eyre!("consensus DB sync_persist: reply dropped"));
                     }
                     Ok(Ok(())) => {
-                        log_persist_latency(started.elapsed(), depth_at_send);
+                        self.tx.log_persist_latency(started.elapsed(), depth_at_send);
                         return Ok(());
                     }
                     Ok(Err(e)) => {
@@ -1858,7 +1892,7 @@ impl<DB: Database> Debug for DBMessage<DB> {
 mod test {
     use super::{
         CacheConfig, DBMessage, EvictionHeap, InsertTrait, KeyValueInsert, LayeredDatabase,
-        QUEUE_HIGH_WATER_MARK, QUEUE_PACE_SLEEP,
+        PERSIST_SLOW_WARN, PERSIST_SLOW_WARN_INTERVAL, QUEUE_HIGH_WATER_MARK, QUEUE_PACE_SLEEP,
     };
     #[cfg(feature = "redb")]
     use crate::redb::ReDB;
@@ -2411,6 +2445,21 @@ mod test {
             waited < QUEUE_PACE_SLEEP * ROWS / 2,
             "a mem store read waited {waited:?}: the transaction slept while holding the lock",
         );
+    }
+
+    /// A replay that waits on the barrier every few outputs must not warn on every slow drain.
+    #[test]
+    fn slow_persist_warnings_are_rate_limited() {
+        let db = LayeredDatabase::open(MemDatabase::new());
+        let start = Instant::now();
+        let due = |elapsed, after| db.tx.slow_persist_warn_due(elapsed, start + after);
+        let fast = PERSIST_SLOW_WARN / 2;
+        let just_before = PERSIST_SLOW_WARN_INTERVAL - std::time::Duration::from_millis(1);
+
+        assert!(!due(fast, std::time::Duration::ZERO), "a fast drain never warns");
+        assert!(due(PERSIST_SLOW_WARN, std::time::Duration::ZERO), "the first slow drain warns");
+        assert!(!due(PERSIST_SLOW_WARN, just_before), "a slow drain within the interval is quiet");
+        assert!(due(PERSIST_SLOW_WARN, PERSIST_SLOW_WARN_INTERVAL), "the next interval warns");
     }
 
     /// A producer paying for a large transaction stops as soon as the writer has caught up.
