@@ -275,7 +275,14 @@ jobs:
           # one level up: it copies the manifest registry-side, without pulling
           # any layers, and keeps a multi-arch manifest list intact. Identical
           # content means an identical digest, which the next step asserts.
+          #
+          # --prefer-index=false is required: the default (true) wraps a
+          # single-platform image manifest — which is what build-docker.yml
+          # pushes (linux/amd64 only) — in a fresh one-entry OCI index, so the
+          # target gets a new digest. With false, buildx pushes the source
+          # manifest's exact bytes (an index source is copied as-is either way).
           docker buildx imagetools create \
+            --prefer-index=false \
             --tag "${ECR_PUBLIC_REGISTRY}/${IMAGE_NAME}:${TARGET_TAG}" \
             "${ECR_PUBLIC_REGISTRY}/${IMAGE_NAME}:${SOURCE_TAG}"
 
