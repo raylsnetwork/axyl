@@ -150,8 +150,8 @@ where
     /// On reth 1.11 (revm 34) the missing reset changed the next transaction that succeeded in
     /// the same block: 2,500 gas more for a second access to an account it loaded as missing,
     /// and a contract it created was not removed by a `SELFDESTRUCT` in that transaction. On
-    /// revm 36 the result is the same with and without the reset (see the tests), so here the
-    /// fork only keeps the code path the same as on the old version.
+    /// revm 36 and later the result is the same with and without the reset (see the tests), so here
+    /// the fork only keeps the code path the same as on the old version.
     fn transact_raw(&mut self, tx: Self::Tx) -> Result<ResultAndState, Self::Error> {
         let mut handler = RaylsEvmHandler::default();
         self.inner.ctx.set_tx(tx);

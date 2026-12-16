@@ -47,7 +47,7 @@ pub(super) fn account_with_code(bytecode: &[u8]) -> RevmAccount {
 /// `change()` also keeps an account that is still empty after the migration but got storage
 /// (testnet, AdminTransfer, RLS proxy), where `commit` would destroy it.
 ///
-/// The block executor cannot call this: alloy-evm 0.30 gives it a generic `StateDB`, not a
+/// The block executor cannot call this: alloy-evm gives it a generic `StateDB`, not a
 /// `State`. `RethEnv::build_block_from_batch_payload` calls it before it creates the executor.
 pub(crate) fn apply_activated_migrations<DB: alloy_evm::Database>(
     spec: &impl RaylsHardforks,

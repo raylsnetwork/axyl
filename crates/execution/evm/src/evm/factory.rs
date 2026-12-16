@@ -97,9 +97,8 @@ impl RaylsEvmFactory {
         // output. Since revm 40 an `Err` from a precompile is fatal and aborts the whole
         // transaction, so `run` returns the halt reason and the wrapper below turns it into
         // `PrecompileOutput::halt`.
-        let run = move |mut input: PrecompileInput<'_>| {
-            // state gas reservoir (EIP-8037), passed through unchanged
-            let reservoir = input.reservoir;
+        // `reservoir` is the state gas reservoir of the call (EIP-8037), passed through unchanged
+        let run = move |mut input: PrecompileInput<'_>, reservoir: u64| {
             // reject DELEGATECALL/CALLCODE frames once Erc20PrecompileDirectCall is active, see
             // #319
             if !input.is_direct_call()
@@ -298,7 +297,7 @@ impl RaylsEvmFactory {
         };
         DynPrecompile::new(ERC20_PRECOMPILE_ID, move |input: PrecompileInput<'_>| {
             let reservoir = input.reservoir;
-            let output: Result<PrecompileOutput, PrecompileHalt> = run(input);
+            let output: Result<PrecompileOutput, PrecompileHalt> = run(input, reservoir);
             PrecompileResult::Ok(
                 output.unwrap_or_else(|halt| PrecompileOutput::halt(halt, reservoir)),
             )

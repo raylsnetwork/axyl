@@ -259,7 +259,7 @@ impl RethEnv {
         // Apply one-shot hardfork state migrations that activate at this block. This runs
         // here and not in the block executor, because the migrations need revm's `State`
         // (`CacheAccount::change` + `apply_transition`) and the executor only sees a generic
-        // `StateDB` (alloy-evm 0.30). It must stay before the first system call and the first
+        // `StateDB` from alloy-evm. It must stay before the first system call and the first
         // transaction.
         let block_number = parent_header.number + 1;
         apply_activated_migrations(
@@ -519,7 +519,7 @@ impl RethEnv {
             parent_hash,
             parent_state_root,
             transaction_count,
-            // Unknown while building. reth v2.0.0 does not read it. Check again on the next
+            // Unknown while building. reth v2.3.0 does not read it. Check again on the next
             // reth upgrade.
             gas_used: 0,
             withdrawals: None,

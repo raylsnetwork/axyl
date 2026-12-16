@@ -172,6 +172,10 @@ reth-stages-api = { git = "https://github.com/raylsnetwork/reth", tag = "v2.3.0-
 reth-tokio-util = { git = "https://github.com/raylsnetwork/reth", tag = "v2.3.0-rayls.1" }
 
 # eth
+# alloy must stay on the 2.0.5 line: reth v2.3.0 does not compile with the alloy 2.1.x
+# sub-crates. This pin holds only the umbrella crate. The sub-crates (alloy-consensus,
+# alloy-rpc-types-engine, ...) are held by Cargo.lock, so do not run `cargo update` on alloy
+# crates. Remove the pin together with the next reth bump.
 alloy = { version = "=2.0.5", features = ["full"] }
 alloy-rlp = "0.3.10"
 alloy-evm = { version = "0.36.0" }

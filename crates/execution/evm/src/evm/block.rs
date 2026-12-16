@@ -825,15 +825,17 @@ where
     type Result = EthTxResult<<E as Evm>::HaltReason, TxType>;
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
-        // revm 36 has no state clear flag. EIP-161 clearing is always on in the database layer,
-        // which is what this executor asked for before (Spurious Dragon is active from block 0).
+        // revm has no state clear flag since version 36. EIP-161 clearing is always on in the
+        // database layer, which is what this executor asked for before (Spurious Dragon is
+        // active from block 0).
 
         // One-shot hardfork state migrations that activate at this block.
         //
         // Block building applies them before it creates this executor, because the exact write
-        // path needs revm's `State` and this executor only sees a generic `StateDB` (alloy-evm
-        // 0.30). Every other caller (reth's RPC trace and simulate calls) gets them here, through
-        // `commit`. See `hardforks::apply_activated_migrations_with_commit` for the difference.
+        // path needs revm's `State` and this executor only sees a generic `StateDB` from
+        // alloy-evm. Every other caller (reth's RPC trace and simulate calls) gets them here,
+        // through `commit`. See `hardforks::apply_activated_migrations_with_commit` for the
+        // difference.
         if !self.ctx.migrations_applied {
             let block_number = self.evm.block().number().saturating_to::<u64>();
             let parent_number = block_number.saturating_sub(1);
@@ -952,7 +954,7 @@ where
                 }
             }
 
-            // The executor only sees a generic `StateDB` (alloy-evm 0.30), so it cannot call
+            // The executor only sees a generic `StateDB` from alloy-evm, so it cannot call
             // `State::merge_transitions` here. The caller that owns the `State` does the merge
             // (see `build_block_from_batch_payload`).
         }
