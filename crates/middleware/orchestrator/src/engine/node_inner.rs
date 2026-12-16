@@ -5,7 +5,7 @@ use super::txn_forwarder::TxnForwarder;
 use crate::types::ExecutionError;
 use jsonrpsee::http_client::HttpClient;
 use rayls_batch_builder::{BatchBuilder, BatchBuilderConfig, OwnWatermarkReceiver};
-use rayls_batch_validator::BatchValidator;
+use rayls_batch_validator::{BatchValidator, ForwardedRecoveryPool};
 use rayls_consensus_worker::WorkerNetworkHandle;
 use rayls_execution_evm::{
     chainspec::RaylsHardforks,
@@ -54,6 +54,8 @@ pub(super) struct ExecutionNodeInner {
     /// Node-scoped in-flight tracker shared by the pool and whichever role the node runs (the
     /// batch builder's sealing marks or the forwarder's dissemination marks).
     pub(super) in_flight_tracker: InFlightTracker,
+    /// Node-scoped pool for forwarded-submit signer recovery, shared by every epoch's validator.
+    pub(super) forwarded_recovery_pool: ForwardedRecoveryPool,
 }
 
 impl ExecutionNodeInner {
@@ -340,6 +342,7 @@ impl ExecutionNodeInner {
             base_fee,
             epoch,
             self.rayls_infrastructure_config.parameters.gas_limit,
+            self.forwarded_recovery_pool.clone(),
         ))
     }
 
