@@ -32,8 +32,6 @@ rayls-infrastructure-storage = { workspace = true }
 bs58 = { workspace = true }
 prometheus = { workspace = true }
 
-# req/res requires async_trait
-async-trait = { workspace = true }
 bcs = { workspace = true }
 snap = { workspace = true }
 
