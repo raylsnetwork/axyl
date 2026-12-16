@@ -35,11 +35,7 @@ use reth_revm::{
     cached::CachedReads, database::StateProviderDatabase,
     db::states::bundle_state::BundleRetention, State,
 };
-use reth_trie::{
-    changesets::compute_trie_changesets, trie_cursor::InMemoryTrieCursorFactory,
-    updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInput,
-};
-use reth_trie_db::DatabaseTrieCursorFactory;
+use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInput};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
@@ -436,30 +432,6 @@ impl RethEnv {
             BlockExecutionOutput { result: execution_result, state: db.take_bundle() };
         let trie_updates_sorted = Arc::new(trie_updates.into_sorted());
 
-        // compute trie changesets (old node values before this block) and cache
-        // them for the parallel state root overlay. This is cheap: just cursor
-        // reads of old trie node values, no state root recomputation.
-        {
-            if let Ok(db_provider) = self.blockchain_provider.database_provider_ro() {
-                // `DatabaseTrieCursorFactory` needs a key adapter (packed trie keys on storage
-                // v2, legacy keys on v1). `with_adapter!` picks it from the storage settings.
-                let changesets = reth_trie_db::with_adapter!(db_provider, |A| {
-                    let db_cursor_factory =
-                        DatabaseTrieCursorFactory::<_, A>::new(db_provider.tx_ref());
-                    let cursor_factory =
-                        InMemoryTrieCursorFactory::new(db_cursor_factory, &ancestor_sorted_nodes);
-                    compute_trie_changesets(&cursor_factory, &trie_updates_sorted)
-                });
-                if let Ok(changesets) = changesets {
-                    // `ChangesetCache::insert` is private in reth 2.0. The public way in is
-                    // `register_pending(hash)` + `resolve(number, changesets)`.
-                    self.changeset_cache
-                        .register_pending(block.hash())
-                        .resolve(block.number(), Arc::new(changesets));
-                }
-            }
-        }
-
         let trie_data = ComputedTrieData {
             hashed_state: Arc::new(hashed_state.into_sorted()),
             trie_updates: trie_updates_sorted,
@@ -514,6 +486,8 @@ impl RethEnv {
 
         let transaction_count = recovered_txs.len();
         let env = ExecutionEnv {
+            // The default env, not the one of this block. Only prewarming reads it (it runs the
+            // transactions ahead to warm the caches), in reth v2.0.0 and in v2.3.0.
             evm_env: Default::default(),
             hash: B256::ZERO,
             parent_hash,
@@ -533,9 +507,7 @@ impl RethEnv {
             ) -> Result<Recovered<TransactionSigned>, core::convert::Infallible>,
         ) = (recovered_txs, Ok);
 
-        // the overlay is empty when there are no in-memory ancestors. The changeset cache is not
-        // passed here: reth only read it for an overlay anchored at a block hash, and we never
-        // set one
+        // the overlay is empty when there are no in-memory ancestors
         let (nodes, state) = if trie_input.state.is_empty() && trie_input.nodes.is_empty() {
             (Arc::new(TrieUpdatesSorted::default()), Arc::new(HashedPostStateSorted::default()))
         } else {

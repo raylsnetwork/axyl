@@ -297,7 +297,7 @@ impl RaylsEvmFactory {
         };
         DynPrecompile::new(ERC20_PRECOMPILE_ID, move |input: PrecompileInput<'_>| {
             let reservoir = input.reservoir;
-            let output: Result<PrecompileOutput, PrecompileHalt> = run(input, reservoir);
+            let output = run(input, reservoir);
             PrecompileResult::Ok(
                 output.unwrap_or_else(|halt| PrecompileOutput::halt(halt, reservoir)),
             )

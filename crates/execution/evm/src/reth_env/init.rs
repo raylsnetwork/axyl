@@ -27,7 +27,6 @@ use reth_provider::{
 use reth_prune_types::PruneModes;
 use reth_stages::{sets::DefaultStages, PipelineBuilder, PipelineTarget, StageId};
 use reth_static_file::StaticFileProducer;
-use reth_trie_db::ChangesetCache;
 use std::{path::Path, sync::Arc};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
@@ -223,7 +222,6 @@ impl RethEnv {
             payload_processor,
             tree_config,
             ancestor_trie_cache: Arc::new(parking_lot::Mutex::new(None)),
-            changeset_cache: ChangesetCache::new(),
             #[cfg(feature = "archive-replay")]
             canonical_root_oracle: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "archive-replay")]

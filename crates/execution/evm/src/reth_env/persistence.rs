@@ -77,7 +77,6 @@ impl RethEnv {
                         "periodic persist completed"
                     );
                     self.canonical_in_memory_state().remove_persisted_blocks(persisted);
-                    self.changeset_cache.evict(persisted.number);
                     state.last_persisted_block = persisted;
                     state.pending_rx = None;
                     state.pending_started_at = None;
@@ -262,7 +261,6 @@ impl RethEnv {
         let persistence_state = self.persistence_state.clone();
         let persistence_handle = self.persistence_handle.clone();
         let canonical_in_memory_state = self.canonical_in_memory_state();
-        let changeset_cache = self.changeset_cache.clone();
 
         let result: RaylsRethResult<()> = tokio::task::spawn_blocking(move || {
             let mut state = persistence_state.lock();
@@ -272,7 +270,6 @@ impl RethEnv {
                     Ok(PersistenceResult { last_block: Some(persisted), .. }) => {
                         info!(target: "persistence", ?persisted, "in-flight persistence completed");
                         canonical_in_memory_state.remove_persisted_blocks(persisted);
-                        changeset_cache.evict(persisted.number);
                         state.last_persisted_block = persisted;
                     }
                     Ok(PersistenceResult { last_block: None, .. }) => {
@@ -308,7 +305,6 @@ impl RethEnv {
                             "flush blocks persisted"
                         );
                         canonical_in_memory_state.remove_persisted_blocks(persisted);
-                        changeset_cache.evict(persisted.number);
                         state.last_persisted_block = persisted;
                     }
                     Ok(PersistenceResult { last_block: None, .. }) => {
