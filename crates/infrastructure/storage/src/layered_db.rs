@@ -620,6 +620,9 @@ pub struct LayeredDbTxMut<'a, DB: Database> {
     mem_db: MemDbTxMut<'a>,
     _db: DB,
     tx: QueueSender<DB>,
+    /// Data-plane messages this transaction enqueued, paced for once the commit has released the
+    /// mem store write lock.
+    enqueued: u32,
 }
 
 impl<'a, DB: Database> Debug for LayeredDbTxMut<'a, DB> {
@@ -685,6 +688,7 @@ impl<'a, DB: Database> DbTxMut for LayeredDbTxMut<'a, DB> {
         self.mem_db.insert::<T>(key, value)?;
         let ins = Box::new(KeyValueInsert::<T> { key: key.clone(), value: value.clone() });
         self.tx.send(DBMessage::Insert(ins)).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))?;
+        self.enqueued += 1;
         Ok(())
     }
 
@@ -695,6 +699,7 @@ impl<'a, DB: Database> DbTxMut for LayeredDbTxMut<'a, DB> {
         self.mem_db.remove::<T>(key)?;
         let rm = Box::new(KeyRemove::<T> { key: key.clone() });
         self.tx.send(DBMessage::Remove(rm)).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))?;
+        self.enqueued += 1;
         Ok(())
     }
 
@@ -712,6 +717,7 @@ impl<'a, DB: Database> DbTxMut for LayeredDbTxMut<'a, DB> {
         }
         let rm = Box::new(KeyRemoveBatch::<T> { keys: keys.to_vec() });
         self.tx.send(DBMessage::Remove(rm)).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))?;
+        self.enqueued += 1;
         Ok(())
     }
 
@@ -723,6 +729,7 @@ impl<'a, DB: Database> DbTxMut for LayeredDbTxMut<'a, DB> {
         self.mem_db.clear_table::<T>()?;
         let clr = Box::new(ClearTable::<T> { _marker: PhantomData, keys });
         self.tx.send(DBMessage::Clear(clr)).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))?;
+        self.enqueued += 1;
         Ok(())
     }
 
@@ -738,7 +745,10 @@ impl<'a, DB: Database> DbTxMut for LayeredDbTxMut<'a, DB> {
         // `parking_lot` write guard; it performs no I/O. If that ever becomes fallible, do not
         // enqueue `CommitTxn` before the mem commit can fail.
         self.tx.send(DBMessage::CommitTxn).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))?;
-        self.mem_db.commit()
+        self.mem_db.commit()?;
+        // the mem write lock is released: pay for this transaction's messages
+        self.tx.pace(self.enqueued);
+        Ok(())
     }
 }
 
@@ -770,8 +780,12 @@ const QUEUE_LAG_WARN_INTERVAL: Duration = Duration::from_secs(10);
 /// the cache size, its cap, the writer queue depth and the open write txn count.
 const OCCUPANCY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Pause paid by each insert/remove/clear enqueue while the queue is above
+/// Pause paid for each insert/remove/clear enqueued while the queue is above
 /// [`QUEUE_HIGH_WATER_MARK`].
+///
+/// Paid only after the mem store write lock is released, so a write transaction pays for all its
+/// messages at once, after its commit (see [`QueueSender::pace`]). Each producer pays for its own
+/// messages only, so concurrent producers together enqueue faster than one per pause.
 ///
 /// Soft backpressure: a slow inner DB surfaces as gradual producer slowdown instead of a
 /// network-wide stall at the deterministic boundary `persist`. Pacing can lag the node into
@@ -808,18 +822,31 @@ impl<DB: Database> Debug for QueueSender<DB> {
 }
 
 impl<DB: Database> QueueSender<DB> {
-    /// Enqueues a writer message; data-plane messages pace once the depth is past
-    /// [`QUEUE_HIGH_WATER_MARK`] (see [`QUEUE_PACE_SLEEP`]).
+    /// Enqueues a writer message. Never sleeps: callers enqueue while holding the mem store write
+    /// lock, and pay for their data-plane messages with [`Self::pace`] once it is released.
     fn send(&self, msg: DBMessage<DB>) -> Result<(), mpsc::SendError<DBMessage<DB>>> {
-        if matches!(msg, DBMessage::Insert(_) | DBMessage::Remove(_) | DBMessage::Clear(_))
-            && self.depth() > QUEUE_HIGH_WATER_MARK
-        {
-            std::thread::sleep(QUEUE_PACE_SLEEP);
-        }
         // Bump before the send so the depth never reads low mid-flight. Relaxed: an advisory
         // gauge, not a synchronization point.
         self.depth.fetch_add(1, AtomicOrdering::Relaxed);
         self.tx.send(msg)
+    }
+
+    /// Pays [`QUEUE_PACE_SLEEP`] for each of the `messages` data-plane messages the caller just
+    /// enqueued, for as long as the queue stays past [`QUEUE_HIGH_WATER_MARK`].
+    ///
+    /// The depth is checked again before each pause: a transaction can hold thousands of messages,
+    /// and its producer must not keep sleeping once the writer has caught up.
+    ///
+    /// Call it only after releasing the mem store write lock. The writer takes that lock to settle
+    /// every op it applies, so a sleep under it slows the drain the pacing is there to help, and
+    /// blocks every reader as well.
+    fn pace(&self, messages: u32) {
+        for _ in 0..messages {
+            if self.depth() <= QUEUE_HIGH_WATER_MARK {
+                break;
+            }
+            std::thread::sleep(QUEUE_PACE_SLEEP);
+        }
     }
 
     /// Returns the writer messages enqueued but not yet applied by the background thread.
@@ -1407,7 +1434,7 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
         }
         let mem_db = self.mem_db.write_txn()?;
         self.tx.send(DBMessage::StartTxn).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))?;
-        Ok(LayeredDbTxMut { mem_db, _db: self.db.clone(), tx: self.tx.clone() })
+        Ok(LayeredDbTxMut { mem_db, _db: self.db.clone(), tx: self.tx.clone(), enqueued: 0 })
     }
 
     fn contains_key_in_memory<T: Table>(&self, key: &T::Key) -> bool {
@@ -1468,7 +1495,9 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
         self.mem_db.insert_queued::<T>(key, value, || {
             let ins = Box::new(KeyValueInsert::<T> { key: key.clone(), value: value.clone() });
             self.tx.send(DBMessage::Insert(ins)).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))
-        })
+        })?;
+        self.tx.pace(1);
+        Ok(())
     }
 
     fn remove<T: Table>(&self, key: &T::Key) -> eyre::Result<()> {
@@ -1478,7 +1507,9 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
         self.mem_db.remove_queued::<T>(key, || {
             let rm = Box::new(KeyRemove::<T> { key: key.clone() });
             self.tx.send(DBMessage::Remove(rm)).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))
-        })
+        })?;
+        self.tx.pace(1);
+        Ok(())
     }
 
     fn clear_table<T: Table>(&self) -> eyre::Result<()> {
@@ -1490,7 +1521,9 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
         self.mem_db.clear_table_queued::<T>(|keys| {
             let clr = Box::new(ClearTable::<T> { _marker: PhantomData, keys });
             self.tx.send(DBMessage::Clear(clr)).map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))
-        })
+        })?;
+        self.tx.pace(1);
+        Ok(())
     }
 
     fn is_empty<T: Table>(&self) -> bool {
@@ -2288,7 +2321,7 @@ mod test {
         let (release, _reached, gate) = writer_gate();
         db.tx.send(DBMessage::Insert(Box::new(gate))).expect("gate enqueue");
 
-        // Seed one message past the mark: every enqueue here is at or below it, hence unpaced.
+        // Seed up to one message past the mark: only the last enqueue can see it crossed.
         let value = "v".to_string();
         let seed_started = Instant::now();
         for key in 0..=(QUEUE_HIGH_WATER_MARK as u64) {
@@ -2319,6 +2352,113 @@ mod test {
             seed_elapsed < QUEUE_PACE_SLEEP * (QUEUE_HIGH_WATER_MARK as u32 / 2),
             "seeding below the high-water mark took {seed_elapsed:?}: enqueues under the high-water mark \
              must not be paced",
+        );
+    }
+
+    /// A write transaction into a backlog pays its pacing after releasing the mem store lock. The
+    /// writer needs that lock to settle each op, so a sleep under it would slow the drain.
+    #[test]
+    fn a_paced_write_txn_does_not_sleep_under_the_mem_lock() {
+        let inner = MemDatabase::new();
+        inner.open_table::<TestTable>().expect("open inner table");
+        let db = LayeredDatabase::open(inner);
+        db.open_table::<TestTable>().expect("open layered table");
+
+        // Park the writer, then seed the queue past the mark so the transaction below is paced.
+        let (release, reached, gate) = writer_gate();
+        db.tx.send(DBMessage::Insert(Box::new(gate))).expect("gate enqueue");
+        reached.recv().expect("writer parked");
+        let value = "v".to_string();
+        for key in 0..=(QUEUE_HIGH_WATER_MARK as u64) {
+            db.insert::<TestTable>(&key, &value).expect("seed insert");
+        }
+
+        const ROWS: u32 = 1000;
+        let depth_before = db.tx.depth();
+        let producer = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let started = Instant::now();
+                db.with_write_txn(|txn| {
+                    for key in 0..ROWS as u64 {
+                        txn.insert::<TestTable>(&(u64::MAX - key), &"v".to_string())?;
+                    }
+                    Ok(())
+                })
+                .expect("paced transaction");
+                started.elapsed()
+            }
+        });
+
+        // Once the transaction has started, time how long another user of the mem store waits.
+        while db.tx.depth() == depth_before {
+            std::thread::yield_now();
+        }
+        let wait_started = Instant::now();
+        let visible = db.mem_db.contains_key::<TestTable>(&u64::MAX).expect("mem read");
+        let waited = wait_started.elapsed();
+        let producer_elapsed = producer.join().expect("producer thread");
+
+        // Unblock the writer before asserting so a failure cannot hang the drop-side join.
+        drop(release);
+
+        assert!(visible, "the read must have waited for the transaction's lock");
+        assert!(
+            producer_elapsed >= QUEUE_PACE_SLEEP * ROWS,
+            "the transaction finished in {producer_elapsed:?}: it must pay for all {ROWS} messages",
+        );
+        assert!(
+            waited < QUEUE_PACE_SLEEP * ROWS / 2,
+            "a mem store read waited {waited:?}: the transaction slept while holding the lock",
+        );
+    }
+
+    /// A producer paying for a large transaction stops as soon as the writer has caught up.
+    #[test]
+    fn pacing_stops_once_the_writer_catches_up() {
+        let inner = MemDatabase::new();
+        inner.open_table::<TestTable>().expect("open inner table");
+        let db = LayeredDatabase::open(inner);
+        db.open_table::<TestTable>().expect("open layered table");
+
+        // Park the writer, then seed the queue past the mark so the transaction below is paced.
+        let (release, reached, gate) = writer_gate();
+        db.tx.send(DBMessage::Insert(Box::new(gate))).expect("gate enqueue");
+        reached.recv().expect("writer parked");
+        let value = "v".to_string();
+        for key in 0..=(QUEUE_HIGH_WATER_MARK as u64) {
+            db.insert::<TestTable>(&key, &value).expect("seed insert");
+        }
+
+        // Enough rows that paying for all of them takes far longer than the writer needs.
+        const ROWS: u32 = 20_000;
+        let depth_enqueued = db.tx.depth() + ROWS as usize + 2; // plus StartTxn and CommitTxn
+        let producer = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                db.with_write_txn(|txn| {
+                    for key in 0..ROWS as u64 {
+                        txn.insert::<TestTable>(&(u64::MAX - key), &"v".to_string())?;
+                    }
+                    Ok(())
+                })
+                .expect("paced transaction");
+            }
+        });
+
+        // Let the writer go only once the whole transaction is queued, so the pacing has begun
+        // far above the mark.
+        while db.tx.depth() < depth_enqueued {
+            std::thread::yield_now();
+        }
+        let released = Instant::now();
+        drop(release);
+        producer.join().expect("producer thread");
+        let paced = released.elapsed();
+
+        assert!(
+            paced < QUEUE_PACE_SLEEP * ROWS / 2,
+            "the producer slept {paced:?}: it must stop once the queue is below the mark",
         );
     }
 
