@@ -395,7 +395,7 @@ impl BestTxns {
     pub fn exceeds_gas_limit(&mut self, pool_tx: &Arc<PoolTxn>, gas_limit: u64) {
         self.inner.mark_invalid(
             pool_tx,
-            &InvalidPoolTransactionError::ExceedsGasLimit(pool_tx.gas_limit(), gas_limit),
+            InvalidPoolTransactionError::ExceedsGasLimit(pool_tx.gas_limit(), gas_limit),
         );
     }
 
@@ -403,7 +403,7 @@ impl BestTxns {
     pub fn max_batch_size(&mut self, pool_tx: &Arc<PoolTxn>, tx_size: usize, max_size: usize) {
         self.inner.mark_invalid(
             pool_tx,
-            &InvalidPoolTransactionError::OversizedData { size: tx_size, limit: max_size },
+            InvalidPoolTransactionError::OversizedData { size: tx_size, limit: max_size },
         );
     }
 
@@ -411,7 +411,7 @@ impl BestTxns {
     pub fn ignore_eip4844(&mut self, pool_tx: &Arc<PoolTxn>) {
         self.inner.mark_invalid(
             pool_tx,
-            &InvalidPoolTransactionError::Eip4844(Eip4844PoolTransactionError::NoEip4844Blobs),
+            InvalidPoolTransactionError::Eip4844(Eip4844PoolTransactionError::NoEip4844Blobs),
         );
     }
 }

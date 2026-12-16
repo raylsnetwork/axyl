@@ -132,6 +132,10 @@ where
         &self.block
     }
 
+    fn cfg_env(&self) -> &reth_revm::context::CfgEnv<Self::Spec> {
+        &self.cfg
+    }
+
     fn chain_id(&self) -> u64 {
         self.cfg.chain_id
     }

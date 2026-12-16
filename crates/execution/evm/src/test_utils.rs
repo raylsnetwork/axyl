@@ -211,6 +211,8 @@ impl RethEnv {
             extra_data: Default::default(),
             parent_beacon_block_root: Some(B256::ZERO),
             requests_hash: None,
+            block_access_list_hash: None,
+            slot_number: None,
         };
 
         // decode transactions

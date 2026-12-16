@@ -17,7 +17,7 @@ use alloy::{
     sol_types::SolCall as _,
 };
 use alloy_evm::{
-    block::{StateChangeSource, StateDB},
+    block::{GasOutput, StateDB},
     eth::EthTxResult,
     tx::RecoveredTx as _,
     Evm,
@@ -153,7 +153,9 @@ impl RaylsBlockExecutionCtx {
 }
 
 /// Block executor for Ethereum.
-pub(crate) struct RaylsBlockExecutor<Evm, Spec, R: ReceiptBuilder> {
+///
+/// Public because it is named in the associated type `BlockExecutorFactory::Executor`.
+pub struct RaylsBlockExecutor<Evm, Spec, R: ReceiptBuilder> {
     /// Reference to the specification object.
     spec: Spec,
     /// Context for block execution.
@@ -215,6 +217,14 @@ where
         }
     }
 
+    /// Sets the hook that gets the state changes of every transaction and system call.
+    ///
+    /// alloy-evm 0.36 removed `set_state_hook` from the `BlockExecutor` trait and moved the
+    /// hook into revm's `State`. This executor keeps its own hook and calls it itself.
+    pub(crate) fn set_state_hook(&mut self, hook: Option<Box<dyn OnStateHook>>) {
+        self.state_hook = hook;
+    }
+
     /// Increase the beneficiary account balance and withdraw from governance safe.
     ///
     /// This must be called once per epoch, before the conclude epoch call.
@@ -261,7 +271,7 @@ where
 
         // notify state hook of state changes
         if let Some(hook) = &mut self.state_hook {
-            hook.on_state(StateChangeSource::Transaction(self.receipts.len()), &res.state);
+            hook.on_state(&res.state);
         }
 
         // commit the changes
@@ -305,7 +315,7 @@ where
 
         // notify state hook of state changes
         if let Some(hook) = &mut self.state_hook {
-            hook.on_state(StateChangeSource::Transaction(self.receipts.len()), &res.state);
+            hook.on_state(&res.state);
         }
 
         // commit the changes
@@ -348,7 +358,7 @@ where
 
         // notify state hook of state changes
         if let Some(hook) = &mut self.state_hook {
-            hook.on_state(StateChangeSource::Transaction(self.receipts.len()), &res.state);
+            hook.on_state(&res.state);
         }
 
         // commit the changes
@@ -657,7 +667,7 @@ where
 
         // notify state hook of state changes
         if let Some(hook) = &mut self.state_hook {
-            hook.on_state(StateChangeSource::Transaction(self.receipts.len()), &res.state);
+            hook.on_state(&res.state);
         }
 
         self.evm.db_mut().commit(res.state);
@@ -703,10 +713,7 @@ where
 
         // notify state hook of state changes
         if let Some(hook) = &mut self.state_hook {
-            hook.on_state(
-                StateChangeSource::Transaction(self.receipts.len()),
-                &result_and_state.state,
-            );
+            hook.on_state(&result_and_state.state);
         }
 
         self.evm.db_mut().commit(result_and_state.state);
@@ -834,7 +841,6 @@ where
                 &self.spec,
                 self.evm.db_mut(),
                 &mut self.state_hook,
-                self.receipts.len(),
                 parent_number,
                 block_number,
             )?;
@@ -879,15 +885,15 @@ where
         })
     }
 
-    fn commit_transaction(&mut self, output: Self::Result) -> Result<u64, BlockExecutionError> {
+    fn commit_transaction(&mut self, output: Self::Result) -> GasOutput {
         let EthTxResult { result: ResultAndState { result, state }, tx_type, .. } = output;
 
         // notify state hook of per-transaction state changes
         if let Some(hook) = &mut self.state_hook {
-            hook.on_state(StateChangeSource::Transaction(self.receipts.len()), &state);
+            hook.on_state(&state);
         }
 
-        let gas_used = result.gas_used();
+        let gas_used = result.tx_gas_used();
 
         // append gas used
         self.gas_used += gas_used;
@@ -904,7 +910,8 @@ where
         // Commit the state changes.
         self.evm.db_mut().commit(state);
 
-        Ok(gas_used)
+        // state gas (EIP-8037) stays 0
+        GasOutput::new(gas_used)
     }
 
     fn finish(
@@ -959,10 +966,6 @@ where
                 blob_gas_used: 0,
             },
         ))
-    }
-
-    fn set_state_hook(&mut self, hook: Option<Box<dyn OnStateHook>>) {
-        self.state_hook = hook;
     }
 
     fn evm_mut(&mut self) -> &mut Self::Evm {
@@ -1068,6 +1071,10 @@ where
             blob_gas_used,
             excess_blob_gas,
             requests_hash: ctx.requests_hash,
+            // Amsterdam fields (EIP-7928, EIP-7843). `None` leaves them out of the header
+            // encoding, so the block hash does not change.
+            block_access_list_hash: None,
+            slot_number: None,
         };
 
         Ok(Block {

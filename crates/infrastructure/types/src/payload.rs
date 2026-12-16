@@ -103,7 +103,11 @@ impl RLPayload {
 }
 
 impl BuildPendingEnv<ExecHeader> for RLPayload {
-    fn build_pending_env(parent: &SealedHeader<ExecHeader>) -> Self {
+    // `block_overrides` is not used: the pending env does not depend on RPC overrides
+    fn build_pending_env(
+        parent: &SealedHeader<ExecHeader>,
+        _block_overrides: Option<&alloy::rpc::types::BlockOverrides>,
+    ) -> Self {
         Self {
             parent_header: parent.clone(),
             beneficiary: parent.beneficiary(),

@@ -11,8 +11,8 @@ use reth_chainspec::ChainSpec as RethChainSpec;
 use reth_discv4::DEFAULT_DISCOVERY_PORT;
 use reth_eth_wire::DisconnectReason;
 use reth_network_api::{
-    EthProtocolInfo, NetworkError, NetworkInfo, NetworkStatus, PeerInfo, PeerKind, Peers,
-    PeersInfo, Reputation, ReputationChangeKind,
+    CellCustody, EthProtocolInfo, NetworkError, NetworkInfo, NetworkStatus, PeerInfo, PeerKind,
+    Peers, PeersInfo, Reputation, ReputationChangeKind,
 };
 use reth_network_peers::{Enr, NodeRecord, PeerId as RethPeerId};
 use std::{
@@ -69,6 +69,9 @@ pub struct WorkerNetwork {
     peer_count: Arc<AtomicUsize>,
     /// App version.
     version: &'static str,
+    /// Blob cell custody (EIP-8070), required by `NetworkInfo`. Rayls has no blobs, so this is
+    /// the default value and nothing sets it.
+    cell_custody: CellCustody,
 }
 
 impl WorkerNetwork {
@@ -80,7 +83,12 @@ impl WorkerNetwork {
     ) -> Self {
         let peer_count = Arc::new(AtomicUsize::new(0));
         Self::spawn_peer_count_task(&peer_count, worker_network);
-        Self { chain_spec: chain_spec.reth_chain_spec(), peer_count, version }
+        Self {
+            chain_spec: chain_spec.reth_chain_spec(),
+            peer_count,
+            version,
+            cell_custody: CellCustody::default(),
+        }
     }
 
     /// Spawn a new task to keep up with peer counts.
@@ -135,6 +143,10 @@ impl NetworkInfo for WorkerNetwork {
         self.chain_spec.chain().id()
     }
 
+    fn cell_custody(&self) -> &CellCustody {
+        &self.cell_custody
+    }
+
     fn is_syncing(&self) -> bool {
         false
     }
@@ -169,7 +181,7 @@ impl Peers for WorkerNetwork {
     fn add_peer_kind(
         &self,
         _peer: RethPeerId,
-        _kind: PeerKind,
+        _kind: Option<PeerKind>,
         _tcp_addr: SocketAddr,
         _udp_addr: Option<SocketAddr>,
     ) {

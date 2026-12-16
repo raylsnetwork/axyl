@@ -17,8 +17,7 @@ use rayls_infrastructure_types::{
     payload::RLPayload, BlockNumHash, Bytes, RecoveredBlock, TransactionSigned, B256, U256,
 };
 use reth_chain_state::{
-    ComputedTrieData, DeferredTrieData, ExecutedBlock, LazyOverlay, MemoryOverlayStateProvider,
-    NewCanonicalChain,
+    ComputedTrieData, ExecutedBlock, MemoryOverlayStateProvider, NewCanonicalChain,
 };
 use reth_engine_tree::tree::{ExecutionEnv, StateProviderBuilder};
 use reth_errors::{BlockExecutionError, BlockValidationError};
@@ -29,8 +28,8 @@ use reth_evm::{
 };
 use reth_primitives_traits::Recovered;
 use reth_provider::{
-    providers::OverlayStateProviderFactory, AccountReader as _, DatabaseProviderFactory,
-    LatestStateProvider, StateProviderBox, StorageSettingsCache as _,
+    providers::OverlayStateProvider, AccountReader as _, DatabaseProviderFactory,
+    LatestStateProvider, ProviderResult, StateProviderBox, StorageSettingsCache,
 };
 use reth_revm::{
     cached::CachedReads, database::StateProviderDatabase,
@@ -43,6 +42,42 @@ use reth_trie::{
 use reth_trie_db::DatabaseTrieCursorFactory;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+
+/// Gives the sparse trie task a database view with our in-memory ancestors on top.
+///
+/// reth 2.0 did this with `OverlayStateProviderFactory::with_lazy_overlay`. With no block hash
+/// set, that factory opened a read-only provider and wrapped it in an `OverlayStateProvider`
+/// with the overlay it was given. reth 2.3 removed `LazyOverlay`, and its factory now builds
+/// the overlay itself from blocks it tracks, anchored at the database tip. We build our own
+/// overlay from our own in-memory blocks, so this type does the old wrapping directly.
+#[derive(Clone, Debug)]
+struct AncestorOverlayFactory<F> {
+    /// The underlying database provider factory.
+    factory: F,
+    /// Trie nodes of the in-memory ancestors.
+    nodes: Arc<TrieUpdatesSorted>,
+    /// Hashed state of the in-memory ancestors.
+    state: Arc<HashedPostStateSorted>,
+}
+
+impl<F> reth_provider::DatabaseProviderROFactory for AncestorOverlayFactory<F>
+where
+    F: DatabaseProviderFactory,
+    F::Provider: StorageSettingsCache,
+{
+    type Provider = OverlayStateProvider<F::Provider>;
+
+    fn database_provider_ro(&self) -> ProviderResult<Self::Provider> {
+        let provider = self.factory.database_provider_ro()?;
+        let is_v2 = provider.cached_storage_settings().is_v2();
+        Ok(OverlayStateProvider::new(
+            provider,
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.state),
+            is_v2,
+        ))
+    }
+}
 
 impl RethEnv {
     /// Returns whether every transaction in `transactions` is still pending against the latest
@@ -231,7 +266,6 @@ impl RethEnv {
             self.evm_config.chain_spec().as_ref(),
             &mut db,
             &mut state_hook,
-            0,
             parent_header.number,
             block_number,
         )
@@ -310,7 +344,7 @@ impl RethEnv {
             let miner_fee = recovered
                 .effective_tip_per_gas(basefee)
                 .expect("fee is always valid; execution succeeded");
-            total_fees += U256::from(miner_fee) * U256::from(gas_used);
+            total_fees += U256::from(miner_fee) * U256::from(gas_used.tx_gas_used());
         }
 
         // Phase 2: finish the executor: runs post-execution system calls
@@ -381,6 +415,8 @@ impl RethEnv {
             &db.bundle_state,
             &*state_provider,
             state_root,
+            // no block access list (EIP-7928)
+            None,
         ))?;
         let block = RecoveredBlock::new_unhashed(block, senders);
         let finish_elapsed = finish_start.elapsed();
@@ -424,10 +460,10 @@ impl RethEnv {
             }
         }
 
-        let trie_data = ComputedTrieData::without_trie_input(
-            Arc::new(hashed_state.into_sorted()),
-            trie_updates_sorted,
-        );
+        let trie_data = ComputedTrieData {
+            hashed_state: Arc::new(hashed_state.into_sorted()),
+            trie_updates: trie_updates_sorted,
+        };
         let res: ExecutedBlock<RaylsPrimitives> =
             ExecutedBlock::new(Arc::new(block), Arc::new(execution_output), trie_data);
 
@@ -487,6 +523,7 @@ impl RethEnv {
             // reth upgrade.
             gas_used: 0,
             withdrawals: None,
+            decoded_bal: None,
         };
 
         let txs: (
@@ -496,20 +533,21 @@ impl RethEnv {
             ) -> Result<Recovered<TransactionSigned>, core::convert::Infallible>,
         ) = (recovered_txs, Ok);
 
-        let overlay_factory = OverlayStateProviderFactory::new(
-            self.blockchain_provider.clone(),
-            self.changeset_cache.clone(),
-        )
-        .with_lazy_overlay(if trie_input.state.is_empty() && trie_input.nodes.is_empty() {
-            None
+        // the overlay is empty when there are no in-memory ancestors. The changeset cache is not
+        // passed here: reth only read it for an overlay anchored at a block hash, and we never
+        // set one
+        let (nodes, state) = if trie_input.state.is_empty() && trie_input.nodes.is_empty() {
+            (Arc::new(TrieUpdatesSorted::default()), Arc::new(HashedPostStateSorted::default()))
         } else {
-            let computed = ComputedTrieData::without_trie_input(sorted_state, sorted_nodes);
-            Some(LazyOverlay::new(parent_hash, vec![DeferredTrieData::ready(computed)]))
-        });
+            (sorted_nodes, sorted_state)
+        };
+        let overlay_factory =
+            AncestorOverlayFactory { factory: self.blockchain_provider.clone(), nodes, state };
 
         let mut processor = self.payload_processor.lock();
+        // `false`: no parallel execution from a block access list, so the state hook is installed
         let mut handle =
-            processor.spawn(env, txs, provider_builder, overlay_factory, &self.tree_config, None);
+            processor.spawn(env, txs, provider_builder, overlay_factory, &self.tree_config, false);
         drop(processor); // release the mutex before computation
 
         // extract state_hook before capturing handle in the closure

@@ -25,7 +25,7 @@ use alloy::primitives::address;
 use rayls_infrastructure_types::{Address, U256};
 use reth_revm::{
     primitives::AddressMap,
-    state::{Account as RevmAccount, EvmStorageSlot},
+    state::{Account as RevmAccount, EvmStorageSlot, TransactionId},
 };
 
 use super::account_with_code;
@@ -176,7 +176,9 @@ fn addr_to_u256(addr: Address) -> U256 {
 }
 
 fn set_slot(account: &mut RevmAccount, slot: U256, value: U256) {
-    account.storage.insert(slot, EvmStorageSlot::new_changed(U256::ZERO, value, 0));
+    account
+        .storage
+        .insert(slot, EvmStorageSlot::new_changed(U256::ZERO, value, TransactionId::ZERO));
 }
 
 // ── Migration ───────────────────────────────────────────────────────

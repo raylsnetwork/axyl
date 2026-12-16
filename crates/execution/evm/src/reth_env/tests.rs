@@ -1752,12 +1752,13 @@ async fn genesis_only_state_is_readable_at_historical_blocks() -> eyre::Result<(
 
 /// The genesis history index is right after genesis and stays right over a restart.
 ///
-/// reth clears both history tables on every start while no block is persisted yet (history
-/// checkpoint 0). On reth 1.11 it did not write the genesis entries back, which lost them
-/// (the reason for `fix_genesis_account_history`). reth 2.0 writes them back. This test deletes
-/// the entries and checks that the start-up check brings them back. It also pins the key: the
-/// storage entry is under the PLAIN slot, and there is no entry under the hashed slot, which
-/// is what the removed `fix_genesis_history` used to add.
+/// reth 1.11 cleared both history tables on every start while no block was persisted yet, and
+/// did not write the genesis entries back (the reason for `fix_genesis_account_history`).
+/// reth 2.0 cleared them and wrote them back. reth 2.3 does not touch them while the static
+/// files are at the history checkpoint, so the entries from genesis init stay. This test runs
+/// the start-up check and looks at the entries after it. It also pins the key: the storage
+/// entry is under the PLAIN slot, and there is no entry under the hashed slot, which is what
+/// the removed `fix_genesis_history` used to add.
 #[tokio::test]
 async fn genesis_history_index_survives_restart_before_first_block() -> eyre::Result<()> {
     use alloy::primitives::keccak256;
@@ -1793,31 +1794,7 @@ async fn genesis_history_index_survives_restart_before_first_block() -> eyre::Re
 
     assert_genesis_index("after genesis init")?;
 
-    // Lose the genesis entries, as a reth 1.11 restart did. Without this step the test would
-    // pass the same way if reth never touched the tables.
-    {
-        use reth_db::{
-            models::{storage_sharded_key::StorageShardedKey, ShardedKey},
-            tables,
-        };
-        let rocksdb = provider_factory.rocksdb_provider();
-        let mut batch = rocksdb.batch();
-        batch.delete::<tables::AccountsHistory>(ShardedKey::last(GENESIS_HISTORY_ADDR))?;
-        batch.delete::<tables::StoragesHistory>(StorageShardedKey::last(
-            GENESIS_HISTORY_ADDR,
-            GENESIS_HISTORY_SLOT,
-        ))?;
-        batch.commit()?;
-        assert!(
-            rocksdb.account_history_shards(GENESIS_HISTORY_ADDR)?.is_empty()
-                && rocksdb
-                    .storage_history_shards(GENESIS_HISTORY_ADDR, GENESIS_HISTORY_SLOT)?
-                    .is_empty(),
-            "the genesis entries are gone before the start-up check"
-        );
-    }
-
-    // what every node start runs; with the checkpoint at 0 it clears and re-seeds the tables
+    // what every node start runs
     for restart in 1..=2 {
         provider_factory.check_consistency()?;
         assert_genesis_index(&format!("after restart {restart}"))?;
