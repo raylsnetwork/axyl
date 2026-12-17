@@ -523,13 +523,14 @@ fn evm_config_factory_rejects_delegate_frame() {
     );
 }
 
-/// A failed direct call into `0x0400` on the raw factory paths (`eth_call`, tracing) must fail
-/// only its own call frame. These paths run the DynPrecompile, which returns a failure as a halt
-/// output: since revm 40 an `Err` from a precompile aborts the whole transaction, and `transact`
-/// would return an error here. A halt uses all gas of the frame and returns no data. An ERC-20
-/// error reverts with error data and a small charge.
+/// A failed direct call into `0x0400` must fail only its own call frame, on every path. With
+/// `PrecompileGasFix` active (as in these specs) block execution runs the DynPrecompile too, so
+/// this covers the consensus path. The DynPrecompile returns a failure as a halt output: since
+/// revm 40 an `Err` from a precompile aborts the whole transaction, and `transact` would return
+/// an error here. A halt uses all gas of the frame and returns no data. An ERC-20 error reverts
+/// with error data and a small charge.
 #[test]
-fn failed_direct_calls_halt_or_revert_on_raw_eth_call_and_tracing_paths() {
+fn failed_direct_calls_halt_or_revert_on_every_path() {
     enum Expect {
         Halt,
         Revert,
@@ -554,7 +555,7 @@ fn failed_direct_calls_halt_or_revert_on_raw_eth_call_and_tracing_paths() {
         ),
     ];
 
-    for path in [Path::EthCall, Path::Tracing] {
+    for path in [Path::BlockExec, Path::EthCall, Path::Tracing] {
         for (name, calldata, expect) in &cases {
             let mut state = seeded_state(true);
             let ResultAndState { result, .. } = transact_at(
@@ -582,6 +583,76 @@ fn failed_direct_calls_halt_or_revert_on_raw_eth_call_and_tracing_paths() {
                     assert!(result.is_success(), "{name}: {result:?}");
                     assert!(gas < 100_000, "{name}: got {gas}");
                 }
+            }
+        }
+    }
+}
+
+/// `CALLDATACOPY`; `CALL(gas, 0x0400, 0, 0, cds, 0, 0)` with a fixed gas amount; return the
+/// success flag of the call as one word.
+fn limited_gas_caller_runtime(gas: u16) -> Vec<u8> {
+    let hex = format!("366000600037600060003660006000610400 61{gas:04x}f1 60005260206000f3")
+        .replace(' ', "");
+    alloy::hex::decode(hex).expect("valid hex")
+}
+
+/// The ERC-20 precompile writes the transfer (balances, log) through `input.internals` first and
+/// checks the gas of the frame after. A frame with too little gas then halts with `OutOfGas`
+/// although the write already happened, so the halt must roll the write back. revm did this for
+/// the `Err` of revm 36 and must do it for the halt output since revm 40. The control call with
+/// enough gas shows that the same call does move the balance.
+#[test]
+fn out_of_gas_after_the_transfer_write_rolls_it_back() {
+    use crate::native_erc20::precompile::GAS_TRANSFER;
+
+    let amount = U256::from(7);
+    let funds = U256::from(1_000);
+    for path in [Path::BlockExec, Path::EthCall, Path::Tracing] {
+        for (gas, expect_moved) in [(GAS_TRANSFER - 1, false), (GAS_TRANSFER + 5_000, true)] {
+            let mut state = seeded_state(false);
+            let code = RevmBytecode::new_raw(alloy::primitives::Bytes::from(
+                limited_gas_caller_runtime(gas as u16),
+            ));
+            let code_hash = code.hash_slow();
+            state.insert_account(
+                FORWARDER,
+                AccountInfo {
+                    balance: funds,
+                    nonce: 1,
+                    code_hash,
+                    account_id: None,
+                    code: Some(code),
+                },
+            );
+            let calldata = erc20::transferCall { to: RECIPIENT, amount }.abi_encode();
+            let ResultAndState { result, state: diff } = transact_at(
+                &mut state,
+                spec_with_direct_call_at(ACTIVATION_BLOCK),
+                path,
+                ACTIVE_BLOCK,
+                FORWARDER,
+                calldata,
+            );
+
+            assert!(result.is_success(), "gas {gas}: the outer call must succeed: {result:?}");
+            let call_ok = result.output().is_some_and(|out| out.last() == Some(&1));
+            assert_eq!(call_ok, expect_moved, "gas {gas}: success flag of the inner call");
+            if expect_moved {
+                assert_eq!(balance_in_diff(&diff, RECIPIENT), amount, "gas {gas}: transfer");
+            } else {
+                assert_eq!(
+                    balance_in_diff(&diff, RECIPIENT),
+                    U256::ZERO,
+                    "gas {gas}: the halted frame must not move the balance"
+                );
+                assert!(
+                    diff.get(&FORWARDER).is_none_or(|acc| acc.info.balance == funds),
+                    "gas {gas}: the sender balance must stay"
+                );
+                assert!(
+                    result.logs().is_empty(),
+                    "gas {gas}: the halted frame must not leave a Transfer log"
+                );
             }
         }
     }

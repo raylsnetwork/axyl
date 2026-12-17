@@ -46,6 +46,14 @@ use tracing::{debug, info, warn};
 /// with the overlay it was given. reth 2.3 removed `LazyOverlay`, and its factory now builds
 /// the overlay itself from blocks it tracks, anchored at the database tip. We build our own
 /// overlay from our own in-memory blocks, so this type does the old wrapping directly.
+///
+/// Each call opens a new read-only transaction, and the sparse trie workers call it many times
+/// for one block. A background persist can commit in between, so two workers may see different
+/// database tips. The result is still right because the database tip never goes past the parent
+/// of the block being built: the overlay holds every change from the oldest in-memory ancestor
+/// up to the parent, newest value last, so it covers whatever the database does not have yet.
+/// Do not use this type for a parent that is not the tip of the in-memory chain, or with a
+/// persistence that can save past the parent: the state root would be wrong without any error.
 #[derive(Clone, Debug)]
 struct AncestorOverlayFactory<F> {
     /// The underlying database provider factory.

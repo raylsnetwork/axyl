@@ -48,6 +48,12 @@ updates:
       alloy:
         patterns:
           - "alloy*"
+    ignore:
+      # reth v2.3.0 does not build with alloy 2.1 or later, and only Cargo.lock holds the
+      # alloy sub-crates on 2.0.x (see the alloy pin in Cargo.toml). Remove with the next
+      # reth bump.
+      - dependency-name: "alloy*"
+        versions: [">=2.1.0"]
       # Group all tracing crates so the version skew doesn't fight us
       # in PRs.
       tracing:

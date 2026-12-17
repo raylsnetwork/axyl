@@ -90,7 +90,9 @@ impl RaylsEvmFactory {
     /// Create a DynPrecompile for the Native ERC-20 wrapper, bound to this factory's chain
     /// spec.
     ///
-    /// This is used for eth_call simulations where the inspector path is not available.
+    /// Used on every path that has no `NativeErc20Inspector` (eth_call, tracing), and on the
+    /// block execution path once `PrecompileGasFix` is active: from then on the inspector hands
+    /// calls to `0x0400` over to this precompile. So its results are consensus-relevant.
     fn erc20_dyn_precompile(&self) -> DynPrecompile {
         let chain_spec = self.chain_spec.clone();
         // A failed call must halt the call frame: all gas of the frame is used and there is no
