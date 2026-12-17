@@ -544,7 +544,7 @@ where
         let network_handle = self.network_handle.clone();
         let task_name = format!("process-report-batch-{}", sealed_batch.digest());
         self.network_handle.get_task_spawner().spawn_task(task_name, async move {
-            // Hold the permits to the end: a cancel cannot stop recovery on blocking threads.
+            // Hold the permits to the end: this task always finishes and replies.
             let _permits = permits;
             let response = match request_handler.process_report_batch(&peer, sealed_batch).await {
                 Ok(()) => WorkerResponse::ReportBatch,

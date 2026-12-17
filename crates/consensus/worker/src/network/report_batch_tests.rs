@@ -3,8 +3,8 @@
 //! Real worker swarms: the target runs the production [`WorkerNetwork`] handler with every fixture
 //! authority in its committee, and members report through the production
 //! [`WorkerNetworkHandle::report_batch`]. The validator under the handler records each validation
-//! and holds it on a blocking thread that keeps running when the request is dropped, as CPU work
-//! moved off the async runtime does.
+//! and holds it on a blocking thread that keeps running when the request is dropped, as the real
+//! report task does.
 
 use super::*;
 use rayls_consensus_network::{ConsensusNetwork, NetworkMetrics};
@@ -315,9 +315,10 @@ async fn one_members_concurrent_report_validations_are_bounded() {
 }
 
 /// A report's slot must last until its validation ends, not until the request ends (libp2p's 10 s
-/// request timeout, or a closed connection): blocking work cannot be stopped, so if a timed-out
-/// request freed its slot the member's resent reports would start new validations on top of the
-/// abandoned ones. The count of validations running must not climb once requests start timing out.
+/// request timeout, or a closed connection): the task finishes its validation and replies anyway,
+/// so if a timed-out request freed its slot the member's resent reports would start new validations
+/// on top of the abandoned ones. The count of validations running must not climb once requests
+/// start timing out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timed_out_reports_keep_their_slot_until_validation_ends() {
     let setup = setup(1).await;

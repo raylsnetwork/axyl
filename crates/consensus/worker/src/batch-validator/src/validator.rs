@@ -141,7 +141,10 @@ impl BatchValidation for BatchValidator {
             Self::decode_transactions(&txs, digest, &caller_tx)
         })
         .await
-        .map_err(|e| BatchValidationError::Internal(format!("join error: {e}")))??;
+        .map_err(|e| {
+            warn!(target: "worker::validator", ?e, "batch recovery task did not complete");
+            BatchValidationError::Internal(format!("join error: {e}"))
+        })??;
 
         self.validate_no_blob_txs(&decoded_txs)?;
 
@@ -1223,6 +1226,7 @@ mod tests {
 
     /// Once the caller is gone, recovery stops: undecodable entries end in `Internal`, not in the
     /// `RecoverTransaction` a recovery attempt would give.
+    #[serial]
     #[test]
     fn test_decode_transactions_stops_once_caller_is_gone() {
         let bad: Bytes = b"this is a bad tx".to_vec().into();
