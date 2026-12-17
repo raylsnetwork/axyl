@@ -30,6 +30,10 @@ const CERTIFIED_HEAD_PROBE_DEADLINE: Duration = Duration::from_secs(3);
 /// Headers the walk prefetches per round, and so its most requests in flight at once.
 const WALK_PREFETCH: u64 = 32;
 
+/// Headers the walk stores between two progress logs. Nothing executes until the walk is done, so
+/// on a long gap these lines are the only sign that the node is making progress.
+const PROGRESS_LOG_HEADERS: u64 = 500;
+
 /// Cache a consensus header in persistent storage.
 pub fn store_consensus_header_in_cache<DB: ReDatabase>(db: &DB, header: &ConsensusHeader) {
     store_consensus_headers_in_cache(db, std::slice::from_ref(header));
@@ -570,6 +574,7 @@ impl<DB: ReDatabase> WalkSession<DB> {
         held.retain(|number, _| *number < above);
         let mut floor = None;
         let mut stored = 0u64;
+        let mut next_log = PROGRESS_LOG_HEADERS;
         loop {
             if self.shutdown.noticed() || self.is_local(expected) || self.diverts(divert) {
                 break;
@@ -671,6 +676,15 @@ impl<DB: ReDatabase> WalkSession<DB> {
             let full_round = checked.len() as u64 == above - low;
             store_consensus_headers_in_cache(db, &checked);
             stored += checked.len() as u64;
+            if stored >= next_log {
+                next_log = stored + PROGRESS_LOG_HEADERS;
+                info!(
+                    target: "state-sync",
+                    stored,
+                    remaining = low.saturating_sub(floor),
+                    "backwards walk: downloading headers"
+                );
+            }
             if !full_round {
                 break;
             }
