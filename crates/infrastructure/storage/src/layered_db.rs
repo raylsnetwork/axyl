@@ -22,7 +22,6 @@ use crate::{
 };
 
 use crate::mem_db::{EvictionHeap, EvictionStats, MemDatabase, MemDbTx, MemDbTxMut};
-use parking_lot::Mutex;
 use prometheus::{default_registry, register_int_gauge_with_registry, IntGauge, Registry};
 use rayls_infrastructure_types::{
     decode_key, encode, encode_key, DBIter, DBRawIter, Database, DbTx, DbTxMut, Table,
@@ -813,18 +812,11 @@ struct QueueSender<DB: Database> {
     /// The first fatal writer failure, if any. Once set the DB is poisoned: the writer applies
     /// nothing further and every write attempt fails fast with this error.
     fatal: Arc<OnceLock<String>>,
-    /// When a slow drain was last logged at `warn` (see [`PERSIST_SLOW_WARN_INTERVAL`]).
-    last_slow_persist_warn: Arc<Mutex<Option<Instant>>>,
 }
 
 impl<DB: Database> Clone for QueueSender<DB> {
     fn clone(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-            depth: Arc::clone(&self.depth),
-            fatal: Arc::clone(&self.fatal),
-            last_slow_persist_warn: Arc::clone(&self.last_slow_persist_warn),
-        }
+        Self { tx: self.tx.clone(), depth: Arc::clone(&self.depth), fatal: Arc::clone(&self.fatal) }
     }
 }
 
@@ -842,6 +834,16 @@ impl<DB: Database> QueueSender<DB> {
         // gauge, not a synchronization point.
         self.depth.fetch_add(1, AtomicOrdering::Relaxed);
         self.tx.send(msg)
+    }
+
+    /// Enqueues a [`PersistRequest`] and returns the receiver of its reply.
+    fn send_persist_request(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<(), String>>, mpsc::SendError<DBMessage<DB>>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request = PersistRequest { reply_tx, enqueued_at: Instant::now(), depth: self.depth() };
+        self.send(DBMessage::CaughtUp(request))?;
+        Ok(reply_rx)
     }
 
     /// Pays [`QUEUE_PACE_SLEEP`] for each of the `messages` data-plane messages the caller just
@@ -872,37 +874,6 @@ impl<DB: Database> QueueSender<DB> {
     fn fatal(&self) -> Option<&String> {
         self.fatal.get()
     }
-
-    /// Logs a `persist`/`sync_persist` drain: `warn` past [`PERSIST_SLOW_WARN`] (a backlog that
-    /// stalled the barrier), at most once per [`PERSIST_SLOW_WARN_INTERVAL`], `debug` otherwise.
-    /// `depth` is the queue depth observed when the barrier enqueued.
-    fn log_persist_latency(&self, elapsed: Duration, depth: usize) {
-        if self.slow_persist_warn_due(elapsed, Instant::now()) {
-            tracing::warn!(
-                target: "storage",
-                ?elapsed,
-                depth,
-                "consensus DB persist drained a slow writer backlog"
-            );
-        } else {
-            tracing::debug!(target: "storage", ?elapsed, depth, "consensus DB persist");
-        }
-    }
-
-    /// Returns whether a drain that took `elapsed` and ended at `now` should warn, and records the
-    /// warning if so.
-    fn slow_persist_warn_due(&self, elapsed: Duration, now: Instant) -> bool {
-        if elapsed < PERSIST_SLOW_WARN {
-            return false;
-        }
-        let mut last = self.last_slow_persist_warn.lock();
-        let due =
-            last.is_none_or(|at| now.saturating_duration_since(at) >= PERSIST_SLOW_WARN_INTERVAL);
-        if due {
-            *last = Some(now);
-        }
-        due
-    }
 }
 
 /// Builds the fail-fast error every write path returns once the DB is poisoned, carrying the
@@ -930,6 +901,34 @@ fn writer_queue_depth_gauge() -> IntGauge {
             registry,
         )
     })
+}
+
+/// Logs a `persist`/`sync_persist` drain: `warn` past [`PERSIST_SLOW_WARN`] (a backlog that stalled
+/// the barrier), at most once per [`PERSIST_SLOW_WARN_INTERVAL`], `debug` otherwise. `depth` is the
+/// queue depth observed when the barrier enqueued.
+fn log_persist_latency(elapsed: Duration, depth: usize, last_warn: &mut Option<Instant>) {
+    if slow_persist_warn_due(elapsed, Instant::now(), last_warn) {
+        tracing::warn!(
+            target: "storage",
+            ?elapsed,
+            depth,
+            "consensus DB persist drained a slow writer backlog"
+        );
+    } else {
+        tracing::debug!(target: "storage", ?elapsed, depth, "consensus DB persist");
+    }
+}
+
+/// Returns whether a drain that took `elapsed` and ended at `now` should warn, and records the
+/// warning in `last_warn` if so.
+fn slow_persist_warn_due(elapsed: Duration, now: Instant, last_warn: &mut Option<Instant>) -> bool {
+    let due = elapsed >= PERSIST_SLOW_WARN
+        && last_warn
+            .is_none_or(|at| now.saturating_duration_since(at) >= PERSIST_SLOW_WARN_INTERVAL);
+    if due {
+        *last_warn = Some(now);
+    }
+    due
 }
 
 /// Runs one eviction pass and logs its outcome at `info`: the cache size before and after and
@@ -984,6 +983,7 @@ fn db_run<DB: Database>(
     let mut last_occupancy_log = Instant::now();
     let queue_depth_gauge = writer_queue_depth_gauge();
     let mut last_lag_warn: Option<Instant> = None;
+    let mut last_slow_persist_warn: Option<Instant> = None;
 
     let mut eviction_heap: EvictionHeap = BinaryHeap::new();
     let mut committed_ops: Vec<DeferredOp<DB>> = Vec::with_capacity(1000);
@@ -1022,8 +1022,8 @@ fn db_run<DB: Database>(
         // for shutdown so the producer-side fail-fast and the node wind-down run to completion.
         if let Some(err) = fatal.get() {
             match msg {
-                DBMessage::CaughtUp(tx) => {
-                    let _ = tx.send(Err(err.clone()));
+                DBMessage::CaughtUp(request) => {
+                    let _ = request.reply_tx.send(Err(err.clone()));
                 }
                 DBMessage::Shutdown => break,
                 DBMessage::StartTxn
@@ -1134,9 +1134,14 @@ fn db_run<DB: Database>(
             // processed. Safe at shutdown because consensus writers are torn down before persist
             // runs. A poisoned DB never reaches this arm: its barriers are rejected above with the
             // stored error, so a successful reply here means every non-txn write so far landed.
-            DBMessage::CaughtUp(tx) => {
+            DBMessage::CaughtUp(request) => {
                 evict_and_log(&mem_db, &mut eviction_heap, max_size, txn.is_some());
-                let _ = tx.send(Ok(()));
+                let _ = request.reply_tx.send(Ok(()));
+                log_persist_latency(
+                    request.enqueued_at.elapsed(),
+                    request.depth,
+                    &mut last_slow_persist_warn,
+                );
             }
             DBMessage::Shutdown => break,
         }
@@ -1241,12 +1246,7 @@ impl<DB: Database> LayeredDatabase<DB> {
         Self {
             mem_db,
             db,
-            tx: QueueSender {
-                tx,
-                depth,
-                fatal,
-                last_slow_persist_warn: Arc::new(Mutex::new(None)),
-            },
+            tx: QueueSender { tx, depth, fatal },
             thread,
             fatal_signal,
             #[cfg(feature = "cold-storage")]
@@ -1666,16 +1666,9 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
             if let Some(e) = poisoned {
                 return Err(e);
             }
-            let (ca_tx, ca_rx) = oneshot::channel();
-            let depth_at_send = tx.depth();
-            let started = Instant::now();
-            let send_result = tx.send(DBMessage::CaughtUp(ca_tx));
-            match send_result {
-                Ok(()) => match ca_rx.await {
-                    Ok(Ok(())) => {
-                        tx.log_persist_latency(started.elapsed(), depth_at_send);
-                        Ok(())
-                    }
+            match tx.send_persist_request() {
+                Ok(reply_rx) => match reply_rx.await {
+                    Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => {
                         tracing::error!(target: "storage", "consensus DB persist: write failed since last flush: {e}");
                         Err(eyre::eyre!("consensus DB persist: {e}"))
@@ -1706,33 +1699,21 @@ impl<DB: Database> Database for LayeredDatabase<DB> {
         if let Some(e) = poisoned_error(self.tx.fatal()) {
             return Err(e);
         }
-        let (tx, mut rx) = oneshot::channel();
-        let depth_at_send = self.tx.depth();
-        let started = Instant::now();
-        let r = self
-            .tx
-            .send(DBMessage::CaughtUp(tx))
-            .map_err(|_| eyre::eyre!("DB thread gone, FATAL!"));
-
-        if r.is_ok() {
-            loop {
-                match rx.try_recv() {
-                    Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(100)),
-                    Err(TryRecvError::Closed) => {
-                        return Err(eyre::eyre!("consensus DB sync_persist: reply dropped"));
-                    }
-                    Ok(Ok(())) => {
-                        self.tx.log_persist_latency(started.elapsed(), depth_at_send);
-                        return Ok(());
-                    }
-                    Ok(Err(e)) => {
-                        tracing::error!(target: "storage", "consensus DB sync_persist: write failed: {e}");
-                        return Err(eyre::eyre!("consensus DB sync_persist: {e}"));
-                    }
+        let mut reply_rx =
+            self.tx.send_persist_request().map_err(|_| eyre::eyre!("DB thread gone, FATAL!"))?;
+        loop {
+            match reply_rx.try_recv() {
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(100)),
+                Err(TryRecvError::Closed) => {
+                    return Err(eyre::eyre!("consensus DB sync_persist: reply dropped"));
+                }
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => {
+                    tracing::error!(target: "storage", "consensus DB sync_persist: write failed: {e}");
+                    return Err(eyre::eyre!("consensus DB sync_persist: {e}"));
                 }
             }
         }
-        r
     }
 }
 
@@ -1864,13 +1845,23 @@ impl<T: Table, DB: Database> ClearTrait<DB> for ClearTable<T> {
     }
 }
 
+/// A `persist`/`sync_persist` waiting for every message queued before it.
+struct PersistRequest {
+    /// Sends `Ok` once those messages are applied, or the stored error of a poisoned DB.
+    reply_tx: oneshot::Sender<Result<(), String>>,
+    /// When the request was enqueued, so the writer can log how long the drain took.
+    enqueued_at: Instant,
+    /// The queue depth when the request was enqueued.
+    depth: usize,
+}
+
 enum DBMessage<DB: Database> {
     StartTxn,
     CommitTxn,
     Insert(Box<dyn InsertTrait<DB>>),
     Remove(Box<dyn RemoveTrait<DB>>),
     Clear(Box<dyn ClearTrait<DB>>),
-    CaughtUp(oneshot::Sender<Result<(), String>>),
+    CaughtUp(PersistRequest),
     Shutdown,
 }
 
@@ -1891,8 +1882,9 @@ impl<DB: Database> Debug for DBMessage<DB> {
 #[cfg(test)]
 mod test {
     use super::{
-        CacheConfig, DBMessage, EvictionHeap, InsertTrait, KeyValueInsert, LayeredDatabase,
-        PERSIST_SLOW_WARN, PERSIST_SLOW_WARN_INTERVAL, QUEUE_HIGH_WATER_MARK, QUEUE_PACE_SLEEP,
+        slow_persist_warn_due, CacheConfig, DBMessage, EvictionHeap, InsertTrait, KeyValueInsert,
+        LayeredDatabase, PERSIST_SLOW_WARN, PERSIST_SLOW_WARN_INTERVAL, QUEUE_HIGH_WATER_MARK,
+        QUEUE_PACE_SLEEP,
     };
     #[cfg(feature = "redb")]
     use crate::redb::ReDB;
@@ -2450,9 +2442,10 @@ mod test {
     /// A replay that waits on the barrier every few outputs must not warn on every slow drain.
     #[test]
     fn slow_persist_warnings_are_rate_limited() {
-        let db = LayeredDatabase::open(MemDatabase::new());
         let start = Instant::now();
-        let due = |elapsed, after| db.tx.slow_persist_warn_due(elapsed, start + after);
+        let mut last_warn = None;
+        let mut due =
+            |elapsed, after| slow_persist_warn_due(elapsed, start + after, &mut last_warn);
         let fast = PERSIST_SLOW_WARN / 2;
         let just_before = PERSIST_SLOW_WARN_INTERVAL - std::time::Duration::from_millis(1);
 
