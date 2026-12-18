@@ -82,8 +82,6 @@ fn rls_paused<J: JournalTr>(journal: &mut J) -> Result<bool, RlsError<J>> {
     ))
 }
 
-/// Takes `amount` from `owner`'s RLS. A short balance makes the transaction invalid, like a short
-/// USDr balance for gas.
 /// RLS flavour: the gas returned to the sender, as revm-handler 20.0.3's `reimburse_caller` counts
 /// it (remaining + EIP-8037 reservoir + refund), capped at the gas limit so the refund can never
 /// exceed the up-front debit.
@@ -94,6 +92,8 @@ fn rls_unused_gas(gas: &Gas, gas_limit: u64) -> u64 {
         .min(gas_limit)
 }
 
+/// Takes `amount` from `owner`'s RLS. A short balance makes the transaction invalid, like a short
+/// USDr balance for gas.
 fn debit_rls<J: JournalTr>(
     journal: &mut J,
     owner: Address,
@@ -303,4 +303,40 @@ where
     >,
 {
     type IT = EthInterpreter;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gas as revm-handler 20.0.3's `last_frame_result` leaves it for `reimburse_caller` and
+    /// `reward_beneficiary`: the whole tx gas limit spent, the unused regular gas erased, the
+    /// refund recorded, and the unused part of the reservoir (which is inside the gas limit).
+    fn final_gas(limit: u64, reservoir: u64, unused_regular: u64, refunded: i64) -> Gas {
+        let mut gas = Gas::new_spent_with_reservoir(limit, reservoir);
+        gas.erase_cost(unused_regular);
+        gas.record_refund(refunded);
+        gas
+    }
+
+    #[test]
+    fn rls_unused_gas_counts_the_reservoir_and_never_exceeds_the_limit() {
+        // reservoir 0 (Amsterdam off): limit - unused is the old fee, spent - refunded
+        let gas = final_gas(100_000, 0, 50_000, 5_000);
+        assert_eq!(rls_unused_gas(&gas, 100_000), 55_000);
+        assert_eq!(100_000 - rls_unused_gas(&gas, 100_000), gas.spent_sub_refunded());
+
+        // 30k of reservoir left unused: it comes back too, and is not paid as a fee
+        let gas = final_gas(100_000, 30_000, 20_000, 10_000);
+        let unused = rls_unused_gas(&gas, 100_000);
+        assert_eq!(unused, 20_000 + 30_000 + 10_000);
+        assert_eq!(100_000 - unused, 40_000);
+
+        // the cap: whatever the parts add up to, at most the limit comes back, so the fee
+        // (limit - unused) can't underflow and refund + fee = limit
+        let gas = final_gas(100_000, 60_000, 50_000, 40_000);
+        assert_eq!(rls_unused_gas(&gas, 100_000), 100_000);
+        let gas = final_gas(100_000, 0, 0, i64::MAX);
+        assert_eq!(rls_unused_gas(&gas, 100_000), 100_000);
+    }
 }

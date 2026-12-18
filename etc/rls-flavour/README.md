@@ -92,7 +92,7 @@ were not re-run. Everything else below ran again on a fresh chain.
 | | Observer wiped and re-synced from genesis (2026-11-11) | All 71 non-empty blocks identical (58 with RLS txs, 157 RLS txs incl. 7 type-4, 8 mixed blocks) |
 | Tracing | `debug_traceTransaction` of an RLS-flavour tx | Same gas as the receipt (34,182) |
 | | `eth_estimateGas` vs actual (`approve`) | 51,674 vs 51,282 |
-| Tests | `cargo test --release -p rayls-execution-evm --lib` | 270 passed (248 from main + 22 new: RLS chain ids, the pause slot, `rls_gas` pricing, max-fee affordability, refusals (pause, contract/precompile recipient, type-4 value), the chain id and base fee restored for a USDr tx after an RLS one, RLS conservation through `transact_raw` for a send, a revert, a gas refund and a failed debit (with and without the journal-reset fork), the pool's stateless checks matching reth's on 7 malformed txs, and who is exempt from the RLS-scaled minimum tip) |
+| Tests | `cargo test --release -p rayls-execution-evm --lib` | 271 passed (248 from main + 23 new: RLS chain ids, the pause slot, `rls_gas` pricing, max-fee affordability, refusals (pause, contract/precompile recipient, type-4 value), the chain id and base fee restored for a USDr tx after an RLS one, RLS conservation through `transact_raw` for a send, a revert, a gas refund and a failed debit (with and without the journal-reset fork), the pool's stateless checks matching reth's on 7 malformed txs, and who is exempt from the RLS-scaled minimum tip) |
 | | `review-checks.sh` (review fixes on #386, all rounds) | 17/17 |
 
 ### Real MetaMask
