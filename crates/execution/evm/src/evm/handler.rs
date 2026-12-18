@@ -331,6 +331,9 @@ mod tests {
         let unused = rls_unused_gas(&gas, 100_000);
         assert_eq!(unused, 20_000 + 30_000 + 10_000);
         assert_eq!(100_000 - unused, 40_000);
+        // main's USDr `reward_beneficiary` would charge 70k here while revm's default refunds
+        // 60k: the latent reservoir double-credit in README item 18, to fix on main
+        assert_eq!(gas.spent_sub_refunded(), 70_000);
 
         // the cap: whatever the parts add up to, at most the limit comes back, so the fee
         // (limit - unused) can't underflow and refund + fee = limit
