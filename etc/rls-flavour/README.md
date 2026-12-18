@@ -240,7 +240,11 @@ imported.
     off on Rayls), a type-4 tx before Prague, and the two deliberate differences: the RLS-scaled
     minimum tip and the refusal of type 3 (the second validator needs `.no_eip4844()` to keep it).
     The same re-check covers the handler hooks this PR overrides for both flavours
-    (`validate_against_state_and_deduct_caller`, `reimburse_caller`, `reward_beneficiary`): on
-    revm-handler 20.0.3 the override matches the default for USDr txs, and the RLS refund and fee
-    treat the EIP-8037 state-gas reservoir as revm does (refunded, not a fee). The reservoir is 0
-    while Amsterdam is off; when EIP-8037 is scheduled, the conservation tests must cover it.
+    (`validate_against_state_and_deduct_caller`, `reimburse_caller`, `reward_beneficiary`). On
+    revm-handler 20.0.3 the first two match revm's default for USDr txs; `reward_beneficiary` is
+    Rayls' own override and stays as on main. The RLS refund counts the EIP-8037 state-gas
+    reservoir as revm does, and the RLS fee is the gas limit less that refund, so RLS is conserved
+    by construction. The reservoir is 0 while Amsterdam is off. Before EIP-8037 is scheduled, main
+    needs its own fork-gated fix: revm refunds the reservoir to the caller while main's
+    `reward_beneficiary` also pays it as a USDr fee. The conservation tests must then cover a
+    non-zero reservoir.
