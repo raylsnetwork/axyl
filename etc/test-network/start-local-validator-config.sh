@@ -24,7 +24,8 @@ rm -rf "$logFile"
             --config-file ./config.yaml \
             --subnet local \
             --instance "$nodeNum" \
-            --metrics "127.0.0.1:910$nodeNum" \
+            --metrics "0.0.0.0:$((9100 + nodeNum - 1))" \
+            --reth-metrics "0.0.0.0:$((9200 + nodeNum - 1))" \
             --log.stdout.format log-fmt \
             --full \
             --storage.v2 \

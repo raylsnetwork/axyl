@@ -82,6 +82,7 @@ INSTANCE=$((100 + NODE_NUM))
 HTTP_PORT=$((8545 - (INSTANCE - 1)))
 WS_PORT=$((8556 - idx + 10000))
 METRICS_PORT=$((9100 + idx + 10000))
+RETH_METRICS_PORT=$((9200 + idx + 10000))
 NODE_NAME="relay-node-${NODE_NUM}"
 
 ROOTDIR="$scriptDir/local-validators"
@@ -191,7 +192,8 @@ echo "Starting ${NODE_NAME} (instance ${INSTANCE}, rpc http://localhost:${HTTP_P
 env "${NODE_ENV[@]}" "$BIN" node \
     --datadir "$DATADIR" \
     --instance "$INSTANCE" \
-    --metrics "127.0.0.1:${METRICS_PORT}" \
+    --metrics "0.0.0.0:${METRICS_PORT}" \
+    --reth-metrics "0.0.0.0:${RETH_METRICS_PORT}" \
     --log.stdout.format log-fmt \
     --full \
     --storage.v2 \

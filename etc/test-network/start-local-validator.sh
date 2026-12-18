@@ -23,7 +23,8 @@ rm -rf "$logFile"
 "$scriptDir/../../target/${BUILD_CONFIG}/rayls-network" node \
             --datadir "$scriptDir/local-validators/validator-$nodeNum" \
             --instance "$nodeNum" \
-            --metrics "127.0.0.1:910$nodeNum" \
+            --metrics "0.0.0.0:$((9100 + nodeNum - 1))" \
+            --reth-metrics "0.0.0.0:$((9200 + nodeNum - 1))" \
             --log.stdout.format log-fmt \
             --full \
             --storage.v2 \

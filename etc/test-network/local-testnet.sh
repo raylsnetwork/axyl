@@ -51,8 +51,8 @@ start_validator() {
     local INSTANCE=$((seq_num+1))
     local RPC_PORT=$((8545-seq_num))
     local WS_PORT=$((8556-seq_num))
-    local CONSENSUS_METRICS="127.0.0.1:910$seq_num"
-    local RETH_METRICS="127.0.0.1:920$seq_num"
+    local CONSENSUS_METRICS="0.0.0.0:$((9100 + seq_num))"
+    local RETH_METRICS="0.0.0.0:$((9200 + seq_num))"
     local heaptrackProfiling=""
 
     if [[ "$seq_num" == "0" && "$HEAPTRACK" == "1" ]]; then
@@ -857,7 +857,8 @@ if [ "$START" = true ]; then
         INSTANCE=$((i+1))
         RPC_PORT=$((8545-i))
         WS_PORT=$((8556-i))
-        CONSENSUS_METRICS="127.0.0.1:910$i"
+        CONSENSUS_METRICS="0.0.0.0:$((9100 + i))"
+        RETH_METRICS="0.0.0.0:$((9200 + i))"
         heaptrackProfiling=""
         if [[ "$i" == "0" && "$HEAPTRACK" == "1" ]]; then
             heaptrackProfiling="heaptrack"
@@ -873,6 +874,7 @@ if [ "$START" = true ]; then
             --datadir "${DATADIR}" \
             --instance "${INSTANCE}" \
             --metrics "${CONSENSUS_METRICS}" \
+            --reth-metrics "${RETH_METRICS}" \
             --log.stdout.format log-fmt \
             --full \
             --storage.v2 \
@@ -911,7 +913,8 @@ if [ "$START" = true ]; then
             OBSERVER_INSTANCE=$((NUM_VALIDATORS+o+1))
             OBSERVER_RPC_PORT=$((8545-NUM_VALIDATORS-o))
             OBSERVER_WS_PORT=$((8556-NUM_VALIDATORS-o))
-            OBSERVER_METRICS="127.0.0.1:910$((NUM_VALIDATORS+o))"
+            OBSERVER_METRICS="0.0.0.0:$((9100 + NUM_VALIDATORS + o))"
+            OBSERVER_RETH_METRICS="0.0.0.0:$((9200 + NUM_VALIDATORS + o))"
             # In /dnsaddr mode the observer must also resolve committee `/dnsaddr` addresses against
             # the local dnsmasq -- otherwise it queries the system/public resolver, gets NXDomain
             # for *.rayls.test, resolves no circuits, and never connects to the committee. Observers
@@ -932,6 +935,7 @@ if [ "$START" = true ]; then
                 --observer \
                 --instance "${OBSERVER_INSTANCE}" \
                 --metrics "${OBSERVER_METRICS}" \
+                --reth-metrics "${OBSERVER_RETH_METRICS}" \
                 --log.stdout.format log-fmt \
                 ${OBSERVER_FULL_FLAG} \
                 --storage.v2 \

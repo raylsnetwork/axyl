@@ -33,7 +33,8 @@ rm -rf "$logFile"
             --observer \
             --datadir "$scriptDir/local-validators/observer-$nodeNum" \
             --instance "$nodeNum" \
-            --metrics "127.0.0.1:910$nodeNum" \
+            --metrics "0.0.0.0:$((9100 + nodeNum - 1))" \
+            --reth-metrics "0.0.0.0:$((9200 + nodeNum - 1))" \
             --log.stdout.format log-fmt \
             ${FULL_FLAG} \
             --storage.v2 \
