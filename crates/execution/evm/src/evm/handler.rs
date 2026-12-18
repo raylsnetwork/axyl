@@ -334,7 +334,7 @@ mod tests {
         // main's USDr `reward_beneficiary` would charge 70k here while revm's default refunds
         // 60k: the latent reservoir double-credit in README item 18, to fix on main
         assert_eq!(gas.spent_sub_refunded(), 70_000);
-        // refund + USDr fee overshoots the limit by exactly the reservoir
+        // refund + USDr fee overshoots the limit by exactly the unused reservoir
         assert_eq!(unused + gas.spent_sub_refunded(), 100_000 + 30_000);
 
         // the cap: whatever the parts add up to, at most the limit comes back, so the fee
