@@ -30,6 +30,7 @@
 #   DNSMASQ_HOST=10.0.0.5 ./add-observer.sh <INDEX>  # join from another host: point at that resolver's address
 #   LISTEN_HOST=10.0.0.10 ./add-observer.sh <INDEX>  # bind p2p to this IP instead of 0.0.0.0 (default binds all ifaces)
 #   DISABLE_PRUNING=1 ./add-observer.sh <INDEX>      # run as a full archive (no --full)
+#   METRICS_HOST=127.0.0.1 ./add-observer.sh <INDEX> # keep metrics on loopback (default binds all ifaces)
 
 set -e
 
@@ -68,6 +69,10 @@ fi
 # port is auto-picked by keygen (get_available_udp_port), so it never collides.
 INSTANCE="$NODE_NUM"
 METRICS_PORT=$((9100 + NODE_NUM - 1))
+RETH_METRICS_PORT=$((9200 + NODE_NUM - 1))
+# Interface the node metrics (--metrics, --reth-metrics) bind. Default 0.0.0.0 so a Prometheus
+# on another host can scrape them; set METRICS_HOST=127.0.0.1 to keep them on this host only.
+METRICS_HOST="${METRICS_HOST:-0.0.0.0}"
 HTTP_PORT=$((8545 - (NODE_NUM - 1)))
 WS_PORT=$((8546 - (NODE_NUM - 1)))
 NODE_NAME="observer-${NODE_NUM}"
@@ -146,13 +151,14 @@ fi
 
 # --- 3. start the observer (args mirror start-local-observer.sh). --observer pins it out of the
 #        committee (never counted toward quorum). Backgrounded + pid file so it is restartable. ---
-echo "Starting ${NODE_NAME} (instance ${INSTANCE}, rpc http://localhost:${HTTP_PORT} ws ws://localhost:${WS_PORT}, metrics 127.0.0.1:${METRICS_PORT})..."
+echo "Starting ${NODE_NAME} (instance ${INSTANCE}, rpc http://localhost:${HTTP_PORT} ws ws://localhost:${WS_PORT}, metrics ${METRICS_HOST}:${METRICS_PORT}, reth-metrics ${METRICS_HOST}:${RETH_METRICS_PORT})..."
 echo "  p2p listeners: primary ${PRIMARY_LISTENER_MULTIADDR}, worker ${WORKER_LISTENER_MULTIADDR}"
 env "${NODE_ENV[@]}" "$BIN" node \
     --observer \
     --datadir "$DATADIR" \
     --instance "$INSTANCE" \
-    --metrics "127.0.0.1:${METRICS_PORT}" \
+    --metrics "${METRICS_HOST}:${METRICS_PORT}" \
+    --reth-metrics "${METRICS_HOST}:${RETH_METRICS_PORT}" \
     --log.stdout.format log-fmt \
     ${FULL_FLAG} \
     --storage.v2 \

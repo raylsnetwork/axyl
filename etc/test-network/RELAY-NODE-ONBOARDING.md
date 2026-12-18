@@ -250,12 +250,15 @@ Gotchas (learned the hard way):
 ## Ports (node N; base validators use 9100+i etc.)
 
 `INSTANCE = 100+N`; RPC `= 8545-(INSTANCE-1)`, WS `= 18556-(N-1)`, consensus
-metrics `= 19100+(N-1)`, relay `= 50000+(N-1)`.
+metrics `= 19100+(N-1)`, reth metrics `= 19200+(N-1)`, relay `= 50000+(N-1)`.
 
-| node | RPC (http) | WS | consensus metrics | relay |
-|---|---|---|---|---|
-| validator-1..4 | 8545..8542 | 8556..8553 | 9100..9103 | 50000..50003 |
-| relay-node-6 | 8440 | 18551 | 19105 | 50005 |
+| node | RPC (http) | WS | consensus metrics | reth metrics | relay |
+|---|---|---|---|---|---|
+| validator-1..4 | 8545..8542 | 8556..8553 | 9100..9103 | 9200..9203 | 50000..50003 |
+| relay-node-6 | 8440 | 18551 | 19105 | 19205 | 50005 |
+
+Both metrics endpoints bind `METRICS_HOST` (default `0.0.0.0`, all interfaces); set
+`METRICS_HOST=127.0.0.1` to keep them on the local host.
 
 ## Observing the mesh
 
