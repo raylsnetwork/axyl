@@ -259,6 +259,14 @@ pub struct SyncConfig {
     /// falls back to the default.
     #[serde(default = "SyncConfig::default_max_missing_cert_responses_others")]
     pub max_missing_cert_responses_others: NonZeroUsize,
+    /// Reported batches a worker validates at once for one committee member.
+    /// Older config files lack it, so it falls back to the default.
+    #[serde(default = "SyncConfig::default_max_report_batch_jobs_per_peer")]
+    pub max_report_batch_jobs_per_peer: NonZeroUsize,
+    /// Reported batches a worker validates at once, in total, for all peers outside the current
+    /// and previous committees. Older config files lack it, so it falls back to the default.
+    #[serde(default = "SyncConfig::default_max_report_batch_jobs_others")]
+    pub max_report_batch_jobs_others: NonZeroUsize,
 }
 
 impl SyncConfig {
@@ -282,6 +290,17 @@ impl SyncConfig {
     fn default_max_missing_cert_jobs_others() -> NonZeroUsize {
         NonZeroUsize::new(4).expect("4 is not zero")
     }
+
+    /// One live report per member, plus one it gave up on that is still validating. A receiver
+    /// further behind answers `Busy` and fetches the batch before it votes on it.
+    fn default_max_report_batch_jobs_per_peer() -> NonZeroUsize {
+        NonZeroUsize::new(2).expect("2 is not zero")
+    }
+
+    /// Honest peers outside the committee never report batches, and their reports are refused.
+    fn default_max_report_batch_jobs_others() -> NonZeroUsize {
+        NonZeroUsize::new(1).expect("1 is not zero")
+    }
 }
 
 impl Default for SyncConfig {
@@ -302,6 +321,8 @@ impl Default for SyncConfig {
                 SyncConfig::default_max_missing_cert_responses_per_peer(),
             max_missing_cert_responses_others:
                 SyncConfig::default_max_missing_cert_responses_others(),
+            max_report_batch_jobs_per_peer: SyncConfig::default_max_report_batch_jobs_per_peer(),
+            max_report_batch_jobs_others: SyncConfig::default_max_report_batch_jobs_others(),
         }
     }
 }
@@ -649,6 +670,38 @@ mod tests {
         assert_eq!(config.sync_config().max_missing_cert_jobs_others.get(), 6);
         assert!(with("max_missing_cert_jobs_per_peer", 2, 0).is_err(), "0 must be refused");
         assert!(with("max_missing_cert_jobs_others", 4, 0).is_err(), "0 must be refused");
+    }
+
+    #[test]
+    fn network_config_without_report_batch_job_limits_uses_the_defaults() {
+        // Every node already has a network-config file written before these fields.
+        let yaml = serde_yaml::to_string(&NetworkConfig::default()).expect("serializes");
+        let old_file: String = yaml
+            .lines()
+            .filter(|line| !line.contains("max_report_batch_jobs_"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(old_file.lines().count() + 2, yaml.lines().count(), "both fields removed");
+        let config: NetworkConfig = serde_yaml::from_str(&old_file).expect("parses an old file");
+        assert_eq!(config.sync_config().max_report_batch_jobs_per_peer.get(), 2);
+        assert_eq!(config.sync_config().max_report_batch_jobs_others.get(), 1);
+    }
+
+    #[test]
+    fn network_config_reads_report_batch_job_limits_and_refuses_zero() {
+        let yaml = serde_yaml::to_string(&NetworkConfig::default()).expect("serializes");
+        let with = |field: &str, default: usize, value: usize| {
+            let file =
+                yaml.replace(&format!("{field}: {default}\n"), &format!("{field}: {value}\n"));
+            assert_ne!(file, yaml, "{field} must be in the file");
+            serde_yaml::from_str::<NetworkConfig>(&file)
+        };
+        let config = with("max_report_batch_jobs_per_peer", 2, 3).expect("parses 3");
+        assert_eq!(config.sync_config().max_report_batch_jobs_per_peer.get(), 3);
+        let config = with("max_report_batch_jobs_others", 1, 2).expect("parses 2");
+        assert_eq!(config.sync_config().max_report_batch_jobs_others.get(), 2);
+        assert!(with("max_report_batch_jobs_per_peer", 2, 0).is_err(), "0 must be refused");
+        assert!(with("max_report_batch_jobs_others", 1, 0).is_err(), "0 must be refused");
     }
 
     #[test]

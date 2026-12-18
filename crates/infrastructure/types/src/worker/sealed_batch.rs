@@ -338,6 +338,14 @@ pub enum BatchValidationError {
     /// Error when peer's transaction list exceeds the maximum bytes allowed.
     #[error("Peer's transactions exceed max byte size: {0}")]
     HeaderTransactionBytesExceedsMax(usize),
+    /// The batch carries more transactions than its gas limit can pay for.
+    #[error("Peer's batch carries {count} transactions, more than the gas limit allows ({max})")]
+    TooManyTransactions {
+        /// The number of transactions in the batch.
+        count: usize,
+        /// The most transactions the gas limit allows at the minimum gas per transaction.
+        max: u64,
+    },
     /// Error trying to decode a transaction in a peer's batch.
     /// If any transaction fails to decode, the entire batch validation fails.
     #[error("Failed to decode transaction for batch {0}: {1}")]
@@ -372,6 +380,9 @@ pub enum BatchValidationError {
         /// The epoch the batch carries.
         found: Epoch,
     },
+    /// Validation could not finish on this node.
+    #[error("Batch validation did not complete: {0}")]
+    Internal(String),
 }
 
 #[cfg(test)]

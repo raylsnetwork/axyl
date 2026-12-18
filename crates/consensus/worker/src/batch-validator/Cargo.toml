@@ -14,7 +14,7 @@ async-trait = { workspace = true }
 rayls-infrastructure-types = { workspace = true }
 rayls-execution-evm = { workspace = true }
 rayon = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing = { workspace = true }
 dashmap = { workspace = true }
 

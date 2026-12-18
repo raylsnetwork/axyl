@@ -7,6 +7,7 @@ use handler::RequestHandler;
 pub use message::{admission_classes, WorkerRequest, WorkerResponse};
 use message::{WorkerGossip, WorkerRPCError};
 use rayls_consensus_network::{
+    admission::RequestPermits,
     error::NetworkError,
     types::{NetworkEvent, NetworkHandle, NetworkResult},
     GossipMessage, Penalty, ResponseChannel,
@@ -22,11 +23,13 @@ use rayls_infrastructure_types::{
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::{oneshot, Semaphore};
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 pub(crate) mod error;
 pub(crate) mod handler;
 pub(crate) mod message;
+#[cfg(test)]
+mod report_batch_tests;
 #[cfg(test)]
 mod submit_txns_tests;
 
@@ -133,6 +136,7 @@ impl WorkerNetworkHandle {
                 "Got wrong response, not a submit txns response!".to_string(),
             )),
             WorkerResponse::Error(WorkerRPCError(s)) => Err(NetworkError::RPCError(s)),
+            WorkerResponse::Busy => Err(NetworkError::PeerBusy),
         }
     }
 
@@ -209,6 +213,7 @@ impl WorkerNetworkHandle {
                 "Got wrong response, not a report batch is submit txns!".to_string(),
             )),
             WorkerResponse::Error(WorkerRPCError(s)) => Err(NetworkError::RPCError(s)),
+            WorkerResponse::Busy => Err(NetworkError::PeerBusy),
         }
     }
 
@@ -282,6 +287,7 @@ impl WorkerNetworkHandle {
                 "Got wrong response, not a request batches is submit txns!".to_string(),
             )),
             WorkerResponse::Error(WorkerRPCError(s)) => Err(NetworkError::RPCError(s)),
+            WorkerResponse::Busy => Err(NetworkError::PeerBusy),
         }
     }
 
@@ -419,9 +425,9 @@ where
     /// Dispatch one network event to a task so the event loop never blocks on handling.
     fn process_network_event(&self, event: NetworkEvent<Req, Res>) {
         match event {
-            NetworkEvent::Request { peer, request, channel, cancel, permits: _ } => match request {
+            NetworkEvent::Request { peer, request, channel, cancel, permits } => match request {
                 WorkerRequest::ReportBatch { sealed_batch } => {
-                    self.process_report_batch(peer, sealed_batch, channel, cancel);
+                    self.process_report_batch(peer, sealed_batch, permits, channel);
                 }
                 WorkerRequest::RequestBatches { batch_digests, max_response_size } => {
                     self.process_request_batches(
@@ -519,35 +525,39 @@ where
     /// Process a new reported batch.
     ///
     /// Spawn a task to validate the peer's batch and return a response.
+    /// The task keeps the network's admission `permits` until it ends, so they bound all of a
+    /// report's work: recovery, the store write and the report to the primary.
     fn process_report_batch(
         &self,
         peer: BlsPublicKey,
         sealed_batch: SealedBatch,
+        permits: Option<RequestPermits>,
         channel: ResponseChannel<WorkerResponse>,
-        cancel: oneshot::Receiver<()>,
     ) {
+        // The swarm admits this class, so missing permits are a bug; dropping fails the request.
+        let Some(permits) = permits else {
+            error!(target: "worker::network", %peer, "report-batch request forwarded without permits");
+            return;
+        };
         // clone for spawned tasks
         let request_handler = self.request_handler.clone();
         let network_handle = self.network_handle.clone();
         let task_name = format!("process-report-batch-{}", sealed_batch.digest());
         self.network_handle.get_task_spawner().spawn_task(task_name, async move {
-            tokio::select! {
-                res = request_handler.process_report_batch(&peer, sealed_batch) => {
-                    let response = match res {
-                        Ok(()) => WorkerResponse::ReportBatch,
-                        Err(err) => {
-                            let error = err.to_string();
-                            if let Some(penalty) = err.into() {
-                                network_handle.report_penalty(peer, penalty).await;
-                            }
-                            WorkerResponse::Error(message::WorkerRPCError(error))
-                        }
-                    };
-                    let _ = network_handle.handle.send_response(response, channel).await;
-                },
-                // cancel notification from network layer
-                _ = cancel => (),
-            }
+            // Hold the permits to the end: this task always finishes and replies.
+            let _permits = permits;
+            let response = match request_handler.process_report_batch(&peer, sealed_batch).await {
+                Ok(()) => WorkerResponse::ReportBatch,
+                Err(err) => {
+                    let error = err.to_string();
+                    if let Some(penalty) = err.into() {
+                        network_handle.report_penalty(peer, penalty).await;
+                    }
+                    WorkerResponse::Error(message::WorkerRPCError(error))
+                }
+            };
+            // Always reply: if the sender already gave up, the send just fails.
+            let _ = network_handle.handle.send_response(response, channel).await;
         });
     }
 
