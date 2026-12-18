@@ -20,6 +20,10 @@ if [[ "$DISABLE_PRUNING" == "1" || "$DISABLE_PRUNING" == "true" ]]; then
     echo "DISABLE_PRUNING set: running observer as a full archive (no --full)"
 fi
 
+# Interface the node metrics (--metrics, --reth-metrics) bind. Default 0.0.0.0 so a Prometheus
+# on another host can scrape them; set METRICS_HOST=127.0.0.1 to keep them on this host only.
+METRICS_HOST="${METRICS_HOST:-0.0.0.0}"
+
 nodeNum="$1"
 if [[ "$nodeNum" == "" ]]; then
     echo -e "Error: You must specify the validator as 'start-local-observer.sh 1'";
@@ -33,8 +37,8 @@ rm -rf "$logFile"
             --observer \
             --datadir "$scriptDir/local-validators/observer-$nodeNum" \
             --instance "$nodeNum" \
-            --metrics "0.0.0.0:$((9100 + nodeNum - 1))" \
-            --reth-metrics "0.0.0.0:$((9200 + nodeNum - 1))" \
+            --metrics "${METRICS_HOST}:$((9100 + nodeNum - 1))" \
+            --reth-metrics "${METRICS_HOST}:$((9200 + nodeNum - 1))" \
             --log.stdout.format log-fmt \
             ${FULL_FLAG} \
             --storage.v2 \

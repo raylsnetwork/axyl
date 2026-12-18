@@ -10,6 +10,10 @@ fi
 . "$envPath"
 export RL_BLS_PASSPHRASE="$RL_BLS_PASSPHRASE"
 
+# Interface the node metrics (--metrics, --reth-metrics) bind. Default 0.0.0.0 so a Prometheus
+# on another host can scrape them; set METRICS_HOST=127.0.0.1 to keep them on this host only.
+METRICS_HOST="${METRICS_HOST:-0.0.0.0}"
+
 nodeNum="$1"
 if [[ "$nodeNum" == "" ]]; then
     echo -e "Error: You must specify the validator as 'start-local-validator.sh 1'";
@@ -24,8 +28,8 @@ rm -rf "$logFile"
             --config-file ./config.yaml \
             --subnet local \
             --instance "$nodeNum" \
-            --metrics "0.0.0.0:$((9100 + nodeNum - 1))" \
-            --reth-metrics "0.0.0.0:$((9200 + nodeNum - 1))" \
+            --metrics "${METRICS_HOST}:$((9100 + nodeNum - 1))" \
+            --reth-metrics "${METRICS_HOST}:$((9200 + nodeNum - 1))" \
             --log.stdout.format log-fmt \
             --full \
             --storage.v2 \

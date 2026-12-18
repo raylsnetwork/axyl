@@ -23,6 +23,7 @@
 #   DNSMASQ_HOST=10.0.0.5 ./add-relay-node.sh [INDEX]      # join from another host: point at that resolver's address
 #   RELAY_HOST=10.0.0.6 ./add-relay-node.sh [INDEX]        # join from another host: advertise this node's relay at
 #                                                          # this host's IP so the committee can dial it back
+#   METRICS_HOST=127.0.0.1 ./add-relay-node.sh [INDEX]     # keep metrics on loopback (default binds all ifaces)
 
 set -e
 
@@ -83,6 +84,9 @@ HTTP_PORT=$((8545 - (INSTANCE - 1)))
 WS_PORT=$((8556 - idx + 10000))
 METRICS_PORT=$((9100 + idx + 10000))
 RETH_METRICS_PORT=$((9200 + idx + 10000))
+# Interface the node metrics (--metrics, --reth-metrics) bind. Default 0.0.0.0 so a Prometheus
+# on another host can scrape them; set METRICS_HOST=127.0.0.1 to keep them on this host only.
+METRICS_HOST="${METRICS_HOST:-0.0.0.0}"
 NODE_NAME="relay-node-${NODE_NUM}"
 
 ROOTDIR="$scriptDir/local-validators"
@@ -192,8 +196,8 @@ echo "Starting ${NODE_NAME} (instance ${INSTANCE}, rpc http://localhost:${HTTP_P
 env "${NODE_ENV[@]}" "$BIN" node \
     --datadir "$DATADIR" \
     --instance "$INSTANCE" \
-    --metrics "0.0.0.0:${METRICS_PORT}" \
-    --reth-metrics "0.0.0.0:${RETH_METRICS_PORT}" \
+    --metrics "${METRICS_HOST}:${METRICS_PORT}" \
+    --reth-metrics "${METRICS_HOST}:${RETH_METRICS_PORT}" \
     --log.stdout.format log-fmt \
     --full \
     --storage.v2 \
