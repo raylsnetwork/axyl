@@ -146,7 +146,7 @@ fn run_all(
 }
 
 /// [`run_all`] with `JournalResetAfterFailedTx` set to `journal_reset` (`Never` is the
-/// devnet, testnet and mainnet setting today).
+/// devnet and mainnet setting today; testnet activates it at block 27,703,500).
 fn run_all_with(
     state: &mut State<CacheDB<EmptyDBTyped<Infallible>>>,
     txs: Vec<TxEnv>,

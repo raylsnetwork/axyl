@@ -120,8 +120,9 @@ imported.
 1. **Fork gate (required).** It's active from genesis. Before this change a validator skips any
    tx signed for an RLS chain id as invalid; after it, the tx executes. Mixed-version validators,
    or re-executing history that contains such a tx, would diverge. Gate `rls_gas` and the pool
-   behind a `RaylsHardFork`. Its order relative to `JournalResetAfterFailedTx` doesn't matter on
-   reth 2.0 (revm 36): there a skipped tx no longer changes the next tx's gas or `SELFDESTRUCT`,
+   behind a `RaylsHardFork`. Its order relative to `JournalResetAfterFailedTx` (on at testnet
+   block 27,703,500, not yet on devnet or mainnet) doesn't matter on reth 2.0 and later (revm 36
+   and later): there a skipped tx no longer changes the next tx's gas or `SELFDESTRUCT`,
    with or without that fork (main's `a_skipped_tx_does_not_change_the_gas_after_it`). Skipped
    RLS txs still take batch space for free (item 14).
 2. **Gas price inside the EVM.** BASEFEE (and GASPRICE) read 0 inside RLS-flavour txs. Divide the
@@ -238,3 +239,8 @@ imported.
     its `validate_stateless`. Not covered by the test today: EIP-7825 (`tx_gas_limit_cap`; Osaka is
     off on Rayls), a type-4 tx before Prague, and the two deliberate differences: the RLS-scaled
     minimum tip and the refusal of type 3 (the second validator needs `.no_eip4844()` to keep it).
+    The same re-check covers the handler hooks this PR overrides for both flavours
+    (`validate_against_state_and_deduct_caller`, `reimburse_caller`, `reward_beneficiary`): on
+    revm-handler 20.0.3 the override matches the default for USDr txs, and the RLS refund and fee
+    treat the EIP-8037 state-gas reservoir as revm does (refunded, not a fee). The reservoir is 0
+    while Amsterdam is off; when EIP-8037 is scheduled, the conservation tests must cover it.

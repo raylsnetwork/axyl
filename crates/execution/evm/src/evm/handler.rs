@@ -139,6 +139,8 @@ where
     fn validate_against_state_and_deduct_caller(
         &self,
         evm: &mut Self::Evm,
+        // unused, as in revm-handler 20.0.3's default (re-check on each revm bump: this override
+        // runs for USDr txs too)
         _init_and_floor_gas: &mut InitialAndFloorGas,
     ) -> Result<(), Self::Error> {
         // nonce and code checks; no USDr moves since the gas price and value are zero
@@ -208,7 +210,8 @@ where
         Ok(())
     }
 
-    // RLS flavour: return the RLS for unused gas
+    // RLS flavour: return the RLS for unused gas. `U256::ZERO` and the reservoir follow
+    // revm-handler 20.0.3's default and its `post_execution::reimburse_caller`.
     fn reimburse_caller(
         &self,
         evm: &mut Self::Evm,
@@ -218,7 +221,8 @@ where
 
         let Some(rls) = self.rls else { return Ok(()) };
         let gas = exec_result.gas();
-        let unused = U256::from(gas.remaining() + gas.refunded() as u64);
+        // the EIP-8037 state-gas reservoir is unused gas too (0 until Amsterdam)
+        let unused = U256::from(gas.remaining() + gas.reservoir() + gas.refunded() as u64);
         let (_, tx, _, journal, _, _) = evm.ctx().all_mut();
         let caller = tx.caller();
         credit_rls(journal, caller, unused * U256::from(rls.price))
@@ -231,7 +235,8 @@ where
         exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
     ) -> Result<(), Self::Error> {
         let gas = exec_result.gas();
-        let gas_used = gas.spent_sub_refunded() as u128;
+        // as revm's default: the EIP-8037 reservoir is refunded, not paid as a fee
+        let gas_used = gas.spent_sub_refunded().saturating_sub(gas.reservoir()) as u128;
 
         // read block and tx info through destructuring to avoid borrow issues
         let (block, tx, _, journal, _, _) = evm.ctx().all_mut();
