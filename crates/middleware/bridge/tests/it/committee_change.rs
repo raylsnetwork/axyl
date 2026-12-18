@@ -99,8 +99,8 @@ fn batches(count: usize) -> Vec<Batch> {
 }
 
 /// Spawns the subscriber of the node with `config` on `consensus_bus`, served `batches` by peers.
-pub(crate) fn spawn(
-    config: &ConsensusConfig<MemDatabase>,
+pub(crate) fn spawn<DB: Database>(
+    config: &ConsensusConfig<DB>,
     mode: NodeMode,
     batches: &[Batch],
     consensus_bus: &ConsensusBus,

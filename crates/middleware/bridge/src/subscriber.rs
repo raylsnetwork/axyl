@@ -377,6 +377,17 @@ impl<DB: Database> Subscriber<DB> {
     /// Max concurrent batch fetches during catchup.
     const MAX_CATCHUP_PIPELINE: usize = 16;
 
+    /// Outputs committed before waiting for the consensus DB writer to apply them.
+    ///
+    /// Replay produces writes faster than the writer applies them, and queued rows stay in memory
+    /// until then. Small enough that typical outputs keep the queue below the depth where the
+    /// database starts slowing producers down, large enough that the writer is rarely idle. Very
+    /// large outputs can still pass that depth, and then the database slows them down.
+    ///
+    /// The wait covers everything queued, not only this loop's writes. An observer at the tip runs
+    /// the same loop: its wait is usually short, but can be longer while cold archival is writing.
+    const CATCHUP_PERSIST_INTERVAL: usize = 32;
+
     /// Throttle `try_rejoin_consensus` waiting-gate logs to once per this many headers.
     const REJOIN_LOG_THROTTLE: u64 = 100;
 
@@ -730,6 +741,7 @@ impl<DB: Database> Subscriber<DB> {
         let mut epoch_cut = EpochCut::default();
         let mut last_committed_number = last_processed_number;
         let mut last_committed = None;
+        let mut unpersisted_commits = 0usize;
         let mut other_epoch_drops = 0u64;
         // Arm immediately on post-demote re-entry: Bullshark demoted on
         // MissingParent, local tip already matches last_streamed, and no new
@@ -776,6 +788,20 @@ impl<DB: Database> Subscriber<DB> {
                             last_committed_number = number;
                             if rejoin && self.try_rejoin_consensus(number) {
                                 return Ok(());
+                            }
+                            unpersisted_commits += 1;
+                            if unpersisted_commits >= Self::CATCHUP_PERSIST_INTERVAL {
+                                tokio::select! {
+                                    biased;
+
+                                    _ = &rx_shutdown => {
+                                        info!(target: "subscriber", "shutdown signal received, exiting stream_and_follow");
+                                        return Ok(());
+                                    }
+
+                                    persisted = self.config.node_storage().persist() => persisted?,
+                                }
+                                unpersisted_commits = 0;
                             }
                         }
                         CutAction::Drop => {

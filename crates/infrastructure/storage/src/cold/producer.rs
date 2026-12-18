@@ -491,8 +491,7 @@ pub(super) fn advance_high_water_mark<DB: Database>(db: &DB, epoch: Epoch) -> Co
 }
 
 /// Rows written per hot commit, indexing and pruning alike: a whole epoch in one txn holds the
-/// single hot writer (shared with live consensus) for tens of seconds, and the writer queue's
-/// over-mark pacing sleeps under it.
+/// single hot writer (shared with live consensus) for tens of seconds.
 ///
 /// NOTE: this bounds the transaction, and the mem-write-lock serialization makes each
 /// `with_write_txn` a real commit point. A consensus write that needs the hot writer blocks until
