@@ -25,7 +25,7 @@ use alloy::primitives::address;
 use rayls_infrastructure_types::{Address, U256};
 use reth_revm::{
     primitives::AddressMap,
-    state::{Account as RevmAccount, AccountStatus, EvmStorageSlot},
+    state::{Account as RevmAccount, AccountStatus, EvmStorageSlot, TransactionId},
 };
 
 /// Old admin address (inaccessible Foundry deployer).
@@ -229,12 +229,16 @@ use super::account_with_code;
 
 /// Insert a storage slot override into an account.
 fn set_slot(account: &mut RevmAccount, slot: U256, value: U256) {
-    account.storage.insert(slot, EvmStorageSlot::new_changed(U256::ZERO, value, 0));
+    account
+        .storage
+        .insert(slot, EvmStorageSlot::new_changed(U256::ZERO, value, TransactionId::ZERO));
 }
 
 /// Clear a storage slot (set to zero from a non-zero previous value).
 fn clear_slot(account: &mut RevmAccount, slot: U256, old_value: U256) {
-    account.storage.insert(slot, EvmStorageSlot::new_changed(old_value, U256::ZERO, 0));
+    account
+        .storage
+        .insert(slot, EvmStorageSlot::new_changed(old_value, U256::ZERO, TransactionId::ZERO));
 }
 
 /// Build the revm state map for the admin transfer hardfork, ready to be committed
@@ -359,7 +363,8 @@ pub(crate) fn admin_transfer_state() -> AddressMap<RevmAccount> {
         // replacement, which wipes all existing storage.  A plain account lets
         // the pre-load copy the real AccountInfo from the cache, preserving both
         // bytecode and storage; only the impl slot is written.
-        let mut rls = RevmAccount { status: AccountStatus::Touched, ..Default::default() };
+        let mut rls = RevmAccount::default();
+        rls.status = AccountStatus::Touched;
         set_slot(&mut rls, ERC1967_IMPL_SLOT, addr_to_u256(RLS_IMPL));
         state.insert(RLS_TOKEN, rls);
     }

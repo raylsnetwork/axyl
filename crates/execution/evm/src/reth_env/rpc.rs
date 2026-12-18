@@ -49,6 +49,7 @@ impl RethEnv {
             max_blocks: rpc.rpc_state_cache.max_blocks,
             max_receipts: rpc.rpc_state_cache.max_receipts,
             max_headers: rpc.rpc_state_cache.max_headers,
+            max_bals: rpc.rpc_state_cache.max_bals,
             max_concurrent_db_requests: rpc.rpc_state_cache.max_concurrent_db_requests,
             max_cached_tx_hashes: rpc.rpc_state_cache.max_cached_tx_hashes,
         })

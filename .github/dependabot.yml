@@ -38,7 +38,7 @@ updates:
     groups:
       # Group reth-* into one PR — they always need to move together
       # because we depend on them with a shared tag pin. The pin currently
-      # points at our fork (`raylsnetwork/reth`, tag `v2.0.0-rayls.1`), so
+      # points at our fork (`raylsnetwork/reth`, tag `v2.3.0-rayls.1`), so
       # Dependabot cannot track upstream reth; bumps are manual (see the reth
       # block in Cargo.toml).
       reth:
@@ -59,6 +59,39 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # reth v2.3.0 does not build with the alloy 2.1 sub-crates, and only Cargo.lock holds
+      # them on 2.0.x (see the alloy pin in Cargo.toml). Remove with the next reth bump.
+      # Listed by name: `alloy*` would also hit alloy-primitives, alloy-rlp and alloy-evm,
+      # which have their own version lines.
+      - dependency-name: "alloy"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-consensus*"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-contract"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-eips"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-genesis"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-json-rpc"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-network*"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-provider"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-pubsub"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-rpc-*"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-serde"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-signer*"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-transport*"
+        versions: [">=2.1.0"]
+      - dependency-name: "alloy-tx-macros"
+        versions: [">=2.1.0"]
 
   - package-ecosystem: github-actions
     directory: "/"

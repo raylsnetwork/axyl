@@ -11,7 +11,6 @@ use reth_provider::{providers::BlockchainProvider, ProviderFactory};
 use reth_trie::TrieInput;
 #[cfg(feature = "archive-replay")]
 use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted};
-use reth_trie_db::ChangesetCache;
 use std::sync::Arc;
 
 /// This is a wrapped abstraction around Reth.
@@ -66,12 +65,6 @@ pub struct RethEnv {
     /// Lock ordering: acquire `persistence_state` BEFORE this lock.
     pub(crate) ancestor_trie_cache:
         Arc<parking_lot::Mutex<Option<(BlockNumber, BlockNumber, Arc<TrieInput>)>>>,
-    /// Shared changeset cache for parallel state root computation.
-    ///
-    /// Accumulates per-block trie changesets (old node values) so that
-    /// `OverlayStateProviderFactory` can reconstruct the correct trie state
-    /// even when the DB is stale from deferred persistence.
-    pub(crate) changeset_cache: ChangesetCache,
     /// Canonical state-root oracle, populated only for archive replay.
     ///
     /// Returns the snapshot's authoritative state root for a block number so a

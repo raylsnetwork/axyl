@@ -7,7 +7,7 @@ use crate::{
     NoArgs,
 };
 use clap::{Parser, Subcommand};
-use rayls_execution_evm::{dirs::DEFAULT_ROOT_DIR, FileWorkerGuard, LogArgs};
+use rayls_execution_evm::{dirs::DEFAULT_ROOT_DIR, LogArgs, TracingGuards};
 use rayls_middleware_orchestrator::engine::RaylsBuilder;
 use std::{ffi::OsString, fmt, path::PathBuf, str::FromStr};
 
@@ -184,7 +184,7 @@ impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
     ///
     /// If file logging is enabled, this function returns a guard that must be kept alive to ensure
     /// that all logs are flushed to disk.
-    pub fn init_tracing(&self) -> eyre::Result<Option<FileWorkerGuard>> {
+    pub fn init_tracing(&self) -> eyre::Result<TracingGuards> {
         let guard = self.logs.init_tracing()?;
         Ok(guard)
     }

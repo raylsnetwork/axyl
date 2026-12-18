@@ -21,7 +21,7 @@ pub use reth_node_core::{
 pub use reth_primitives_traits::crypto::secp256k1::sign_message;
 pub use reth_provider::{AccountReader, CanonStateNotificationStream, ExecutionOutcome};
 pub use reth_rpc_eth_types::EthApiError;
-pub use reth_tracing::FileWorkerGuard;
+pub use reth_tracing::{FileWorkerGuard, TracingGuards};
 pub use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind, PoolTransactionError},
     identifier::SenderIdentifiers,
