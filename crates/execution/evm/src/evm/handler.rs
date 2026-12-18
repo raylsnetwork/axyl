@@ -13,7 +13,10 @@ use reth_revm::{
     },
     handler::{post_execution, pre_execution, EvmTr, FrameResult, FrameTr, Handler},
     inspector::{InspectorEvmTr, InspectorHandler},
-    interpreter::{interpreter::EthInterpreter, interpreter_action::FrameInit, InterpreterResult},
+    interpreter::{
+        interpreter::EthInterpreter, interpreter_action::FrameInit, InitialAndFloorGas,
+        InterpreterResult,
+    },
     primitives::{KECCAK_EMPTY, U256},
     Database, Inspector,
 };
@@ -136,6 +139,7 @@ where
     fn validate_against_state_and_deduct_caller(
         &self,
         evm: &mut Self::Evm,
+        _init_and_floor_gas: &mut InitialAndFloorGas,
     ) -> Result<(), Self::Error> {
         // nonce and code checks; no USDr moves since the gas price and value are zero
         pre_execution::validate_against_state_and_deduct_caller::<_, Self::Error>(evm.ctx())?;

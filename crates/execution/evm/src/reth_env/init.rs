@@ -27,7 +27,6 @@ use reth_provider::{
 use reth_prune_types::PruneModes;
 use reth_stages::{sets::DefaultStages, PipelineBuilder, PipelineTarget, StageId};
 use reth_static_file::StaticFileProducer;
-use reth_trie_db::ChangesetCache;
 use std::{path::Path, sync::Arc};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
@@ -223,7 +222,6 @@ impl RethEnv {
             payload_processor,
             tree_config,
             ancestor_trie_cache: Arc::new(parking_lot::Mutex::new(None)),
-            changeset_cache: ChangesetCache::new(),
             #[cfg(feature = "archive-replay")]
             canonical_root_oracle: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "archive-replay")]
@@ -366,7 +364,7 @@ impl RethEnv {
 
     /// Build reth's `TreeConfig` from the engine arguments, without the persistence threshold.
     ///
-    /// reth 2.0 has a second threshold, the persistence backpressure threshold (default 16), and
+    /// reth has a second threshold, the persistence backpressure threshold (default 16), and
     /// `EngineArgs::tree_config` debug-asserts that it is above the persistence threshold. Both
     /// values are only read by reth's engine tree, which we do not run: our own
     /// `PersistenceState` owns the persistence threshold and takes it from the engine arguments
@@ -374,12 +372,14 @@ impl RethEnv {
     /// `persistence_threshold` (`rayls-replay` uses 512) then cannot trip that assert in a debug
     /// or test build.
     ///
-    /// Checked on reth v2.0.0, check again on the next reth upgrade:
+    /// Checked on reth v2.3.0, check again on the next reth upgrade:
     /// - This config is also given to `PayloadProcessor`. Neither it nor the code it starts reads
     ///   the two thresholds. Only `engine/tree/src/tree/mod.rs` does.
-    /// - Raising the backpressure threshold through `EngineArgs` does not help: `tree_config` sets
-    ///   the persistence threshold first, and the assert runs inside that setter while the
-    ///   backpressure value is still the default.
+    /// - Since reth 2.3 the backpressure threshold is optional and defaults to at least two times
+    ///   the persistence threshold, and `tree_config` sets it first. So the assert can only trip
+    ///   when `--engine.persistence-backpressure-threshold` is given and is not above the
+    ///   persistence threshold. Building the config with the default persistence threshold keeps
+    ///   that case out as well.
     pub(crate) fn engine_tree_config(engine: &EngineArgs) -> reth_engine_primitives::TreeConfig {
         EngineArgs { persistence_threshold: DEFAULT_PERSISTENCE_THRESHOLD, ..engine.clone() }
             .tree_config()

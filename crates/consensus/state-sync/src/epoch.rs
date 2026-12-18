@@ -65,6 +65,8 @@ pub fn epoch_committee_valid(epoch_rec: &EpochRecord, committee: &[BlsPublicKey]
                 // A record may omit a few members that were booted, never most of them: its
                 // committee must still be a super-majority of the one we derived, or a
                 // bogus record with a handful of signers would pass the subset check below.
+                // This counts listed keys, not distinct ones: a record that repeats a key is
+                // refused by `EpochRecord::verify_with_cert`, which every caller also runs.
                 false
             } else {
                 let derived: HashSet<&BlsPublicKey> = committee.iter().collect();
@@ -972,6 +974,55 @@ mod tests {
         }
         let (r5, c5) = &chain[5];
         assert!(epoch_record_valid(&chain_db, 5, r5, c5));
+    }
+
+    /// One committee member cannot vouch for a record alone by listing its own key several
+    /// times: the repeats would make up the quorum, since that is counted over the record's own
+    /// committee, and a committee shorter than the derived one is allowed in case members were
+    /// booted.
+    #[test]
+    fn record_validation_rejects_a_record_that_repeats_one_key() {
+        let fixture = CommitteeFixture::builder(MemDatabase::default)
+            .randomize_ports(true)
+            .committee_size(NonZeroUsize::new(4).unwrap())
+            .build();
+        let configs: Vec<_> = fixture.authorities().map(|a| a.consensus_config()).collect();
+        let signers: Vec<_> = configs.iter().map(|c| c.key_config()).collect();
+        let chain = multi_signed_chain(&signers, 2);
+        let db = MemDatabase::default();
+        for (record, cert) in &chain {
+            db.save_epoch_record_with_cert(record, cert).unwrap();
+        }
+
+        // Member 0 alone: its key three times (a super-majority of the four derived), its own
+        // signature three times, and a next committee of its choosing.
+        let rogue = signers[0];
+        let key = rogue.public_key();
+        let forged = EpochRecord {
+            epoch: 2,
+            committee: vec![key; 3],
+            next_committee: vec![key],
+            parent_hash: chain[1].0.digest(),
+            ..Default::default()
+        };
+        let signature = forged.sign_vote(rogue).signature;
+        let aggregate = BlsAggregateSignature::aggregate(&[signature; 3], true).expect("aggregate");
+        let mut signed_authorities = roaring::RoaringBitmap::new();
+        signed_authorities.insert_range(0..3);
+        let cert = EpochCertificate {
+            epoch_hash: forged.digest(),
+            signature: aggregate.to_signature(),
+            signed_authorities,
+        };
+
+        // Every other check passes, so only the repeated key can be what refuses it.
+        assert_eq!(forged.parent_hash, chain[1].0.digest(), "the forgery anchors to its parent");
+        assert!(
+            epoch_committee_valid(&forged, &chain[1].0.next_committee),
+            "the forgery's committee passes the subset check",
+        );
+        assert!(!forged.verify_with_cert(&cert), "a repeated key must not count as more signers");
+        assert!(!epoch_record_valid(&db, 2, &forged, &cert), "one member cannot certify a record");
     }
 
     /// A four-validator record chain with records 0 and 1 on disk and a hole at 2 that no peer

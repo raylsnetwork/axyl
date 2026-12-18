@@ -7,6 +7,7 @@ use handler::RequestHandler;
 pub use message::{admission_classes, WorkerRequest, WorkerResponse};
 use message::{WorkerGossip, WorkerRPCError};
 use rayls_consensus_network::{
+    admission::RequestPermits,
     error::NetworkError,
     types::{NetworkEvent, NetworkHandle, NetworkResult},
     GossipMessage, Penalty, ResponseChannel,
@@ -22,11 +23,15 @@ use rayls_infrastructure_types::{
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::{oneshot, Semaphore};
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 pub(crate) mod error;
 pub(crate) mod handler;
 pub(crate) mod message;
+#[cfg(test)]
+mod report_batch_tests;
+#[cfg(test)]
+mod submit_txns_tests;
 
 /// Request type of the worker network.
 pub(crate) type Req = WorkerRequest;
@@ -42,10 +47,16 @@ const MAX_CONCURRENT_BATCH_REQUESTS: usize = 32;
 
 /// Cap on concurrently admitted inbound transaction submits.
 ///
-/// Each submit recovers signers on the shared rayon pool that batch validation also uses, so an
-/// unbounded burst would starve consensus; excess submits are shed back to the sender, which
-/// retries the next validator.
+/// Each submit recovers signers on the dedicated forwarded-recovery pool, so an unbounded burst
+/// would still queue recovery faster than that small pool drains; excess submits are shed back to
+/// the sender, which retries the next validator.
 const MAX_CONCURRENT_SUBMIT_TXNS: usize = 16;
+
+/// Most transactions one forwarded submit may carry, shared by the forwarder and the receiver. The
+/// forwarder chunks to this cap (`engine/txn_forwarder.rs`) to bound per-message receiver work
+/// independently of wire size; the receiver refuses a larger submit before recovery and penalizes
+/// the sender. Changing it is a wire change, since a receiver penalizes any submit above its cap.
+pub const MAX_SUBMIT_TXNS_ENTRIES: usize = 2_000;
 
 /// Encoded size of a [`WorkerRequest::SubmitTxns`] carrying nothing: the envelope every direct
 /// submit pays on top of its transaction bytes.
@@ -125,6 +136,7 @@ impl WorkerNetworkHandle {
                 "Got wrong response, not a submit txns response!".to_string(),
             )),
             WorkerResponse::Error(WorkerRPCError(s)) => Err(NetworkError::RPCError(s)),
+            WorkerResponse::Busy => Err(NetworkError::PeerBusy),
         }
     }
 
@@ -201,6 +213,7 @@ impl WorkerNetworkHandle {
                 "Got wrong response, not a report batch is submit txns!".to_string(),
             )),
             WorkerResponse::Error(WorkerRPCError(s)) => Err(NetworkError::RPCError(s)),
+            WorkerResponse::Busy => Err(NetworkError::PeerBusy),
         }
     }
 
@@ -274,6 +287,7 @@ impl WorkerNetworkHandle {
                 "Got wrong response, not a request batches is submit txns!".to_string(),
             )),
             WorkerResponse::Error(WorkerRPCError(s)) => Err(NetworkError::RPCError(s)),
+            WorkerResponse::Busy => Err(NetworkError::PeerBusy),
         }
     }
 
@@ -372,7 +386,7 @@ pub struct WorkerNetwork<DB, Events> {
     network_handle: WorkerNetworkHandle,
     /// Request handler to process requests and return responses.
     request_handler: RequestHandler<DB>,
-    /// Bounds concurrent inbound submit fan-out onto the shared rayon pool.
+    /// Bounds concurrent inbound submit fan-out onto the dedicated forwarded-recovery pool.
     submit_permits: Arc<Semaphore>,
 }
 
@@ -411,9 +425,9 @@ where
     /// Dispatch one network event to a task so the event loop never blocks on handling.
     fn process_network_event(&self, event: NetworkEvent<Req, Res>) {
         match event {
-            NetworkEvent::Request { peer, request, channel, cancel, permits: _ } => match request {
+            NetworkEvent::Request { peer, request, channel, cancel, permits } => match request {
                 WorkerRequest::ReportBatch { sealed_batch } => {
-                    self.process_report_batch(peer, sealed_batch, channel, cancel);
+                    self.process_report_batch(peer, sealed_batch, permits, channel);
                 }
                 WorkerRequest::RequestBatches { batch_digests, max_response_size } => {
                     self.process_request_batches(
@@ -429,7 +443,7 @@ where
                     warn!(target: "worker::network", "worker application received unexpected peer exchange message");
                 }
                 WorkerRequest::SubmitTxns { transactions } => {
-                    self.process_submit_txns(transactions, channel, cancel);
+                    self.process_submit_txns(peer, transactions, channel);
                 }
             },
             NetworkEvent::Gossip(msg, gossip_source) => {
@@ -453,38 +467,57 @@ where
     /// Spawns a task that admits them to the pool and replies with the stale hashes, so the sender
     /// can prune what has already executed instead of re-forwarding it. Any connected peer may
     /// submit (observers are not committee members, so there is no membership gate to apply) and
-    /// pool validation still rejects anything invalid; signer recovery hops to the blocking pool
-    /// inside `submit_forwarded_txns`, so a flood cannot stall the network task.
+    /// pool validation still rejects anything invalid; signer recovery hops off the network task to
+    /// a dedicated pool inside `submit_forwarded_txns`, so a flood cannot stall it and its signer
+    /// recovery is held to that pool's few threads.
     fn process_submit_txns(
         &self,
+        peer: BlsPublicKey,
         transactions: Vec<Bytes>,
         channel: ResponseChannel<WorkerResponse>,
-        cancel: oneshot::Receiver<()>,
     ) {
+        // Refuse a submit larger than any honest forwarder sends, before it contends for a permit
+        // or reaches signer recovery, and penalize the sender: no release ever sends more.
+        if transactions.len() > MAX_SUBMIT_TXNS_ENTRIES {
+            self.shed_submit(channel, "submit too large", Some(peer));
+            return;
+        }
+
         // Shed the submit when the inbound fan-out is at capacity: replying with the existing error
         // variant (no wire change) makes the sender retry the next live validator immediately
-        // instead of queueing behind a rayon backlog that would also delay consensus validation.
+        // instead of waiting out a long recovery backlog on the dedicated pool.
         let Ok(permit) = self.submit_permits.clone().try_acquire_owned() else {
-            let network_handle = self.network_handle.clone();
-            self.network_handle.get_task_spawner().spawn_task("submit-txns-shed", async move {
-                let response = WorkerResponse::Error(WorkerRPCError("submit backlog".into()));
-                let _ = network_handle.handle.send_response(response, channel).await;
-            });
+            self.shed_submit(channel, "submit backlog", None);
             return;
         };
 
         let request_handler = self.request_handler.clone();
         let network_handle = self.network_handle.clone();
         self.network_handle.get_task_spawner().spawn_task("process-submit-txns", async move {
-            // hold the permit across the rayon fan-out so the cap bounds concurrent CPU work
+            // Hold the permit across recovery and pool admission, not just until the request is
+            // cancelled: that work runs on blocking threads cancellation cannot abort, so freeing
+            // the permit early would let abandoned-but-running recoveries exceed the cap.
             let _permit = permit;
-            tokio::select! {
-                stale = request_handler.submit_forwarded_txns(transactions) => {
-                    let response = WorkerResponse::SubmitTxns { stale };
-                    let _ = network_handle.handle.send_response(response, channel).await;
-                }
-                // cancel notification from the network layer
-                _ = cancel => (),
+            let stale = request_handler.submit_forwarded_txns(transactions).await;
+            // Always reply: if the sender already gave up, the send just fails.
+            let response = WorkerResponse::SubmitTxns { stale };
+            let _ = network_handle.handle.send_response(response, channel).await;
+        });
+    }
+
+    /// Refuse a submit with an error reply (no wire change), penalizing `offender` if given.
+    fn shed_submit(
+        &self,
+        channel: ResponseChannel<WorkerResponse>,
+        reason: &'static str,
+        offender: Option<BlsPublicKey>,
+    ) {
+        let network_handle = self.network_handle.clone();
+        self.network_handle.get_task_spawner().spawn_task("submit-txns-shed", async move {
+            let response = WorkerResponse::Error(WorkerRPCError(reason.into()));
+            let _ = network_handle.handle.send_response(response, channel).await;
+            if let Some(peer) = offender {
+                network_handle.report_penalty(peer, Penalty::Severe).await;
             }
         });
     }
@@ -492,35 +525,39 @@ where
     /// Process a new reported batch.
     ///
     /// Spawn a task to validate the peer's batch and return a response.
+    /// The task keeps the network's admission `permits` until it ends, so they bound all of a
+    /// report's work: recovery, the store write and the report to the primary.
     fn process_report_batch(
         &self,
         peer: BlsPublicKey,
         sealed_batch: SealedBatch,
+        permits: Option<RequestPermits>,
         channel: ResponseChannel<WorkerResponse>,
-        cancel: oneshot::Receiver<()>,
     ) {
+        // The swarm admits this class, so missing permits are a bug; dropping fails the request.
+        let Some(permits) = permits else {
+            error!(target: "worker::network", %peer, "report-batch request forwarded without permits");
+            return;
+        };
         // clone for spawned tasks
         let request_handler = self.request_handler.clone();
         let network_handle = self.network_handle.clone();
         let task_name = format!("process-report-batch-{}", sealed_batch.digest());
         self.network_handle.get_task_spawner().spawn_task(task_name, async move {
-            tokio::select! {
-                res = request_handler.process_report_batch(&peer, sealed_batch) => {
-                    let response = match res {
-                        Ok(()) => WorkerResponse::ReportBatch,
-                        Err(err) => {
-                            let error = err.to_string();
-                            if let Some(penalty) = err.into() {
-                                network_handle.report_penalty(peer, penalty).await;
-                            }
-                            WorkerResponse::Error(message::WorkerRPCError(error))
-                        }
-                    };
-                    let _ = network_handle.handle.send_response(response, channel).await;
-                },
-                // cancel notification from network layer
-                _ = cancel => (),
-            }
+            // Hold the permits to the end: this task always finishes and replies.
+            let _permits = permits;
+            let response = match request_handler.process_report_batch(&peer, sealed_batch).await {
+                Ok(()) => WorkerResponse::ReportBatch,
+                Err(err) => {
+                    let error = err.to_string();
+                    if let Some(penalty) = err.into() {
+                        network_handle.report_penalty(peer, penalty).await;
+                    }
+                    WorkerResponse::Error(message::WorkerRPCError(error))
+                }
+            };
+            // Always reply: if the sender already gave up, the send just fails.
+            let _ = network_handle.handle.send_response(response, channel).await;
         });
     }
 

@@ -14,7 +14,6 @@ mod uups;
 
 use crate::chainspec::{RaylsHardFork, RaylsHardforks};
 use alloy::primitives::Bytes;
-use alloy_evm::block::StateChangeSource;
 use reth_errors::BlockExecutionError;
 use reth_evm::OnStateHook;
 use reth_revm::{
@@ -29,11 +28,10 @@ use tracing::{info, warn};
 pub(super) fn account_with_code(bytecode: &[u8]) -> RevmAccount {
     let code = Bytecode::new_raw(Bytes::copy_from_slice(bytecode));
     let code_hash = code.hash_slow();
-    RevmAccount {
-        info: AccountInfo { code_hash, code: Some(code), ..Default::default() },
-        status: AccountStatus::Touched,
-        ..Default::default()
-    }
+    let mut account = RevmAccount::default();
+    account.info = AccountInfo { code_hash, code: Some(code), ..Default::default() };
+    account.status = AccountStatus::Touched;
+    account
 }
 
 /// Collect newly activated one-shot migrations and apply them to revm's [`State`].
@@ -49,13 +47,12 @@ pub(super) fn account_with_code(bytecode: &[u8]) -> RevmAccount {
 /// `change()` also keeps an account that is still empty after the migration but got storage
 /// (testnet, AdminTransfer, RLS proxy), where `commit` would destroy it.
 ///
-/// The block executor cannot call this: alloy-evm 0.30 gives it a generic `StateDB`, not a
+/// The block executor cannot call this: alloy-evm gives it a generic `StateDB`, not a
 /// `State`. `RethEnv::build_block_from_batch_payload` calls it before it creates the executor.
 pub(crate) fn apply_activated_migrations<DB: alloy_evm::Database>(
     spec: &impl RaylsHardforks,
     db: &mut State<DB>,
     state_hook: &mut Option<Box<dyn OnStateHook>>,
-    receipt_count: usize,
     parent_number: u64,
     block_number: u64,
 ) -> Result<(), BlockExecutionError>
@@ -66,7 +63,6 @@ where
         spec,
         db,
         state_hook,
-        receipt_count,
         parent_number,
         block_number,
         |db, address| {
@@ -93,7 +89,6 @@ pub(crate) fn apply_activated_migrations_with_commit<DB: alloy_evm::block::State
     spec: &impl RaylsHardforks,
     db: &mut DB,
     state_hook: &mut Option<Box<dyn OnStateHook>>,
-    receipt_count: usize,
     parent_number: u64,
     block_number: u64,
 ) -> Result<(), BlockExecutionError> {
@@ -101,7 +96,6 @@ pub(crate) fn apply_activated_migrations_with_commit<DB: alloy_evm::block::State
         spec,
         db,
         state_hook,
-        receipt_count,
         parent_number,
         block_number,
         |db, address| db.basic(address).map_err(|e| e.to_string()),
@@ -178,7 +172,6 @@ fn run_activated_migrations<DB: alloy_evm::Database>(
     spec: &impl RaylsHardforks,
     db: &mut DB,
     state_hook: &mut Option<Box<dyn OnStateHook>>,
-    receipt_count: usize,
     parent_number: u64,
     block_number: u64,
     load: impl Fn(&mut DB, alloy::primitives::Address) -> Result<Option<AccountInfo>, String>,
@@ -300,7 +293,7 @@ fn run_activated_migrations<DB: alloy_evm::Database>(
         }
 
         if let Some(hook) = state_hook {
-            hook.on_state(StateChangeSource::Transaction(receipt_count), &state);
+            hook.on_state(&state);
         }
 
         write(db, state);
@@ -351,7 +344,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block - 1, block)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block - 1, block)
             .expect("migration should succeed");
 
         // Verify DelegationPool proxy has ERC1967 impl slot set.
@@ -406,7 +399,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block - 1, block)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block - 1, block)
             .expect("migration should succeed");
 
         // cache: the account exists, is empty, and holds the implementation slot
@@ -445,20 +438,13 @@ mod tests {
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
         let mut exact = build_state();
-        apply_activated_migrations(&spec, &mut exact, &mut hook, 0, block - 1, block)
+        apply_activated_migrations(&spec, &mut exact, &mut hook, block - 1, block)
             .expect("migration should succeed");
         exact.merge_transitions(BundleRetention::Reverts);
 
         let mut fallback = build_state();
-        apply_activated_migrations_with_commit(
-            &spec,
-            &mut fallback,
-            &mut hook,
-            0,
-            block - 1,
-            block,
-        )
-        .expect("migration should succeed");
+        apply_activated_migrations_with_commit(&spec, &mut fallback, &mut hook, block - 1, block)
+            .expect("migration should succeed");
         fallback.merge_transitions(BundleRetention::Reverts);
 
         let mut differing: Vec<Address> = exact
@@ -498,7 +484,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block - 1, block)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block - 1, block)
             .expect("migration should succeed");
 
         let info = db.basic(DELEGATION_POOL_IMPL).expect("read").expect("impl account exists");
@@ -516,7 +502,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block - 2, block - 1)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block - 2, block - 1)
             .expect("migration should succeed");
 
         // No accounts should be in cache - migration didn't run.
@@ -531,7 +517,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block, block + 1)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block, block + 1)
             .expect("should succeed");
 
         assert!(
@@ -548,7 +534,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block - 1, block)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block - 1, block)
             .expect("migration should succeed");
 
         // NativeTokenController and FeeAggregator should have proxy bytecode preserved.
@@ -589,7 +575,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block - 1, block)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block - 1, block)
             .expect("should succeed");
 
         assert!(db.cache.accounts.is_empty(), "Eip1559 should not modify any accounts");
@@ -603,7 +589,7 @@ mod tests {
         let mut db = build_state();
         let mut hook: Option<Box<dyn reth_evm::OnStateHook>> = None;
 
-        apply_activated_migrations(&spec, &mut db, &mut hook, 0, block - 1, block)
+        apply_activated_migrations(&spec, &mut db, &mut hook, block - 1, block)
             .expect("should succeed");
 
         // AdminTransfer should have applied (state migration).
@@ -634,7 +620,6 @@ mod tests {
             &spec,
             &mut db,
             &mut hook,
-            0,
             ACTIVATION_BLOCK - 1,
             ACTIVATION_BLOCK,
         )
@@ -665,7 +650,6 @@ mod tests {
             &spec,
             &mut db,
             &mut hook,
-            0,
             ACTIVATION_BLOCK - 2,
             ACTIVATION_BLOCK - 1,
         )
@@ -687,7 +671,6 @@ mod tests {
             &spec,
             &mut db,
             &mut hook,
-            0,
             ACTIVATION_BLOCK,
             ACTIVATION_BLOCK + 1,
         )

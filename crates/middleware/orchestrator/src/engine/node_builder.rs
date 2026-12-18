@@ -43,6 +43,7 @@ impl ExecutionNodeBuilder {
             workers: Vec::default(),
             own_executed_sequence: None,
             in_flight_tracker: rayls_execution_evm::in_flight::InFlightTracker::new(),
+            forwarded_recovery_pool: rayls_batch_validator::ForwardedRecoveryPool::new()?,
         })
     }
 }

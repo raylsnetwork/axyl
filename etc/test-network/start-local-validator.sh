@@ -11,6 +11,10 @@ fi
 export RL_BLS_PASSPHRASE="$RL_BLS_PASSPHRASE"
 export RAYLS_NETWORK="$RAYLS_NETWORK"
 
+# Interface the node metrics (--metrics, --reth-metrics) bind. Default 0.0.0.0 so a Prometheus
+# on another host can scrape them; set METRICS_HOST=127.0.0.1 to keep them on this host only.
+METRICS_HOST="${METRICS_HOST:-0.0.0.0}"
+
 nodeNum="$1"
 if [[ "$nodeNum" == "" ]]; then
     echo -e "Error: You must specify the validator as 'start-local-validator.sh 1'";
@@ -23,7 +27,8 @@ rm -rf "$logFile"
 "$scriptDir/../../target/${BUILD_CONFIG}/rayls-network" node \
             --datadir "$scriptDir/local-validators/validator-$nodeNum" \
             --instance "$nodeNum" \
-            --metrics "127.0.0.1:910$nodeNum" \
+            --metrics "${METRICS_HOST}:$((9100 + nodeNum - 1))" \
+            --reth-metrics "${METRICS_HOST}:$((9200 + nodeNum - 1))" \
             --log.stdout.format log-fmt \
             --full \
             --storage.v2 \

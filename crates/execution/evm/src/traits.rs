@@ -80,6 +80,7 @@ impl<N: NodePrimitives> FullConsensus<N> for RaylsExecution {
         _block: &RecoveredBlock<N::Block>,
         _result: &BlockExecutionResult<N::Receipt>,
         _receipt_root_bloom: Option<ReceiptRootBloom>,
+        _block_access_list_hash: Option<rayls_infrastructure_types::B256>,
     ) -> Result<(), ConsensusError> {
         Ok(())
     }
@@ -119,6 +120,7 @@ impl PayloadTypes for DefaultEthPayloadTypes {
         block: SealedBlock<
             <<Self::BuiltPayload as BuiltPayload>::Primitives as NodePrimitives>::Block,
         >,
+        _bal: Option<rayls_infrastructure_types::Bytes>,
     ) -> Self::ExecutionData {
         let (payload, sidecar) =
             ExecutionPayload::from_block_unchecked(block.hash(), &block.into_block());

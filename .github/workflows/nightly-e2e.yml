@@ -72,6 +72,10 @@ jobs:
           - restarts::test_restarts_lagged_delayed
           - epochs::test_epoch_boundary
           - epochs::test_epoch_sync
+        include:
+          # needs the test-only certificate gossip drop hook in the node binary
+          - test: missing_parent::lost_parent_certificate_is_fetched_within_a_few_max_header_delays
+            cargo_flags: --features cert-gossip-drop-hook
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -91,4 +95,4 @@ jobs:
           cache-on-failure: true
 
       - name: Run ${{ matrix.test }}
-        run: cargo test -p e2e-tests --test it ${{ matrix.test }} -- --ignored --exact --test-threads 1
+        run: cargo test -p e2e-tests ${{ matrix.cargo_flags }} --test it ${{ matrix.test }} -- --ignored --exact --test-threads 1

@@ -7,7 +7,7 @@ use assert_matches::assert_matches;
 use rayls_batch_builder::{
     test_utils::execute_test_batch, BatchBuilder, BatchBuilderConfig, OwnWatermarkReceiver,
 };
-use rayls_batch_validator::BatchValidator;
+use rayls_batch_validator::{BatchValidator, ForwardedRecoveryPool};
 use rayls_consensus_worker::{
     metrics::WorkerMetrics, test_utils::TestMakeBlockQuorumWaiter, Worker, WorkerNetworkHandle,
 };
@@ -168,6 +168,7 @@ async fn test_make_batch_el_to_cl() {
         BaseFeeContainer::default(),
         0,
         ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+        ForwardedRecoveryPool::new().unwrap(),
     );
 
     let valid_batch_result = batch_validator.validate_batch(&sealed_batch).await;
@@ -363,6 +364,7 @@ async fn test_batch_builder_produces_valid_batches() {
         BaseFeeContainer::default(),
         0,
         ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+        ForwardedRecoveryPool::new().unwrap(),
     );
 
     let valid_batch_result = batch_validator.validate_batch(&first_batch).await;
@@ -585,6 +587,7 @@ async fn test_canonical_notification_updates_pool() {
         BaseFeeContainer::default(),
         0,
         ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+        ForwardedRecoveryPool::new().unwrap(),
     );
 
     // Drain and ack the batches the builder produces until both pending txs are sealed in flight.

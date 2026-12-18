@@ -826,3 +826,33 @@ async fn an_unreachable_peer_does_not_hide_busy_answers() {
         }
     }
 }
+
+/// Peers that all have nothing to send still lead to the stale-session fallback while a
+/// certificate is missing, in either node mode.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn empty_answers_for_a_missing_certificate_reach_the_stale_session_fallback() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).randomize_ports(true).build();
+    let peers = fixture.committee().size() - 1;
+    // Nothing is garbage collected in this test, so the fallback asks from round 0.
+    let gc_round = 0;
+
+    for (mode, threshold) in [
+        (NodeMode::CvvActive, STALE_SKIP_ROUNDS_FALLBACK_THRESHOLD),
+        (NodeMode::CvvInactive, STALE_SKIP_ROUNDS_CATCHUP_THRESHOLD),
+    ] {
+        let mut fetcher = FetcherUnderTest::start(&fixture, vec![], mode).await;
+        // Each fetch round asks every peer, one at a time when active, at once when catching up.
+        'rounds: for fetch_round in 0..=threshold {
+            for _ in 0..peers {
+                let (request, reply) = fetcher.next_request().await;
+                let (lower_bound, _) = request.get_bounds(max_skip_rounds(), |_| true).unwrap();
+                if fetch_round == threshold {
+                    assert_eq!(lower_bound, gc_round, "{mode:?}: no fallback");
+                    break 'rounds;
+                }
+                assert_eq!(lower_bound, STORED_ROUND, "{mode:?}: fallback too early");
+                let _ = reply.send(Ok(PrimaryResponse::RequestedCertificates(vec![])));
+            }
+        }
+    }
+}

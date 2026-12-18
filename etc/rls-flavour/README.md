@@ -7,7 +7,7 @@ USDr stays the only native token; a transaction signed for the chain's own id wo
 today. Plain MetaMask on the RLS chain id shows RLS as the native coin, its Send button moves RLS,
 dapps see the user's own address, and nothing needs a relayer, approval or gas station.
 
-**Status: proof of concept, not for merge.** Built on axyl `main` (`60a1485`, reth 2.0 / revm 36). Every check below ran
+**Status: proof of concept, not for merge.** Built on axyl `main` (`6020d2c`, reth 2.3). Every check below ran
 on a fresh local 4-validator chain built from this branch, with the real rate of ~552 RLS per USDr.
 
 ![MetaMask key screens](demo/key-screens.png)
@@ -60,7 +60,7 @@ The genesis is chain 487, so `RAYLS_NETWORK` must be `local`. The keys in the sc
 public dev keys. `demo/record-metamask.mjs` drives MetaMask with Playwright. The extension path and
 `demo/test-dapp.html` (served on `127.0.0.1:5199`) are set inside it.
 
-## Results (re-run 2026-12-10 on `72dc9f3`, after the reth 2.0 merge)
+## Results (re-run 2026-12-18 after merging main's reth 2.3; same results as on reth 2.0)
 
 The observer re-sync and the real-MetaMask run are from 2026-11-11, before the merge; they
 were not re-run. Everything else below ran again on a fresh chain.
@@ -92,7 +92,7 @@ were not re-run. Everything else below ran again on a fresh chain.
 | | Observer wiped and re-synced from genesis (2026-11-11) | All 71 non-empty blocks identical (58 with RLS txs, 157 RLS txs incl. 7 type-4, 8 mixed blocks) |
 | Tracing | `debug_traceTransaction` of an RLS-flavour tx | Same gas as the receipt (34,182) |
 | | `eth_estimateGas` vs actual (`approve`) | 51,674 vs 51,282 |
-| Tests | `cargo test --release -p rayls-execution-evm --lib` | 268 passed (246 from main + 22 new: RLS chain ids, the pause slot, `rls_gas` pricing, max-fee affordability, refusals (pause, contract/precompile recipient, type-4 value), the chain id and base fee restored for a USDr tx after an RLS one, RLS conservation through `transact_raw` for a send, a revert, a gas refund and a failed debit (with and without the journal-reset fork), the pool's stateless checks matching reth's on 7 malformed txs, and who is exempt from the RLS-scaled minimum tip) |
+| Tests | `cargo test --release -p rayls-execution-evm --lib` | 270 passed (248 from main + 22 new: RLS chain ids, the pause slot, `rls_gas` pricing, max-fee affordability, refusals (pause, contract/precompile recipient, type-4 value), the chain id and base fee restored for a USDr tx after an RLS one, RLS conservation through `transact_raw` for a send, a revert, a gas refund and a failed debit (with and without the journal-reset fork), the pool's stateless checks matching reth's on 7 malformed txs, and who is exempt from the RLS-scaled minimum tip) |
 | | `review-checks.sh` (review fixes on #386, all rounds) | 17/17 |
 
 ### Real MetaMask

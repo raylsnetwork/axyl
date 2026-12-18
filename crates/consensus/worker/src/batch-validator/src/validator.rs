@@ -3,7 +3,7 @@
 use rayls_execution_evm::{
     bytes_to_txn, chainspec::RaylsHardforks, recover_pooled_transaction,
     recover_signed_transaction, reth_env::RethEnv, EthPooledTransaction, FixedBytes, PoolErrorKind,
-    PoolTransaction as _, WorkerTxPool,
+    PoolTransaction as _, WorkerTxPool, MIN_TRANSACTION_GAS,
 };
 use rayls_infrastructure_types::{
     fxhash_slot_digest, gas_accumulator::BaseFeeContainer, legacy_slot_digest, max_batch_size,
@@ -13,6 +13,7 @@ use rayls_infrastructure_types::{
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 
 use dashmap::DashMap;
+use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
 /// Result alias for batch validation.
@@ -22,15 +23,46 @@ type BatchValidationResult<T> = Result<T, BatchValidationError>;
 /// than it saves.
 const PARALLEL_PARSE_THRESHOLD: usize = 100;
 
+/// Most forwarded-recovery threads (unpinned): signer recovery uses at most 2 cores (~50k tx/s).
+const FORWARDED_RECOVERY_THREADS: usize = 2;
+
+/// Node-scoped pool for forwarded-submit signer recovery, apart from the global rayon pool.
+#[derive(Clone, Debug)]
+pub struct ForwardedRecoveryPool(Arc<rayon::ThreadPool>);
+
+impl ForwardedRecoveryPool {
+    /// Build the pool, never larger than the global rayon pool (`available_parallelism() - 2`).
+    pub fn new() -> Result<Self, rayon::ThreadPoolBuildError> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(2).clamp(1, FORWARDED_RECOVERY_THREADS));
+        Self::with_threads(threads)
+    }
+
+    /// Build the pool with a fixed number of threads.
+    fn with_threads(threads: usize) -> Result<Self, rayon::ThreadPoolBuildError> {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("submit-recover-{i}"))
+            .build()
+            .map(|pool| Self(Arc::new(pool)))
+    }
+}
+
 /// Recover signers for forwarded transactions, in parallel once the batch is large enough.
 ///
 /// Invalid encodings are dropped; the pool validates the rest and reports any that are stale.
-fn recover_forwarded_txns<T: AsRef<[u8]> + Sync>(txs_bytes: &[T]) -> Vec<EthPooledTransaction> {
-    if txs_bytes.len() < PARALLEL_PARSE_THRESHOLD {
-        txs_bytes.iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
-    } else {
-        txs_bytes.par_iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
-    }
+fn recover_forwarded_txns<T: AsRef<[u8]> + Sync>(
+    pool: &rayon::ThreadPool,
+    txs_bytes: &[T],
+) -> Vec<EthPooledTransaction> {
+    // On the dedicated pool for every size, so the thread bound holds for small submits too.
+    pool.install(|| {
+        if txs_bytes.len() < PARALLEL_PARSE_THRESHOLD {
+            txs_bytes.iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
+        } else {
+            txs_bytes.par_iter().filter_map(|bytes| bytes_to_txn(bytes.as_ref()).ok()).collect()
+        }
+    })
 }
 
 /// Validator for peer batches and the dispatch gate for inbound transactions.
@@ -54,6 +86,8 @@ pub struct BatchValidator {
     validated_batches: DashMap<FixedBytes<32>, u64>,
     /// Block gas limit.
     gas_limit: u64,
+    /// Node-scoped pool forwarded-submit signer recovery runs on, shared across epochs.
+    recovery_pool: ForwardedRecoveryPool,
 }
 
 #[async_trait::async_trait]
@@ -93,9 +127,24 @@ impl BatchValidation for BatchValidator {
         // obtain info for validation
         let transactions = batch.transactions();
 
+        // refuse an over-count batch before recovering anything
+        self.validate_batch_tx_count(transactions)?;
+
         self.validate_batch_size_bytes(transactions, batch.epoch)?;
 
-        let decoded_txs = self.decode_transactions(transactions, digest)?;
+        // Recover signers off the async runtime. A drop cannot stop a blocking task, so the task
+        // watches `caller_rx`: if this future is dropped, `caller_rx` goes with it and recovery
+        // stops at the next transaction rather than running on unowned.
+        let (caller_tx, _caller_rx) = tokio::sync::oneshot::channel::<()>();
+        let txs = transactions.clone();
+        let decoded_txs = tokio::task::spawn_blocking(move || {
+            Self::decode_transactions(&txs, digest, &caller_tx)
+        })
+        .await
+        .map_err(|e| {
+            warn!(target: "worker::validator", ?e, "batch recovery task did not complete");
+            BatchValidationError::Internal(format!("join error: {e}"))
+        })??;
 
         self.validate_no_blob_txs(&decoded_txs)?;
 
@@ -208,16 +257,20 @@ impl BatchValidation for BatchValidator {
             return Vec::new();
         };
         // Recover signers off the runtime; the owned Vec moves straight into the blocking task.
-        let parsed =
-            match tokio::task::spawn_blocking(move || recover_forwarded_txns(&tx_bytes)).await {
-                Ok(parsed) => parsed,
-                // A cancelled blocking task means runtime teardown; ack nothing so the sender keeps
-                // the transactions and retries.
-                Err(e) => {
-                    warn!(target: "worker::validator", ?e, "signer recovery task did not complete");
-                    return Vec::new();
-                }
-            };
+        let recovery_pool = self.recovery_pool.clone();
+        let parsed = match tokio::task::spawn_blocking(move || {
+            recover_forwarded_txns(&recovery_pool.0, &tx_bytes)
+        })
+        .await
+        {
+            Ok(parsed) => parsed,
+            // A cancelled blocking task means runtime teardown; ack nothing so the sender keeps
+            // the transactions and retries.
+            Err(e) => {
+                warn!(target: "worker::validator", ?e, "signer recovery task did not complete");
+                return Vec::new();
+            }
+        };
         // Admit to the pool off the async runtime. reth's `add_transactions` takes a blocking
         // `parking_lot` write lock; under a forwarded-txn flood, enough concurrent submits would
         // park every tokio worker on that lock and starve the runtime (a network-wide freeze). Run
@@ -249,6 +302,7 @@ impl BatchValidator {
         base_fee: BaseFeeContainer,
         epoch: Epoch,
         gas_limit: u64,
+        recovery_pool: ForwardedRecoveryPool,
     ) -> Self {
         Self {
             reth_env,
@@ -258,6 +312,7 @@ impl BatchValidator {
             epoch,
             validated_batches: Default::default(),
             gas_limit,
+            recovery_pool,
         }
     }
 
@@ -283,18 +338,40 @@ impl BatchValidator {
         Ok(())
     }
 
+    /// Refuse more transactions than the gas limit pays for, before any signer recovery. Every
+    /// transaction costs at least `MIN_TRANSACTION_GAS`, so an honest batch never trips this.
+    fn validate_batch_tx_count(&self, transactions: &[Bytes]) -> BatchValidationResult<()> {
+        let max = self.gas_limit / MIN_TRANSACTION_GAS;
+        if transactions.len() as u64 > max {
+            return Err(BatchValidationError::TooManyTransactions {
+                count: transactions.len(),
+                max,
+            });
+        }
+        Ok(())
+    }
+
     /// Decode transactions to ensure encode/decode is valid.
     ///
     /// The decoded transactions are then used to validate max batch gas.
+    /// `caller_tx` is checked before each transaction: once it is closed the caller is gone and
+    /// nobody waits for the result, so recovery stops and returns `Internal`.
     #[inline]
     fn decode_transactions(
-        &self,
-        transactions: &Vec<Bytes>,
+        transactions: &[Bytes],
         digest: BlockHash,
+        caller_tx: &tokio::sync::oneshot::Sender<()>,
     ) -> BatchValidationResult<Vec<TransactionSigned>> {
         transactions
             .par_iter()
-            .map(|tx| Self::recover_and_validate(tx, digest))
+            .map(|tx| {
+                // The caller can drop right after this check; each rayon worker then finishes at
+                // most the one recovery it started, and the next check stops it.
+                if caller_tx.is_closed() {
+                    return Err(BatchValidationError::Internal("caller dropped".into()));
+                }
+                Self::recover_and_validate(tx, digest)
+            })
             .collect::<BatchValidationResult<Vec<_>>>()
     }
 
@@ -439,7 +516,12 @@ mod tests {
         U256,
     };
     use serial_test::serial;
-    use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
+    use std::{
+        path::Path,
+        str::FromStr,
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
     use tempfile::TempDir;
 
     // Pinned-mapping tests for committee-slot dispatch. If rustc-hash changes
@@ -536,6 +618,7 @@ mod tests {
             BaseFeeContainer::default(),
             0,
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+            test_recovery_pool(),
         );
 
         let digest = validator.slot_digest(&FIXED_TX_BYTES, validator.next_block());
@@ -626,6 +709,7 @@ mod tests {
             BaseFeeContainer::default(),
             0,
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+            test_recovery_pool(),
         );
 
         // tx_pool=None short-circuits before any slot computation, so even a too-short tx
@@ -708,6 +792,7 @@ mod tests {
             BaseFeeContainer::default(),
             0,
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+            test_recovery_pool(),
         );
 
         // INVARIANT: under sender affinity a gossip message is dropped before it is examined.
@@ -780,6 +865,11 @@ mod tests {
         validator: BatchValidator,
     }
 
+    /// A one-thread recovery pool for tests.
+    fn test_recovery_pool() -> ForwardedRecoveryPool {
+        ForwardedRecoveryPool::with_threads(1).unwrap()
+    }
+
     /// Create an instance of block validator for tests.
     async fn test_tools(path: &Path, task_manager: &TaskManager) -> TestTools {
         // genesis with default TransactionFactory funded
@@ -794,6 +884,7 @@ mod tests {
             BaseFeeContainer::default(),
             0,
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+            test_recovery_pool(),
         );
         let valid_batch = next_valid_sealed_batch(chain);
 
@@ -916,9 +1007,14 @@ mod tests {
             received_at,
         };
 
-        let decoded_txs = validator
-            .decode_transactions(invalid_batch.transactions(), invalid_batch.digest())
-            .expect("txs decode correctly");
+        // a caller that still waits for the result
+        let (caller_tx, _caller_rx) = tokio::sync::oneshot::channel();
+        let decoded_txs = BatchValidator::decode_transactions(
+            invalid_batch.transactions(),
+            invalid_batch.digest(),
+            &caller_tx,
+        )
+        .expect("txs decode correctly");
 
         assert_matches!(
             validator.validate_batch_gas(&decoded_txs),
@@ -974,9 +1070,14 @@ mod tests {
             received_at,
         };
 
-        let decoded_txs = validator
-            .decode_transactions(invalid_batch.transactions(), invalid_batch.digest())
-            .expect("txs decode correctly");
+        // a caller that still waits for the result
+        let (caller_tx, _caller_rx) = tokio::sync::oneshot::channel();
+        let decoded_txs = BatchValidator::decode_transactions(
+            invalid_batch.transactions(),
+            invalid_batch.digest(),
+            &caller_tx,
+        )
+        .expect("txs decode correctly");
 
         assert_matches!(
             validator.validate_batch_gas(&decoded_txs),
@@ -1099,6 +1200,109 @@ mod tests {
 
     #[serial]
     #[tokio::test]
+    async fn test_invalid_batch_too_many_transactions_refused_before_recovery() {
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let TestTools { valid_batch, mut validator } =
+            test_tools(tmp_dir.path(), &task_manager).await;
+        let (mut batch, _) = valid_batch.split();
+        validator.gas_limit = 2 * MIN_TRANSACTION_GAS;
+
+        // undecodable entries: a count refusal proves no signer was recovered
+        let bad: Bytes = b"this is a bad tx".to_vec().into();
+        batch.transactions = vec![bad.clone(); 3];
+        assert_matches!(
+            validator.validate_batch(&batch.clone().seal_slow()).await,
+            Err(BatchValidationError::TooManyTransactions { count: 3, max: 2 })
+        );
+
+        // at the cap, the batch reaches recovery
+        batch.transactions = vec![bad; 2];
+        assert_matches!(
+            validator.validate_batch(&batch.clone().seal_slow()).await,
+            Err(BatchValidationError::RecoverTransaction(_, _))
+        );
+    }
+
+    /// Once the caller is gone, recovery stops: undecodable entries end in `Internal`, not in the
+    /// `RecoverTransaction` a recovery attempt would give.
+    #[serial]
+    #[test]
+    fn test_decode_transactions_stops_once_caller_is_gone() {
+        let bad: Bytes = b"this is a bad tx".to_vec().into();
+        let txs = vec![bad; 1_000];
+        let digest = BlockHash::ZERO;
+
+        // the caller still waits: recovery is attempted
+        let (caller_tx, caller_rx) = tokio::sync::oneshot::channel();
+        assert_matches!(
+            BatchValidator::decode_transactions(&txs, digest, &caller_tx),
+            Err(BatchValidationError::RecoverTransaction(_, _))
+        );
+
+        // the caller is gone: nothing is recovered
+        drop(caller_rx);
+        assert_matches!(
+            BatchValidator::decode_transactions(&txs, digest, &caller_tx),
+            Err(BatchValidationError::Internal(_))
+        );
+    }
+
+    /// Hold every global rayon worker until the returned senders are dropped.
+    fn hold_global_rayon_workers() -> Vec<mpsc::SyncSender<()>> {
+        let workers = rayon::current_num_threads();
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut release = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(0);
+            release.push(release_tx);
+            let started = started_tx.clone();
+            rayon::spawn(move || {
+                let _ = started.send(());
+                let _ = release_rx.recv();
+            });
+        }
+        for _ in 0..workers {
+            started_rx.recv_timeout(Duration::from_secs(10)).expect("every rayon worker is held");
+        }
+        release
+    }
+
+    /// Signer recovery must not hold the async runtime thread: with every rayon worker busy, a
+    /// timer on a single-thread runtime still fires while a batch waits for recovery.
+    #[serial]
+    #[tokio::test]
+    async fn test_batch_recovery_does_not_block_the_async_runtime() {
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let TestTools { valid_batch, validator } = test_tools(tmp_dir.path(), &task_manager).await;
+        let validator = Arc::new(validator);
+
+        let release = hold_global_rayon_workers();
+        let (fired_tx, fired_rx) = mpsc::channel();
+        // release the held workers once the timer fires, or after 10 s if it never does
+        let watchdog = std::thread::spawn(move || {
+            let fired = fired_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            drop(release);
+            fired
+        });
+
+        let validation = tokio::spawn(async move { validator.validate_batch(&valid_batch).await });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = fired_tx.send(());
+        });
+        let result = validation.await.expect("validation task");
+        let fired = tokio::task::spawn_blocking(move || watchdog.join().expect("watchdog"))
+            .await
+            .expect("watchdog join");
+
+        assert!(fired, "a 50 ms timer could not fire while batch recovery waited for rayon");
+        assert!(result.is_ok(), "the batch is valid: {result:?}");
+    }
+
+    #[serial]
+    #[tokio::test]
     async fn test_invalid_batch_decode_transactions() {
         let tmp_dir = TempDir::new().unwrap();
         let task_manager = TaskManager::default();
@@ -1204,6 +1408,7 @@ mod tests {
             BaseFeeContainer::default(),
             0,
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+            test_recovery_pool(),
         );
 
         // two transactions from one sender at consecutive nonces
@@ -1274,6 +1479,7 @@ mod tests {
             BaseFeeContainer::default(),
             0,
             ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+            test_recovery_pool(),
         );
 
         let value = U256::from(1);
@@ -1301,5 +1507,57 @@ mod tests {
         let stale = validator.submit_forwarded_txns(payloads).await;
 
         assert_eq!(stale, vec![*stale_tx.hash()], "only the nonce-too-low tx is reported stale");
+    }
+
+    /// Forwarded signer recovery runs on the validator's own pool for every submit size.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forwarded_txn_recovery_runs_on_the_validator_recovery_pool() {
+        // Legacy, every field empty, v=27, r=1, s=1: no key needed, and recovery succeeds.
+        let forged =
+            Bytes::from_static(&[0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x01, 0x01]);
+        assert!(bytes_to_txn(&forged).is_ok(), "the forged entry recovers a signer");
+
+        let tmp_dir = TempDir::new().unwrap();
+        let task_manager = TaskManager::default();
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let reth_env =
+            RethEnv::new_for_temp_chain(chain, tmp_dir.path(), &task_manager, None).await.unwrap();
+        let tx_pool = reth_env.init_txn_pool().unwrap();
+        let recovery_pool = test_recovery_pool();
+        let validator = BatchValidator::new(
+            reth_env,
+            Some(tx_pool),
+            0,
+            BaseFeeContainer::default(),
+            0,
+            ETHEREUM_BLOCK_GAS_LIMIT_56BITS,
+            recovery_pool.clone(),
+        );
+
+        // Below and above the parallel threshold, so both recovery branches are covered.
+        for entries in [1, PARALLEL_PARSE_THRESHOLD * 10] {
+            // Hold the pool's only thread until `release` is dropped.
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            recovery_pool.0.spawn(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            tokio::time::timeout(Duration::from_secs(10), started_rx)
+                .await
+                .expect("the recovery thread is held")
+                .unwrap();
+
+            let mut submit = validator.submit_forwarded_txns(vec![forged.clone(); entries]);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut submit).await.is_err(),
+                "{entries}-entry recovery finished without the validator's held recovery pool"
+            );
+            drop(release);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), submit).await.is_ok(),
+                "{entries}-entry recovery did not finish once its pool was free"
+            );
+        }
     }
 }

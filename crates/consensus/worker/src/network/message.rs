@@ -20,13 +20,19 @@ pub enum WorkerGossip {
     Txn(Vec<Bytes>),
 }
 
-/// The classes the worker network admits, with their values from `sync_config`. None yet.
+/// The classes the worker network admits, with their values from `sync_config`.
 ///
 /// Handed to the worker swarm when it is built. A new class adds its entry here, the
 /// requests it covers in `WorkerRequest::admission_class`, and a busy answer on
 /// `WorkerResponse`, after every variant older nodes know.
-pub fn admission_classes(_sync_config: &SyncConfig) -> Vec<(AdmissionClass, ClassValues)> {
-    Vec::new()
+pub fn admission_classes(sync_config: &SyncConfig) -> Vec<(AdmissionClass, ClassValues)> {
+    vec![(
+        AdmissionClass::ReportedBatches,
+        ClassValues {
+            jobs_per_peer: sync_config.max_report_batch_jobs_per_peer,
+            jobs_others: sync_config.max_report_batch_jobs_others,
+        },
+    )]
 }
 
 impl RLMessage for WorkerRequest {
@@ -36,10 +42,21 @@ impl RLMessage for WorkerRequest {
             _ => None,
         }
     }
+
+    fn admission_class(&self) -> Option<AdmissionClass> {
+        match self {
+            Self::ReportBatch { .. } => Some(AdmissionClass::ReportedBatches),
+            _ => None,
+        }
+    }
 }
 impl RLMessage for WorkerResponse {
     fn peer_exchange_msg(&self) -> Option<PeerExchangeMap> {
         None
+    }
+
+    fn busy() -> Option<Self> {
+        Some(Self::Busy)
     }
 }
 
@@ -112,12 +129,15 @@ pub enum WorkerResponse {
         /// Hashes the owner rejected as nonce-too-low (already executed).
         stale: Vec<BlockHash>,
     },
+    /// Too many jobs are running, so ask another peer and retry later.
+    /// Appended, so the older variants keep their BCS indexes.
+    Busy,
 }
 
 impl WorkerResponse {
     /// Returns `true` if the response is an application-layer error.
     pub fn is_err(&self) -> bool {
-        matches!(self, WorkerResponse::Error(_))
+        matches!(self, WorkerResponse::Error(_) | WorkerResponse::Busy)
     }
 }
 
@@ -158,6 +178,45 @@ mod tests {
         // Error round-trips as itself, not misread as SubmitTxns.
         let decoded: WorkerResponse = try_decode(&encode(&err)).unwrap();
         assert!(matches!(decoded, WorkerResponse::Error(WorkerRPCError(s)) if s == "boom"));
+    }
+
+    #[test]
+    fn worker_response_busy_is_appended_last() {
+        // BCS writes the variant index first; appending Busy leaves every older index unchanged.
+        assert_eq!(encode(&WorkerResponse::Busy)[0], 5, "Busy is appended last, at index 5");
+        assert_eq!(encode(&WorkerResponse::Error(WorkerRPCError("boom".into())))[0], 3);
+        assert_eq!(encode(&WorkerResponse::SubmitTxns { stale: vec![] })[0], 4);
+        assert_eq!(WorkerResponse::busy(), Some(WorkerResponse::Busy));
+        assert!(WorkerResponse::Busy.is_err());
+    }
+
+    /// Only reported batches take a job permit: each one recovers every signer it carries.
+    #[test]
+    fn only_report_batch_takes_an_admission_permit() {
+        let report = WorkerRequest::ReportBatch { sealed_batch: Batch::default().seal_slow() };
+        assert_eq!(report.admission_class(), Some(AdmissionClass::ReportedBatches));
+        assert_eq!(report.response_admission_class(), None, "the answer is tiny");
+
+        let unbounded = [
+            WorkerRequest::RequestBatches { batch_digests: vec![], max_response_size: 0 },
+            WorkerRequest::PeerExchange { peers: PeerExchangeMap::default() },
+            WorkerRequest::SubmitTxns { transactions: vec![] },
+        ];
+        for request in unbounded {
+            assert_eq!(request.admission_class(), None, "{request:?} takes no job permit");
+            assert_eq!(request.response_admission_class(), None);
+        }
+    }
+
+    #[test]
+    fn admission_classes_take_the_report_batch_limits() {
+        let sync_config = SyncConfig::default();
+        let classes = admission_classes(&sync_config);
+        assert_eq!(classes.len(), 1);
+        let (class, values) = &classes[0];
+        assert_eq!(*class, AdmissionClass::ReportedBatches);
+        assert_eq!(values.jobs_per_peer, sync_config.max_report_batch_jobs_per_peer);
+        assert_eq!(values.jobs_others, sync_config.max_report_batch_jobs_others);
     }
 
     /// Pins `Vec<Bytes>` to the `Vec<Vec<u8>>` bytes an un-upgraded peer emits and expects.

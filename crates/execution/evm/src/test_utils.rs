@@ -41,7 +41,6 @@ use reth_primitives_traits::{crypto::secp256k1::sign_message, Account, SignerRec
 use reth_provider::{AccountReader as _, StateProviderBox, StateProviderFactory};
 use reth_revm::{database::StateProviderDatabase, db::BundleState, State};
 use reth_transaction_pool::{EthPoolTransaction, EthPooledTransaction, PoolTransaction};
-use reth_trie_db::ChangesetCache;
 use secp256k1::{
     rand::{rngs::StdRng, Rng, SeedableRng as _},
     Secp256k1,
@@ -146,7 +145,6 @@ impl RethEnv {
             payload_processor,
             tree_config,
             ancestor_trie_cache: Arc::new(parking_lot::Mutex::new(None)),
-            changeset_cache: ChangesetCache::new(),
             #[cfg(feature = "archive-replay")]
             canonical_root_oracle: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "archive-replay")]
@@ -211,6 +209,8 @@ impl RethEnv {
             extra_data: Default::default(),
             parent_beacon_block_root: Some(B256::ZERO),
             requests_hash: None,
+            block_access_list_hash: None,
+            slot_number: None,
         };
 
         // decode transactions

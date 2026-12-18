@@ -34,7 +34,7 @@ use rayls_infrastructure_types::U256;
 use reth_errors::BlockExecutionError;
 use reth_revm::{
     primitives::AddressMap,
-    state::{Account as RevmAccount, EvmStorageSlot},
+    state::{Account as RevmAccount, EvmStorageSlot, TransactionId},
 };
 
 use super::account_with_code;
@@ -87,7 +87,9 @@ pub(crate) fn usdr_supply_correction_state<DB: alloy_evm::Database>(
     // "account.info.code.is_some()" branch and carry over nonce/balance
     // from the cached on-chain account, leaving the STOP byte in place.
     let mut account = account_with_code(STOP_BYTECODE);
-    account.storage.insert(slot, EvmStorageSlot::new_changed(current, new_value, 0));
+    account
+        .storage
+        .insert(slot, EvmStorageSlot::new_changed(current, new_value, TransactionId::ZERO));
     let mut state = AddressMap::default();
     state.insert(ERC20_PRECOMPILE_ADDRESS, account);
     Ok(state)

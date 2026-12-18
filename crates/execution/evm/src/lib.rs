@@ -11,7 +11,7 @@ pub use reth::{
     rpc::builder::RpcServerHandle,
 };
 pub use reth_chain_state::{CanonicalInMemoryState, ExecutedBlock, NewCanonicalChain};
-pub use reth_chainspec::{BaseFeeParams, ChainSpec as RethChainSpec};
+pub use reth_chainspec::{BaseFeeParams, ChainSpec as RethChainSpec, MIN_TRANSACTION_GAS};
 pub use reth_cli_util::{parse_duration_from_secs, parse_socket_address};
 pub use reth_errors::{ProviderError, RethError};
 pub use reth_node_core::{
@@ -21,7 +21,7 @@ pub use reth_node_core::{
 pub use reth_primitives_traits::crypto::secp256k1::sign_message;
 pub use reth_provider::{AccountReader, CanonStateNotificationStream, ExecutionOutcome};
 pub use reth_rpc_eth_types::EthApiError;
-pub use reth_tracing::FileWorkerGuard;
+pub use reth_tracing::{FileWorkerGuard, TracingGuards};
 pub use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind, PoolTransactionError},
     identifier::SenderIdentifiers,

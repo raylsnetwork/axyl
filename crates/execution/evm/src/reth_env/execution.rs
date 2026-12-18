@@ -17,8 +17,7 @@ use rayls_infrastructure_types::{
     payload::RLPayload, BlockNumHash, Bytes, RecoveredBlock, TransactionSigned, B256, U256,
 };
 use reth_chain_state::{
-    ComputedTrieData, DeferredTrieData, ExecutedBlock, LazyOverlay, MemoryOverlayStateProvider,
-    NewCanonicalChain,
+    ComputedTrieData, ExecutedBlock, MemoryOverlayStateProvider, NewCanonicalChain,
 };
 use reth_engine_tree::tree::{ExecutionEnv, StateProviderBuilder};
 use reth_errors::{BlockExecutionError, BlockValidationError};
@@ -29,20 +28,60 @@ use reth_evm::{
 };
 use reth_primitives_traits::Recovered;
 use reth_provider::{
-    providers::OverlayStateProviderFactory, AccountReader as _, DatabaseProviderFactory,
-    LatestStateProvider, StateProviderBox, StorageSettingsCache as _,
+    providers::OverlayStateProvider, AccountReader as _, DatabaseProviderFactory,
+    LatestStateProvider, ProviderResult, StateProviderBox, StorageSettingsCache,
 };
 use reth_revm::{
     cached::CachedReads, database::StateProviderDatabase,
     db::states::bundle_state::BundleRetention, State,
 };
-use reth_trie::{
-    changesets::compute_trie_changesets, trie_cursor::InMemoryTrieCursorFactory,
-    updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInput,
-};
-use reth_trie_db::DatabaseTrieCursorFactory;
+use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInput};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+
+/// Gives the sparse trie task a database view with our in-memory ancestors on top.
+///
+/// reth 2.0 did this with `OverlayStateProviderFactory::with_lazy_overlay`. With no block hash
+/// set, that factory opened a read-only provider and wrapped it in an `OverlayStateProvider`
+/// with the overlay it was given. reth 2.3 removed `LazyOverlay`, and its factory now builds
+/// the overlay itself from blocks it tracks, anchored at the database tip. We build our own
+/// overlay from our own in-memory blocks, so this type does the old wrapping directly.
+///
+/// Each call opens a new read-only transaction, and the sparse trie workers call it many times
+/// for one block. A background persist can commit in between, so two workers may see different
+/// database tips. The result is still right because the database tip never goes past the parent
+/// of the block being built: the overlay holds every change from the oldest in-memory ancestor
+/// up to the parent, newest value last, so it covers whatever the database does not have yet.
+/// Do not use this type for a parent that is not the tip of the in-memory chain, or with a
+/// persistence that can save past the parent: the state root would be wrong without any error.
+#[derive(Clone, Debug)]
+struct AncestorOverlayFactory<F> {
+    /// The underlying database provider factory.
+    factory: F,
+    /// Trie nodes of the in-memory ancestors.
+    nodes: Arc<TrieUpdatesSorted>,
+    /// Hashed state of the in-memory ancestors.
+    state: Arc<HashedPostStateSorted>,
+}
+
+impl<F> reth_provider::DatabaseProviderROFactory for AncestorOverlayFactory<F>
+where
+    F: DatabaseProviderFactory,
+    F::Provider: StorageSettingsCache,
+{
+    type Provider = OverlayStateProvider<F::Provider>;
+
+    fn database_provider_ro(&self) -> ProviderResult<Self::Provider> {
+        let provider = self.factory.database_provider_ro()?;
+        let is_v2 = provider.cached_storage_settings().is_v2();
+        Ok(OverlayStateProvider::new(
+            provider,
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.state),
+            is_v2,
+        ))
+    }
+}
 
 impl RethEnv {
     /// Returns whether every transaction in `transactions` is still pending against the latest
@@ -224,14 +263,13 @@ impl RethEnv {
         // Apply one-shot hardfork state migrations that activate at this block. This runs
         // here and not in the block executor, because the migrations need revm's `State`
         // (`CacheAccount::change` + `apply_transition`) and the executor only sees a generic
-        // `StateDB` (alloy-evm 0.30). It must stay before the first system call and the first
+        // `StateDB` from alloy-evm. It must stay before the first system call and the first
         // transaction.
         let block_number = parent_header.number + 1;
         apply_activated_migrations(
             self.evm_config.chain_spec().as_ref(),
             &mut db,
             &mut state_hook,
-            0,
             parent_header.number,
             block_number,
         )
@@ -310,7 +348,7 @@ impl RethEnv {
             let miner_fee = recovered
                 .effective_tip_per_gas(basefee)
                 .expect("fee is always valid; execution succeeded");
-            total_fees += U256::from(miner_fee) * U256::from(gas_used);
+            total_fees += U256::from(miner_fee) * U256::from(gas_used.tx_gas_used());
         }
 
         // Phase 2: finish the executor: runs post-execution system calls
@@ -381,6 +419,8 @@ impl RethEnv {
             &db.bundle_state,
             &*state_provider,
             state_root,
+            // no block access list (EIP-7928)
+            None,
         ))?;
         let block = RecoveredBlock::new_unhashed(block, senders);
         let finish_elapsed = finish_start.elapsed();
@@ -400,34 +440,10 @@ impl RethEnv {
             BlockExecutionOutput { result: execution_result, state: db.take_bundle() };
         let trie_updates_sorted = Arc::new(trie_updates.into_sorted());
 
-        // compute trie changesets (old node values before this block) and cache
-        // them for the parallel state root overlay. This is cheap: just cursor
-        // reads of old trie node values, no state root recomputation.
-        {
-            if let Ok(db_provider) = self.blockchain_provider.database_provider_ro() {
-                // `DatabaseTrieCursorFactory` needs a key adapter (packed trie keys on storage
-                // v2, legacy keys on v1). `with_adapter!` picks it from the storage settings.
-                let changesets = reth_trie_db::with_adapter!(db_provider, |A| {
-                    let db_cursor_factory =
-                        DatabaseTrieCursorFactory::<_, A>::new(db_provider.tx_ref());
-                    let cursor_factory =
-                        InMemoryTrieCursorFactory::new(db_cursor_factory, &ancestor_sorted_nodes);
-                    compute_trie_changesets(&cursor_factory, &trie_updates_sorted)
-                });
-                if let Ok(changesets) = changesets {
-                    // `ChangesetCache::insert` is private in reth 2.0. The public way in is
-                    // `register_pending(hash)` + `resolve(number, changesets)`.
-                    self.changeset_cache
-                        .register_pending(block.hash())
-                        .resolve(block.number(), Arc::new(changesets));
-                }
-            }
-        }
-
-        let trie_data = ComputedTrieData::without_trie_input(
-            Arc::new(hashed_state.into_sorted()),
-            trie_updates_sorted,
-        );
+        let trie_data = ComputedTrieData {
+            hashed_state: Arc::new(hashed_state.into_sorted()),
+            trie_updates: trie_updates_sorted,
+        };
         let res: ExecutedBlock<RaylsPrimitives> =
             ExecutedBlock::new(Arc::new(block), Arc::new(execution_output), trie_data);
 
@@ -478,15 +494,18 @@ impl RethEnv {
 
         let transaction_count = recovered_txs.len();
         let env = ExecutionEnv {
+            // The default env, not the one of this block. Only prewarming reads it (it runs the
+            // transactions ahead to warm the caches), in reth v2.0.0 and in v2.3.0.
             evm_env: Default::default(),
             hash: B256::ZERO,
             parent_hash,
             parent_state_root,
             transaction_count,
-            // Unknown while building. reth v2.0.0 does not read it. Check again on the next
+            // Unknown while building. reth v2.3.0 does not read it. Check again on the next
             // reth upgrade.
             gas_used: 0,
             withdrawals: None,
+            decoded_bal: None,
         };
 
         let txs: (
@@ -496,20 +515,19 @@ impl RethEnv {
             ) -> Result<Recovered<TransactionSigned>, core::convert::Infallible>,
         ) = (recovered_txs, Ok);
 
-        let overlay_factory = OverlayStateProviderFactory::new(
-            self.blockchain_provider.clone(),
-            self.changeset_cache.clone(),
-        )
-        .with_lazy_overlay(if trie_input.state.is_empty() && trie_input.nodes.is_empty() {
-            None
+        // the overlay is empty when there are no in-memory ancestors
+        let (nodes, state) = if trie_input.state.is_empty() && trie_input.nodes.is_empty() {
+            (Arc::new(TrieUpdatesSorted::default()), Arc::new(HashedPostStateSorted::default()))
         } else {
-            let computed = ComputedTrieData::without_trie_input(sorted_state, sorted_nodes);
-            Some(LazyOverlay::new(parent_hash, vec![DeferredTrieData::ready(computed)]))
-        });
+            (sorted_nodes, sorted_state)
+        };
+        let overlay_factory =
+            AncestorOverlayFactory { factory: self.blockchain_provider.clone(), nodes, state };
 
         let mut processor = self.payload_processor.lock();
+        // `false`: no parallel execution from a block access list, so the state hook is installed
         let mut handle =
-            processor.spawn(env, txs, provider_builder, overlay_factory, &self.tree_config, None);
+            processor.spawn(env, txs, provider_builder, overlay_factory, &self.tree_config, false);
         drop(processor); // release the mutex before computation
 
         // extract state_hook before capturing handle in the closure

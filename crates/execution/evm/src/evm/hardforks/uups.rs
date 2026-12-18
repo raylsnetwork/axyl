@@ -32,7 +32,7 @@ use rayls_infrastructure_types::{address, Address, U256};
 use reth_revm::{
     bytecode::Bytecode,
     primitives::AddressMap,
-    state::{Account as RevmAccount, AccountInfo, AccountStatus, EvmStorageSlot},
+    state::{Account as RevmAccount, AccountInfo, AccountStatus, EvmStorageSlot, TransactionId},
 };
 
 // ── Implementation addresses ─────────────────────────────────────────
@@ -74,15 +74,15 @@ const RLS_ACCUMULATOR_IMPL_BYTECODE: &[u8] =
 
 fn impl_with_code_and_initializer_disabled(bytecode: &[u8]) -> RevmAccount {
     let code = Bytecode::new_raw(Bytes::copy_from_slice(bytecode));
-    let mut account = RevmAccount {
-        info: AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
-        status: AccountStatus::Touched,
-        ..Default::default()
-    };
+    let mut account = RevmAccount::default();
+    account.info =
+        AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() };
+    account.status = AccountStatus::Touched;
     // Equivalent to _disableInitializers() in the constructor
-    account
-        .storage
-        .insert(INITIALIZABLE_SLOT, EvmStorageSlot::new_changed(U256::ZERO, INITIALIZED_MAX, 0));
+    account.storage.insert(
+        INITIALIZABLE_SLOT,
+        EvmStorageSlot::new_changed(U256::ZERO, INITIALIZED_MAX, TransactionId::ZERO),
+    );
     account
 }
 

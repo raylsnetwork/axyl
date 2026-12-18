@@ -59,6 +59,9 @@ pub(crate) enum CertManagerError {
     /// Every peer that answered was busy.
     #[error("Every peer that answered was busy with other certificate requests")]
     PeersBusy,
+    /// Every peer that answered had no certificates to send.
+    #[error("Every peer that answered had no certificates to send")]
+    PeersEmpty,
     /// All fetched certificates belong to a future epoch.
     #[error("All {count} fetched certificates are from epoch {theirs} (local epoch {ours})")]
     FutureEpoch { ours: Epoch, theirs: Epoch, count: usize },

@@ -76,7 +76,7 @@ hardfork!(
         /// succeeded in the same block saw an account it loaded as missing as cold again on the
         /// second access: 2,500 gas more, and an account it created lost the mark "created in
         /// this transaction", so a `SELFDESTRUCT` in the same transaction did not remove it.
-        /// revm 36 does not have the cause, so on this version the result is the same with and
+        /// revm 36 and later do not have the cause, so there the result is the same with and
         /// without the reset. The fork is kept so that both versions accept the same schedule
         /// and stamp the same version byte.
         JournalResetAfterFailedTx,

@@ -13,6 +13,7 @@ use crate::{
 use alloy::eips::BlockNumHash;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use std::collections::HashSet;
 
 /// Serde helper that sorts `Vec<BlsPublicKey>` on both serialize and
 /// deserialize, guaranteeing deterministic committee ordering everywhere:
@@ -84,6 +85,11 @@ impl EpochRecord {
             // Record and cert don't match.
             return false;
         }
+        if self.has_duplicate_committee_key() {
+            // The quorum is counted over this committee, so a key listed more than once would
+            // count one signer as several.
+            return false;
+        }
 
         let auth_indexes = cert.signed_authorities.iter().collect::<Vec<_>>();
         let mut auth_iter = 0;
@@ -109,6 +115,14 @@ impl EpochRecord {
         } else {
             aggregate_signature.verify_secure(&intent, &pks[..])
         }
+    }
+
+    /// Return true if a key appears more than once in the committee, whatever its order.
+    /// Decoded records are sorted, but records built in memory (the epoch manager's own
+    /// certificate among them) may not be, so this must not rely on adjacent keys.
+    fn has_duplicate_committee_key(&self) -> bool {
+        let mut seen = HashSet::with_capacity(self.committee.len());
+        !self.committee.iter().all(|key| seen.insert(key))
     }
 
     /// Provide a super quorum, this is 2/3 of committee size plus one.
@@ -460,6 +474,50 @@ mod test {
             g_record.verify_against_committee(&genuine_keys, &g_cert),
             "genuine record must verify against its genuine committee",
         );
+    }
+
+    #[test]
+    fn test_verify_with_cert_rejects_repeated_committee_key() {
+        let mut rng = StdRng::from_os_rng();
+        let rogue = TestBlsKeypair::new(&mut rng);
+        let others: Vec<TestBlsKeypair> = (0..2).map(|_| TestBlsKeypair::new(&mut rng)).collect();
+
+        // The rogue key three times: the signature verifies, but it is one signer, not three.
+        let repeated = make_record(vec![rogue.public_key(); 3]);
+        let signature = repeated.sign_vote(&rogue).signature;
+        let aggregate = BlsAggregateSignature::aggregate(&[signature; 3], true).unwrap();
+        let mut signed_authorities = RoaringBitmap::new();
+        signed_authorities.insert_range(0..3);
+        let cert = EpochCertificate {
+            epoch_hash: repeated.digest(),
+            signature: aggregate.to_signature(),
+            signed_authorities,
+        };
+        assert!(!repeated.verify_with_cert(&cert), "a repeated key must not make up a quorum");
+
+        // A repeat among distinct keys is refused too, even with every listed key signing.
+        let mut keys: Vec<BlsPublicKey> = others.iter().map(|s| s.public_key()).collect();
+        keys.extend([rogue.public_key(), rogue.public_key()]);
+        let mixed: EpochRecord = bcs::from_bytes(&encode(&make_record(keys))).unwrap();
+        let mut signers: Vec<&TestBlsKeypair> = Vec::new();
+        for key in &mixed.committee {
+            signers.push(if *key == rogue.public_key() {
+                &rogue
+            } else {
+                others.iter().find(|s| s.public_key() == *key).unwrap()
+            });
+        }
+        let sigs: Vec<BlsSignature> =
+            signers.iter().map(|s| mixed.sign_vote(*s).signature).collect();
+        let aggregate = BlsAggregateSignature::aggregate(&sigs, true).unwrap();
+        let mut signed_authorities = RoaringBitmap::new();
+        signed_authorities.insert_range(0..mixed.committee.len() as u32);
+        let cert = EpochCertificate {
+            epoch_hash: mixed.digest(),
+            signature: aggregate.to_signature(),
+            signed_authorities,
+        };
+        assert!(!mixed.verify_with_cert(&cert), "a committee with a repeated key must be refused");
     }
 
     #[test]

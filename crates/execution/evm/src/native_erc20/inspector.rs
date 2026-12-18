@@ -56,6 +56,8 @@ fn reject_outcome(reason: &[u8], inputs: &CallInputs) -> CallOutcome {
         memory_offset: inputs.return_memory_offset.clone(),
         was_precompile_called: true,
         precompile_call_logs: vec![],
+        // EIP-8037 flag, copied from the call inputs as revm does; false before Amsterdam
+        charged_new_account_state_gas: inputs.charged_new_account_state_gas,
     }
 }
 
@@ -118,6 +120,8 @@ impl NativeErc20Inspector {
             memory_offset,
             precompile_call_logs: vec![],
             was_precompile_called: true,
+            // EIP-8037 flag; false before Amsterdam
+            charged_new_account_state_gas: false,
         }
     }
 
@@ -598,6 +602,7 @@ where
                 memory_offset: inputs.return_memory_offset.clone(),
                 was_precompile_called: true,
                 precompile_call_logs: vec![],
+                charged_new_account_state_gas: inputs.charged_new_account_state_gas,
             }),
         }
     }

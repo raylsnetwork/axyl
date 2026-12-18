@@ -14,7 +14,7 @@ use alloy_evm::{block::StateDB, precompiles::DynPrecompile, Database};
 use parking_lot::RwLock;
 use rayls_infrastructure_types::{Receipt, TransactionSigned, U256};
 use reth_evm::{
-    block::{BlockExecutorFactory, BlockExecutorFor},
+    block::BlockExecutorFactory,
     eth::{
         receipt_builder::{AlloyReceiptBuilder, ReceiptBuilder},
         spec::{EthExecutorSpec, EthSpec},
@@ -29,7 +29,7 @@ use reth_revm::{
     },
     inspector::NoOpInspector,
     precompile::{
-        PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult, PrecompileSpecId,
+        PrecompileHalt, PrecompileId, PrecompileOutput, PrecompileResult, PrecompileSpecId,
         Precompiles,
     },
     primitives::hardfork::SpecId,
@@ -40,8 +40,8 @@ use tracing::{debug, trace};
 
 /// Decode ABI call parameters with standardized error handling.
 #[inline]
-fn decode_call<T: SolCall>(data: &[u8]) -> Result<T, PrecompileError> {
-    T::abi_decode(data).map_err(|e| PrecompileError::other(format!("ABI decode failed: {e:?}")))
+fn decode_call<T: SolCall>(data: &[u8]) -> Result<T, PrecompileHalt> {
+    T::abi_decode(data).map_err(|e| PrecompileHalt::other(format!("ABI decode failed: {e:?}")))
 }
 
 /// Global ERC-20 precompile instance.
@@ -90,10 +90,17 @@ impl RaylsEvmFactory {
     /// Create a DynPrecompile for the Native ERC-20 wrapper, bound to this factory's chain
     /// spec.
     ///
-    /// This is used for eth_call simulations where the inspector path is not available.
+    /// Used on every path that has no `NativeErc20Inspector` (eth_call, tracing), and on the
+    /// block execution path once `PrecompileGasFix` is active: from then on the inspector hands
+    /// calls to `0x0400` over to this precompile. So its results are consensus-relevant.
     fn erc20_dyn_precompile(&self) -> DynPrecompile {
         let chain_spec = self.chain_spec.clone();
-        DynPrecompile::new(ERC20_PRECOMPILE_ID, move |mut input: PrecompileInput<'_>| {
+        // A failed call must halt the call frame: all gas of the frame is used and there is no
+        // output. Since revm 40 an `Err` from a precompile is fatal and aborts the whole
+        // transaction, so `run` returns the halt reason and the wrapper below turns it into
+        // `PrecompileOutput::halt`.
+        // `reservoir` is the state gas reservoir of the call (EIP-8037), passed through unchanged
+        let run = move |mut input: PrecompileInput<'_>, reservoir: u64| {
             // reject DELEGATECALL/CALLCODE frames once Erc20PrecompileDirectCall is active, see
             // #319
             if !input.is_direct_call()
@@ -101,7 +108,7 @@ impl RaylsEvmFactory {
                     input.internals.block_number().saturating_to(),
                 )
             {
-                return PrecompileResult::Err(PrecompileError::other(
+                return Err(PrecompileHalt::other(
                     "ERC-20 precompile must be called directly, not via DELEGATECALL or CALLCODE",
                 ));
             }
@@ -109,7 +116,7 @@ impl RaylsEvmFactory {
             // reject native value: revm transfers value to 0x0400 before precompile dispatch and
             // would otherwise commit it permanently
             if input.value != U256::ZERO {
-                return PrecompileResult::Err(PrecompileError::other(
+                return Err(PrecompileHalt::other(
                     "ERC-20 precompile rejects native value transfer",
                 ));
             }
@@ -117,23 +124,21 @@ impl RaylsEvmFactory {
             let precompile = match ERC20_PRECOMPILE_INSTANCE.get() {
                 Some(p) => p.clone(),
                 None => {
-                    return PrecompileResult::Err(PrecompileError::other(
-                        "ERC-20 precompile not initialized",
-                    ));
+                    return Err(PrecompileHalt::other("ERC-20 precompile not initialized"));
                 }
             };
 
             if input.data.len() < 4 {
-                return PrecompileResult::Err(PrecompileError::other("Invalid input: too short"));
+                return Err(PrecompileHalt::other("Invalid input: too short"));
             }
 
             let selector = Erc20Selector::from_calldata(input.data)
-                .ok_or_else(|| PrecompileError::other("Unknown function selector"))?;
+                .ok_or_else(|| PrecompileHalt::other("Unknown function selector"))?;
 
             // reject state mutation under STATICCALL: revm enforces is_static only at opcode
             // dispatch, not journal layer
             if input.is_static && selector.is_state_mutating() {
-                return PrecompileResult::Err(PrecompileError::other(
+                return Err(PrecompileHalt::other(
                     "ERC-20 state mutation forbidden under static call",
                 ));
             }
@@ -282,15 +287,22 @@ impl RaylsEvmFactory {
             match result {
                 Ok(output) => {
                     if output.gas_used > input.gas {
-                        return Err(PrecompileError::OutOfGas);
+                        return Err(PrecompileHalt::OutOfGas);
                     }
-                    Ok(PrecompileOutput::new(output.gas_used, output.bytes))
+                    Ok(PrecompileOutput::new(output.gas_used, output.bytes, reservoir))
                 }
                 Err(err) => {
                     let charge = BASE_ERROR_GAS.min(input.gas);
-                    Ok(PrecompileOutput::new_reverted(charge, err.into()))
+                    Ok(PrecompileOutput::revert(charge, err.into(), reservoir))
                 }
             }
+        };
+        DynPrecompile::new(ERC20_PRECOMPILE_ID, move |input: PrecompileInput<'_>| {
+            let reservoir = input.reservoir;
+            let output = run(input, reservoir);
+            PrecompileResult::Ok(
+                output.unwrap_or_else(|halt| PrecompileOutput::halt(halt, reservoir)),
+            )
         })
     }
 
@@ -386,7 +398,7 @@ impl EvmFactory for RaylsEvmFactory {
     type Evm<DB: Database, I: Inspector<RaylsEvmContext<DB>>> = RaylsEvm<DB, I, Self::Precompiles>;
     type Context<DB: Database> = Context<BlockEnv, TxEnv, CfgEnv, DB>;
     type Tx = TxEnv;
-    type Error<DBError: core::error::Error + Send + Sync + 'static> = EVMError<DBError>;
+    type Error<DBError: reth_revm::context::DBErrorMarker> = EVMError<DBError>;
     type HaltReason = HaltReason;
     type Spec = SpecId;
     type BlockEnv = BlockEnv;
@@ -479,6 +491,10 @@ where
     type ExecutionCtx<'a> = RaylsBlockExecutionCtx;
     type Transaction = R::Transaction;
     type Receipt = R::Receipt;
+    type TxExecutionResult =
+        alloy_evm::eth::EthTxResult<<EvmF as EvmFactory>::HaltReason, alloy::consensus::TxType>;
+    type Executor<'a, DB: StateDB, I: Inspector<EvmF::Context<DB>>> =
+        RaylsBlockExecutor<EvmF::Evm<DB, I>, &'a Spec, &'a R>;
 
     fn evm_factory(&self) -> &Self::EvmFactory {
         &self.evm_factory
@@ -488,10 +504,10 @@ where
         &'a self,
         evm: EvmF::Evm<DB, I>,
         ctx: Self::ExecutionCtx<'a>,
-    ) -> impl BlockExecutorFor<'a, Self, DB, I>
+    ) -> Self::Executor<'a, DB, I>
     where
-        DB: StateDB + 'a,
-        I: Inspector<EvmF::Context<DB>> + 'a,
+        DB: StateDB,
+        I: Inspector<EvmF::Context<DB>>,
     {
         RaylsBlockExecutor::new(evm, ctx, &self.spec, &self.receipt_builder)
     }
