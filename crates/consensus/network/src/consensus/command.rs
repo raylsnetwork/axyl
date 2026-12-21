@@ -354,8 +354,8 @@ where
 
                 // find first non-banned peer that can actually serve a request. Relays are in
                 // `connected_peers` (the direct leg we route circuits over) but only speak the
-                // circuit protocol, so picking one as a request target always fails, as
-                // `UnsupportedProtocols` or as a reset stream that costs the relay a penalty.
+                // circuit protocol, so picking one as a request target always fails, as an `Io`
+                // error on the first read (streams open with `V1Lazy`) or as a reset stream.
                 // Skip registered relays and the hops of circuits still being dialed alike: a
                 // hop cannot serve a request whether or not its circuit has confirmed yet.
                 if let Some(peer) = self.connected_peers.iter().find(|p| {

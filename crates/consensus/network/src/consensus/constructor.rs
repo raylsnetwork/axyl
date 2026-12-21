@@ -315,9 +315,21 @@ where
             })
             .map_err(|_| NetworkError::BuildSwarm)?
             .with_swarm_config(|c| {
+                // Open every stream with `V1Lazy`: the protocol name and the first data go out
+                // together, so a request costs one round trip and not two (#482). Only the side
+                // that opens the stream changes. The listener answers the same way in both modes,
+                // so nodes with and without this can talk to each other.
+                //
+                // Lazy only applies when one protocol name is offered. That covers req/res, kad
+                // and the relay client. Gossipsub offers several names and is not affected.
+                //
+                // A peer that does not speak the protocol is now found on the first read, not on
+                // stream open. A request to such a peer fails with `OutboundFailure::Io`, where
+                // it used to fail with `OutboundFailure::UnsupportedProtocols`.
                 c.with_idle_connection_timeout(
                     network_config.libp2p_config().max_idle_connection_timeout,
                 )
+                .with_substream_upgrade_protocol_override(Version::V1Lazy)
             })
             .build();
 

@@ -21,8 +21,9 @@ use libp2p::{
     gossipsub::{Message as GossipMessage, PublishError, TopicHash},
     kad::{self, store::RecordStore, ProviderRecord, RecordKey},
     multiaddr::Protocol,
+    request_response::{OutboundFailure, ProtocolSupport},
     swarm::SwarmEvent,
-    Multiaddr, PeerId,
+    Multiaddr, PeerId, StreamProtocol,
 };
 use rayls_execution_evm::test_utils::fixture_batch_with_transactions;
 use rayls_infrastructure_config::{ConsensusConfig, NetworkConfig, GOSSIP_TOPIC_TXN};
@@ -171,7 +172,18 @@ where
     // custom network config with short heartbeat interval for peer manager
     let mut network_config = NetworkConfig::default();
     network_config.peer_config_mut().heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
+    create_test_types_with_config(admission, network_config)
+}
 
+/// Like [create_test_types_with_admission], with both peers built from `network_config`.
+fn create_test_types_with_config<Req, Res>(
+    admission: Vec<(AdmissionClass, ClassValues)>,
+    network_config: NetworkConfig,
+) -> TestTypes<Req, Res>
+where
+    Req: RLMessage,
+    Res: RLMessage,
+{
     let all_nodes =
         CommitteeFixture::builder(MemDatabase::default).with_network_config(network_config).build();
     let mut authorities = all_nodes.authorities();
@@ -899,6 +911,79 @@ async fn test_outbound_failure_malicious_request() -> eyre::Result<()> {
     // TODO: the honest peer should penalize the malicious requester for the undecodable request.
     // See Issue #250. Not asserted here: an inbound `Io` is also not scored today because it is
     // ambiguous with this node's own failure to write a response.
+
+    Ok(())
+}
+
+/// Streams open with `V1Lazy` (#482): the request goes out together with the protocol name, so
+/// a peer that does not speak the req/res protocol is only found on the first read. The request
+/// must still fail fast with an `Io` error, the target must not be scored for it, no request
+/// may reach the target's application, and the connection must stay usable.
+#[tokio::test]
+async fn test_request_to_peer_without_the_protocol_fails_fast() -> eyre::Result<()> {
+    // peer1 speaks the default req/res protocol
+    let TestTypes { peer1, .. } = create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let NetworkPeer { config: config_1, network_handle: requester, network, .. } = peer1;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+
+    // peer2 only speaks another req/res protocol name
+    let mut other_config = NetworkConfig::default();
+    other_config.peer_config_mut().heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
+    other_config.libp2p_config_mut().supported_req_res_protocols =
+        vec![(StreamProtocol::new("/rayls-network/other/0.0.0"), ProtocolSupport::Full)];
+    let TestTypes { peer2, .. } = create_test_types_with_config::<
+        TestWorkerRequest,
+        TestWorkerResponse,
+    >(roomy_admission(), other_config);
+    let NetworkPeer {
+        config: config_2,
+        network_handle: target,
+        network_events: mut target_events,
+        network,
+        ..
+    } = peer2;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+
+    requester.start_listening(config_1.primary_address()).await?;
+    target.start_listening(config_2.primary_address()).await?;
+
+    let target_peer_id = target.local_peer_id().await?;
+    let target_bls = config_2.key_config().primary_public_key();
+    requester
+        .add_explicit_peer(target_bls, config_2.primary_networkkey(), config_2.primary_address())
+        .await?;
+    requester.dial_by_bls(target_bls).await?;
+
+    // sleep for heartbeat
+    tokio::time::sleep(Duration::from_secs(TEST_HEARTBEAT_INTERVAL)).await;
+    let score_before = requester.peer_score(target_peer_id).await?.unwrap();
+
+    // two requests in a row: the first failure must not break the connection for the second
+    for _ in 0..2 {
+        let request = TestWorkerRequest::MissingBatches(vec![]);
+        let response = requester.send_request(request, target_bls).await?;
+        let res = timeout(Duration::from_secs(2), response).await?.expect("reply channel open");
+        assert_matches!(res, Err(NetworkError::Outbound(OutboundFailure::Io(_))));
+    }
+
+    // Allow time for any penalty to be applied
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let score_after = requester.peer_score(target_peer_id).await?.unwrap();
+    assert_eq!(score_before, score_after, "the target must not be scored for our request");
+    assert_eq!(requester.connected_peer_count().await?, 1, "the connection must stay open");
+
+    // the request bytes were sent, but the target must not hand them to its application
+    while let Ok(event) = target_events.try_recv() {
+        assert!(
+            !matches!(event, NetworkEvent::Request { .. }),
+            "a peer without the protocol must not see the request"
+        );
+    }
 
     Ok(())
 }
