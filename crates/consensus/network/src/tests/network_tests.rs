@@ -961,6 +961,8 @@ async fn test_request_to_peer_without_the_protocol_fails_fast() -> eyre::Result<
     // sleep for heartbeat
     tokio::time::sleep(Duration::from_secs(TEST_HEARTBEAT_INTERVAL)).await;
     let score_before = requester.peer_score(target_peer_id).await?.unwrap();
+    let requester_peer_id = requester.local_peer_id().await?;
+    let target_score_before = target.peer_score(requester_peer_id).await?.unwrap();
 
     // two requests in a row: the first failure must not break the connection for the second
     for _ in 0..2 {
@@ -975,6 +977,11 @@ async fn test_request_to_peer_without_the_protocol_fails_fast() -> eyre::Result<
 
     let score_after = requester.peer_score(target_peer_id).await?.unwrap();
     assert_eq!(score_before, score_after, "the target must not be scored for our request");
+    assert_eq!(
+        target_score_before,
+        target.peer_score(requester_peer_id).await?.unwrap(),
+        "the target must not score the requester for a lazy proposal it rejected"
+    );
     assert_eq!(requester.connected_peer_count().await?, 1, "the connection must stay open");
 
     // the request bytes were sent, but the target must not hand them to its application

@@ -320,8 +320,9 @@ where
                 // that opens the stream changes. The listener answers the same way in both modes,
                 // so nodes with and without this can talk to each other.
                 //
-                // Lazy only applies when one protocol name is offered. That covers req/res, kad
-                // and the relay client. Gossipsub offers several names and is not affected.
+                // Lazy only applies to the last protocol name offered. That covers req/res, kad
+                // and the relay client (one name each). Gossipsub offers several names and agrees
+                // on the first one with every node of ours, so it stays on the normal handshake.
                 //
                 // A peer that does not speak the protocol is now found on the first read, not on
                 // stream open. A request to such a peer fails with `OutboundFailure::Io`, where
