@@ -38,6 +38,15 @@ pub(crate) enum PeerEvent {
     RedialCommittee(BlsPublicKey),
     /// Initiate a discovery attempt because discovery peer counts are low.
     Discovery,
+    /// Dials to the peer keep failing, or reached another peer: remove it from the kad routing
+    /// table. An established connection adds it back.
+    RemoveFromRouting {
+        /// The peer whose dials failed.
+        peer_id: PeerId,
+        /// Remove only this address, where the dial reached another peer; the peer goes with it
+        /// if it was its last. `None` removes the whole peer.
+        address: Option<Multiaddr>,
+    },
 }
 
 /// The action to take after a peer's reputation or connection status changes.

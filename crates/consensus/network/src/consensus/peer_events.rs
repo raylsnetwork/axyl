@@ -267,6 +267,28 @@ where
                 let peer_id = PeerId::random();
                 self.swarm.behaviour_mut().kademlia.get_closest_peers(peer_id);
             }
+            PeerEvent::RemoveFromRouting { peer_id, address } => {
+                // a connection that came up meanwhile re-added the peer with a working address
+                if self.swarm.is_connected(&peer_id) {
+                    debug!(target: "network-kad", ?peer_id, "peer reconnected - keeping it in the routing table");
+                } else {
+                    let kademlia = &mut self.swarm.behaviour_mut().kademlia;
+                    // `remove_address` drops the peer only with its last address
+                    let removed = match &address {
+                        Some(address) => kademlia.remove_address(&peer_id, address),
+                        None => kademlia.remove_peer(&peer_id),
+                    };
+                    if removed.is_some() {
+                        debug!(target: "network-kad", ?peer_id, ?address, "removed unreachable peer from the routing table");
+                        self.swarm
+                            .behaviour_mut()
+                            .peer_manager
+                            .update_routing_for_peer(&peer_id, false);
+                    } else if address.is_some() {
+                        debug!(target: "network-kad", ?peer_id, ?address, "dropped the wrong address from the routing table, if it held it");
+                    }
+                }
+            }
         }
 
         Ok(())

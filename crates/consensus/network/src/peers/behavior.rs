@@ -1,6 +1,6 @@
 //! Implement the libp2p network behavior to manage peers in the swarm.
 
-use super::{manager::PeerManager, types::DialRequest, PeerEvent};
+use super::{dial_backoff::DialFailureKind, manager::PeerManager, types::DialRequest, PeerEvent};
 use crate::peers::types::ConnectionType;
 use libp2p::{
     core::{multiaddr::Protocol, transport::PortUse, ConnectedPoint, Endpoint},
@@ -13,8 +13,27 @@ use libp2p::{
     },
     Multiaddr, PeerId,
 };
-use std::task::{Context, Poll};
+use std::{
+    task::{Context, Poll},
+    time::Instant,
+};
 use tracing::{debug, error, info, trace};
+
+/// Why an outbound dial was refused: the peer's recent dials failed and its back-off still runs.
+///
+/// The cause of the `ConnectionDenied`, so the refusal can be told apart from the others. Like
+/// every refusal it is not counted as another failure of the peer (see
+/// [`PeerManager::counted_dial_failure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DialBackoffActive;
+
+impl std::fmt::Display for DialBackoffActive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("dial back-off: recent dials to this peer failed")
+    }
+}
+
+impl std::error::Error for DialBackoffActive {}
 
 #[cfg(test)]
 #[path = "../tests/behavior.rs"]
@@ -45,6 +64,13 @@ impl NetworkBehaviour for PeerManager {
             if self.peer_banned(&peer_id) {
                 debug!(target: "peer-manager", ?peer_id, "outbound dial denied: peer is banned");
                 return Err(ConnectionDenied::new("peer is banned"));
+            }
+
+            // kad keeps dialing a peer that left for as long as it holds its address: refuse
+            // while the peer's recent dials failed, before anything is sent
+            if self.dial_backed_off(&peer_id, Instant::now()) {
+                trace!(target: "peer-manager", ?peer_id, "outbound dial denied: dial back-off");
+                return Err(ConnectionDenied::new(DialBackoffActive));
             }
 
             debug!(target: "peer-manager", ?peer_id, ?addresses, "kad initiated dial attempt for peer");
@@ -254,6 +280,9 @@ impl PeerManager {
         );
         self.set_established_connections(peer_id, other_established + 1);
 
+        // the peer is reachable, whichever side dialed: its dial back-off ends
+        self.clear_dial_backoff(&peer_id);
+
         // register peers as connected by this point
         // even if the peer is to be immediately disconnected with peer-exchange (PX)
         let (multiaddr, registered) = match endpoint {
@@ -319,6 +348,38 @@ impl PeerManager {
         // TODO: Issue #254 update metrics
     }
 
+    /// The kind of a dial failure that reached the network and failed there, if it is one, with
+    /// the address a wrong peer answered at.
+    ///
+    /// A transport error (unreachable, refused, a handshake that timed out) or a remote that proved
+    /// to be another peer. A refusal before anything was sent, a dial condition that skipped the
+    /// dial, a local abort and a dial with no address say nothing about the peer.
+    ///
+    /// Neither does a circuit dial whose every relay is backed off at `now`: the relay client
+    /// cancels the circuit when this node refuses the dial to the relay, and the transport
+    /// reports that as an error of the destination. The failure was this node's refusal, or the
+    /// relay's, already counted against the relay.
+    pub(super) fn counted_dial_failure(
+        &self,
+        error: &DialError,
+        now: Instant,
+    ) -> Option<(DialFailureKind, Option<Multiaddr>)> {
+        match error {
+            DialError::Transport(attempts) => {
+                let relays_backed_off = !attempts.is_empty()
+                    && attempts.iter().all(|(addr, _)| {
+                        crate::types::circuit_relay_peer_id(addr)
+                            .is_some_and(|relay| self.dial_backed_off(&relay, now))
+                    });
+                (!relays_backed_off).then_some((DialFailureKind::Unreachable, None))
+            }
+            DialError::WrongPeerId { address, .. } => {
+                Some((DialFailureKind::WrongPeerId, Some(address.clone())))
+            }
+            _ => None,
+        }
+    }
+
     /// Dial attempt failed.
     ///
     /// NOTE: `AllPeers` is only updated if the peer is _not_ already connected. It's possible that
@@ -326,6 +387,13 @@ impl PeerManager {
     fn on_dial_failure(&mut self, peer_id: Option<PeerId>, error: &DialError) {
         if let Some(peer_id) = peer_id {
             if !self.is_connected(&peer_id) {
+                // only a dial that reached the network counts against the peer: refusals, the
+                // back-off's own included, do not. A failed extra dial to a peer that is already
+                // connected says nothing about reaching it, hence the check above.
+                let now = Instant::now();
+                if let Some((kind, wrong_address)) = self.counted_dial_failure(error, now) {
+                    self.record_dial_failure(peer_id, kind, wrong_address, now);
+                }
                 self.register_disconnected(&peer_id);
             }
 
