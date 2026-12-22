@@ -3,6 +3,7 @@
 use super::{
     all_peers::AllPeers,
     cache::BannedPeerCache,
+    dial_backoff::{DialBackoff, FailedDial, ROUTING_REMOVAL_FAILURES},
     status::{DisconnectReason, NewConnectionStatus},
     types::{
         ConnectionDirection, ConnectionLimitExceeded, ConnectionType, DialRequest, PeerAction,
@@ -23,6 +24,7 @@ use std::{
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     net::IpAddr,
     task::Context,
+    time::Instant,
 };
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, trace, warn};
@@ -164,6 +166,9 @@ pub(crate) struct PeerManager {
     /// Established connections per peer, as the swarm counts them on every opened and closed
     /// connection. A peer is removed when its last connection closes.
     established_connections: HashMap<PeerId, usize>,
+    /// Consecutive failed dials of peers that are not exempt (see
+    /// [`Self::exempt_from_dial_backoff`]), and the back-off they impose on dialing them again.
+    dial_backoff: DialBackoff,
     /// This node's own peer id.
     ///
     /// Used to skip self when re-dialing missing committee members (this node appears in its own
@@ -206,6 +211,7 @@ impl PeerManager {
             relay_circuits: Default::default(),
             pending_relay_hops: Default::default(),
             established_connections: Default::default(),
+            dial_backoff: Default::default(),
             local_peer_id,
         }
     }
@@ -310,10 +316,146 @@ impl PeerManager {
                 _ => { /* ignore */ }
             }
         }
+        // refuse while the peer's recent dials failed: it is likely gone, and each attempt waits
+        // out a dial timeout for nothing
+        if self.dial_backed_off(&peer_id, Instant::now()) {
+            let error =
+                NetworkError::Dial(format!("dial back-off for {peer_id}: recent dials failed"));
+            debug!(target: "peer-manager", ?error, "invalid dial request");
+            if let Some(reply) = reply {
+                send_or_log_error!(reply, Err(error), "DialPeer- Back-off", peer = peer_id);
+            }
+            return;
+        }
         // schedule swarm to dial peer
         debug!(target: "peer-manager", ?peer_id, "sending dial request to swarm");
         let request = DialRequest { peer_id, multiaddrs, reply };
         self.dial_requests.push_back(request);
+    }
+
+    /// Whether this node keeps dialing `peer_id` however often its dials fail.
+    ///
+    /// Committee members (current and departing), trusted peers and registered validators are
+    /// dialed from their configured or recorded addresses whatever the kad routing table holds,
+    /// and they must stay in it for lookups.
+    ///
+    /// Relays are exempt when they carry traffic this node must keep: the relays from its own
+    /// configuration (its reservation, the committee's `/dnsaddr` relays), and any relay that is
+    /// the hop of a circuit address one of the peers above currently holds. Backing such a relay
+    /// off would cut that peer off for as long as the back-off runs, since every circuit dial to
+    /// it is refused at the relay leg. The second kind is decided from the current state on each
+    /// call, so a relay stops being exempt as soon as the peer behind it does (it left the
+    /// committee and the registry). Other relays are backed off like any peer.
+    ///
+    /// None of these is backed off or removed from routing.
+    pub(super) fn exempt_from_dial_backoff(&self, peer_id: &PeerId) -> bool {
+        self.exempt_peer(peer_id)
+            || self.configured_relays.contains(peer_id)
+            || self.relays_for_exempt_peer(peer_id)
+    }
+
+    /// Committee members (current and departing), trusted peers and registered validators.
+    fn exempt_peer(&self, peer_id: &PeerId) -> bool {
+        self.peer_is_important(peer_id)
+            || self
+                .known_peerids
+                .get(peer_id)
+                .is_some_and(|bls_key| self.registered_validators.contains(bls_key))
+    }
+
+    /// Whether `relay` is the hop of a circuit address held, configured or recorded, for an exempt
+    /// peer (see [`Self::exempt_peer`]).
+    ///
+    /// Walks every held address, so it is meant for the rare calls it gets: a dial to a peer whose
+    /// back-off runs, or a failed dial.
+    fn relays_for_exempt_peer(&self, relay: &PeerId) -> bool {
+        let is_hop = |addrs: &[Multiaddr]| {
+            addrs.iter().any(|addr| crate::types::circuit_relay_peer_id(addr) == Some(*relay))
+        };
+        let recorded = self
+            .known_peers
+            .values()
+            .map(|info| (PeerId::from(info.pubkey.clone()), &info.multiaddrs));
+        let configured = self
+            .configured_addrs
+            .values()
+            .map(|(pubkey, addrs)| (PeerId::from(pubkey.clone()), addrs));
+        recorded
+            .chain(configured)
+            .any(|(peer_id, addrs)| is_hop(addrs) && self.exempt_peer(&peer_id))
+    }
+
+    /// Whether a dial to `peer_id` is refused at `now` because its recent dials failed.
+    pub(super) fn dial_backed_off(&self, peer_id: &PeerId, now: Instant) -> bool {
+        self.dial_backoff.is_backing_off(peer_id, now) && !self.exempt_from_dial_backoff(peer_id)
+    }
+
+    /// Record a dial to `peer_id` that reached the network and failed at `now`.
+    ///
+    /// A dial that found nobody starts or extends the peer's back-off, and from the failure
+    /// threshold on removes the peer from the kad routing table. A dial that reached another peer
+    /// removes only the address it was made to and counts nothing against the peer: see
+    /// [`FailedDial::WrongPeer`]. Exempt peers are left alone.
+    ///
+    /// The discovery candidates need nothing here: a peer in back-off is not eligible for
+    /// discovery (see [`Self::eligible_for_discovery`]), so it leaves them at its first failure.
+    pub(super) fn record_dial_failure(
+        &mut self,
+        peer_id: PeerId,
+        failed: FailedDial,
+        now: Instant,
+    ) {
+        if self.exempt_from_dial_backoff(&peer_id) {
+            return;
+        }
+        match failed {
+            FailedDial::WrongPeer { address } => {
+                debug!(
+                    target: "peer-manager",
+                    ?peer_id,
+                    ?address,
+                    "dial reached another peer - removing the address from the kad routing table"
+                );
+                self.push_event(PeerEvent::RemoveFromRouting { peer_id, address: Some(address) });
+            }
+            FailedDial::Unreachable => {
+                let outcome = self.dial_backoff.record_failure(peer_id, now);
+                debug!(
+                    target: "peer-manager",
+                    ?peer_id,
+                    failures = outcome.failures,
+                    backoff = ?outcome.backoff,
+                    "dial failed - backing off"
+                );
+                if outcome.remove_peer {
+                    // logged once at the threshold; later failures repeat a removal that is a
+                    // no-op unless the peer came back into the table without a connection
+                    if outcome.failures == ROUTING_REMOVAL_FAILURES {
+                        info!(
+                            target: "peer-manager",
+                            ?peer_id,
+                            failures = outcome.failures,
+                            "removing unreachable peer from the kad routing table"
+                        );
+                    }
+                    self.push_event(PeerEvent::RemoveFromRouting { peer_id, address: None });
+                }
+            }
+        }
+    }
+
+    /// A connection to `peer_id` was established, in either direction: the peer is reachable, so
+    /// its dial back-off ends.
+    pub(super) fn clear_dial_backoff(&mut self, peer_id: &PeerId) {
+        if self.dial_backoff.clear(peer_id) {
+            debug!(target: "peer-manager", ?peer_id, "connected - dial back-off cleared");
+        }
+    }
+
+    /// Peers with failed dials currently tracked for back-off.
+    #[cfg(test)]
+    pub(super) fn dial_backoff_len(&self) -> usize {
+        self.dial_backoff.len()
     }
 
     /// Check if this peer is already registered as dialing.
@@ -391,6 +533,9 @@ impl PeerManager {
 
         // update timestamps
         self.unban_temp_banned_peers();
+
+        // forget dial failures of peers nothing tried to dial for a while
+        self.dial_backoff.prune(Instant::now());
 
         // heal committee connectivity without waiting for the epoch boundary
         self.redial_missing_committee();
@@ -1497,8 +1642,11 @@ impl PeerManager {
     /// - it has at least one valid ip address (ipv4/ipv6)
     /// - none of its ip addresses are banned
     /// - it can be dialed (not connected/dialing/banned)
+    /// - its recent dials did not fail (no dial back-off)
     fn eligible_for_discovery(&self, info: &PeerInfo) -> bool {
-        self.has_valid_unbanned_ips(&info.addrs) && self.peers.can_dial(&info.peer_id)
+        self.has_valid_unbanned_ips(&info.addrs)
+            && self.peers.can_dial(&info.peer_id)
+            && !self.dial_backed_off(&info.peer_id, Instant::now())
     }
 
     /// Process newly discovered peers for potential dial attempts.
