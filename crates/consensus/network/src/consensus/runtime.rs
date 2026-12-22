@@ -203,6 +203,7 @@ where
                 RLBehaviorEvent::ReqRes(event) => self.process_reqres_event(event)?,
                 RLBehaviorEvent::PeerManager(event) => self.process_peer_manager_event(event)?,
                 RLBehaviorEvent::Kademlia(event) => self.process_kad_event(event)?,
+                RLBehaviorEvent::Identify(event) => self.process_identify_event(event),
                 RLBehaviorEvent::RelayClient(event) => {
                     // Relay reservation / circuit lifecycle events. Connectivity itself is driven
                     // by the swarm + peer manager; these are logged at info so relay reachability

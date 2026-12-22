@@ -3,7 +3,7 @@ use crate::{
     codec::{RLCodec, RLMessage},
     consensus::{
         behaviour::RLBehavior,
-        types::{PRIMARY_KAD_PROTO_NAME, WORKER_KAD_PROTO_NAME},
+        types::{IDENTIFY_PROTOCOL_VERSION, PRIMARY_KAD_PROTO_NAME, WORKER_KAD_PROTO_NAME},
     },
     error::NetworkError,
     kad::{KadStore, KadStoreType},
@@ -11,7 +11,7 @@ use crate::{
     ConsensusNetwork, NetworkMetrics,
 };
 use libp2p::{
-    core::upgrade::Version, gossipsub, kad, relay, request_response, Multiaddr, PeerId,
+    core::upgrade::Version, gossipsub, identify, kad, relay, request_response, Multiaddr, PeerId,
     SwarmBuilder, Transport,
 };
 use rayls_infrastructure_config::{KeyConfig, NetworkConfig};
@@ -279,6 +279,13 @@ where
         .build()
         .map_err(|e| NetworkError::DnsConfig(format!("failed to build relay resolver: {e}")))?;
 
+        // Identify: peers exchange the list of protocols they speak. Only our external address is
+        // shared, never the local listen addresses.
+        let identify = identify::Behaviour::new(
+            identify::Config::new(IDENTIFY_PROTOCOL_VERSION.to_string(), keypair.public())
+                .with_hide_listen_addrs(true),
+        );
+
         // Relay client transport + behaviour. Built manually (rather than `.with_relay_client`) so
         // we control transport ordering below.
         let (relay_transport, relay_behaviour) = relay::client::new(peer_id);
@@ -311,7 +318,15 @@ where
             // wraps it (see note above). Uses RAYLS_DNS_SERVER when set, else the system resolver.
             .with_dns_config(resolver_cfg, resolver_opts)
             .with_behaviour(|_| {
-                RLBehavior::new(gossipsub, req_res, kademlia, peer_config, relay_behaviour, peer_id)
+                RLBehavior::new(
+                    gossipsub,
+                    req_res,
+                    kademlia,
+                    peer_config,
+                    relay_behaviour,
+                    identify,
+                    peer_id,
+                )
             })
             .map_err(|_| NetworkError::BuildSwarm)?
             .with_swarm_config(|c| {
@@ -323,6 +338,10 @@ where
                 // Lazy only applies to the last protocol name offered. That covers req/res, kad
                 // and the relay client (one name each). Gossipsub offers several names and agrees
                 // on the first one with every node of ours, so it stays on the normal handshake.
+                //
+                // A peer with no gossip protocol at all (a relay) is different: gossipsub sends
+                // its last name lazily and never reads the "no", so `GossipsubNotSupported` does
+                // not fire any more. The identify behaviour covers that case.
                 //
                 // A peer that does not speak the protocol is now found on the first read, not on
                 // stream open. A request to such a peer fails with `OutboundFailure::Io`, where

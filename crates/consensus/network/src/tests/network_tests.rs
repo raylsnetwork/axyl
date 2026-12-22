@@ -2638,6 +2638,66 @@ async fn test_px_disconnect_failure_clears_outbound_request() -> eyre::Result<()
     Ok(())
 }
 
+/// Streams open with `V1Lazy` (#482), so gossipsub no longer reports a peer without a gossip
+/// protocol. The protocol list from identify does that job: a peer that lists no `/meshsub/`
+/// name is taken out of kad, and a peer that lists one stays.
+#[tokio::test]
+async fn test_identify_without_gossip_protocol_removes_peer_from_kad() -> eyre::Result<()> {
+    use libp2p::{identify, identity::Keypair, swarm::ConnectionId, StreamProtocol};
+
+    let TestTypes { peer1, .. } = create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let mut network = peer1.network;
+
+    let in_kad = |network: &mut ConsensusNetwork<_, _, _, _>, peer: PeerId| {
+        network
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .any(|bucket| bucket.iter().any(|entry| *entry.node.key.preimage() == peer))
+    };
+    let received = |key: &Keypair, protocols: &[&'static str]| identify::Event::Received {
+        connection_id: ConnectionId::new_unchecked(0),
+        peer_id: key.public().to_peer_id(),
+        info: identify::Info {
+            public_key: key.public(),
+            protocol_version: "test".to_string(),
+            agent_version: "test".to_string(),
+            listen_addrs: vec![],
+            protocols: protocols.iter().map(|p| StreamProtocol::new(p)).collect(),
+            observed_addr: "/ip4/127.0.0.1/udp/1/quic-v1".parse().expect("multiaddr"),
+            signed_peer_record: None,
+        },
+    };
+
+    // a relay: circuit protocol and identify, no gossip
+    let relay_key = Keypair::generate_ed25519();
+    let relay = relay_key.public().to_peer_id();
+    // a node: gossip among its protocols
+    let node_key = Keypair::generate_ed25519();
+    let node = node_key.public().to_peer_id();
+
+    for peer in [relay, node] {
+        let addr: Multiaddr = "/ip4/127.0.0.1/udp/9000/quic-v1".parse()?;
+        network.swarm.behaviour_mut().kademlia.add_address(&peer, addr);
+        assert!(in_kad(&mut network, peer), "precondition: peer is in kad");
+    }
+
+    network.process_identify_event(received(
+        &relay_key,
+        &["/libp2p/circuit/relay/0.2.0/hop", "/ipfs/id/1.0.0"],
+    ));
+    network.process_identify_event(received(
+        &node_key,
+        &["/meshsub/1.3.0", "/rayls-network/0.0.0", "/ipfs/id/1.0.0"],
+    ));
+
+    assert!(!in_kad(&mut network, relay), "a peer without a gossip protocol must leave kad");
+    assert!(in_kad(&mut network, node), "a peer with a gossip protocol must stay in kad");
+
+    Ok(())
+}
+
 /// FIND-025 Path B: PutRecord store exhaustion must not propagate a fatal error.
 ///
 /// Pre-fill the record store to capacity, then submit a valid BLS-signed PutRecord for a

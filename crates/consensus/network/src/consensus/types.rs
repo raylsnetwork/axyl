@@ -6,6 +6,12 @@ pub(super) const PRIMARY_KAD_PROTO_NAME: StreamProtocol =
 pub(super) const WORKER_KAD_PROTO_NAME: StreamProtocol =
     StreamProtocol::new("/narwhal/worker/kad/1.0.0");
 
+/// Protocol version string this node reports over identify.
+pub(super) const IDENTIFY_PROTOCOL_VERSION: &str = "/rayls-network/id/1.0.0";
+
+/// Start of every gossipsub protocol name (`/meshsub/1.0.0` to `/meshsub/1.3.0`).
+pub(super) const GOSSIP_PROTOCOL_PREFIX: &str = "/meshsub/";
+
 /// Maximum number of pending outbound requests before triggering cleanup.
 pub(super) const MAX_PENDING_OUTBOUND_REQUESTS: usize = 5000;
 
