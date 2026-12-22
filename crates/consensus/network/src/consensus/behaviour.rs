@@ -53,7 +53,8 @@ where
     ///
     /// Streams open with `V1Lazy` (#482), so gossipsub no longer finds out that a peer has no
     /// gossip protocol: its stream is write-only and never reads the peer's "no". The protocol
-    /// list from identify takes over that job (see `process_identify_event`).
+    /// list from identify takes over that job, and also tells a relay server apart directly
+    /// (see `process_identify_event`).
     pub(crate) identify: identify::Behaviour,
 }
 

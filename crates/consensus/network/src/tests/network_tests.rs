@@ -2639,10 +2639,11 @@ async fn test_px_disconnect_failure_clears_outbound_request() -> eyre::Result<()
 }
 
 /// Streams open with `V1Lazy` (#482), so gossipsub no longer reports a peer without a gossip
-/// protocol. The protocol list from identify does that job: a peer that lists no `/meshsub/`
-/// name is taken out of kad, and a peer that lists one stays.
+/// protocol. The protocol list from identify does that job: a peer that lists the relay hop
+/// protocol, or no `/meshsub/` name, is taken out of kad. A node of ours stays. The claim gives
+/// no relay status.
 #[tokio::test]
-async fn test_identify_without_gossip_protocol_removes_peer_from_kad() -> eyre::Result<()> {
+async fn test_identify_keeps_relays_and_peers_without_gossip_out_of_kad() -> eyre::Result<()> {
     use libp2p::{identify, identity::Keypair, swarm::ConnectionId, StreamProtocol};
 
     let TestTypes { peer1, .. } = create_test_types::<TestWorkerRequest, TestWorkerResponse>();
@@ -2670,30 +2671,47 @@ async fn test_identify_without_gossip_protocol_removes_peer_from_kad() -> eyre::
         },
     };
 
-    // a relay: circuit protocol and identify, no gossip
+    // a relay server: hop protocol and identify, no gossip
     let relay_key = Keypair::generate_ed25519();
     let relay = relay_key.public().to_peer_id();
-    // a node: gossip among its protocols
+    // says it is a relay and also lists gossip: the hop protocol alone decides
+    let relay_with_gossip_key = Keypair::generate_ed25519();
+    let relay_with_gossip = relay_with_gossip_key.public().to_peer_id();
+    // neither a relay nor a node of ours
+    let stranger_key = Keypair::generate_ed25519();
+    let stranger = stranger_key.public().to_peer_id();
+    // a node of ours: gossip, and the relay client's stop protocol (not hop)
     let node_key = Keypair::generate_ed25519();
     let node = node_key.public().to_peer_id();
 
-    for peer in [relay, node] {
+    for peer in [relay, relay_with_gossip, stranger, node] {
         let addr: Multiaddr = "/ip4/127.0.0.1/udp/9000/quic-v1".parse()?;
         network.swarm.behaviour_mut().kademlia.add_address(&peer, addr);
         assert!(in_kad(&mut network, peer), "precondition: peer is in kad");
     }
 
-    network.process_identify_event(received(
-        &relay_key,
-        &["/libp2p/circuit/relay/0.2.0/hop", "/ipfs/id/1.0.0"],
-    ));
+    let hop = "/libp2p/circuit/relay/0.2.0/hop";
+    let stop = "/libp2p/circuit/relay/0.2.0/stop";
+    network.process_identify_event(received(&relay_key, &[hop, "/ipfs/id/1.0.0"]));
+    network.process_identify_event(received(&relay_with_gossip_key, &[hop, "/meshsub/1.3.0"]));
+    network.process_identify_event(received(&stranger_key, &["/ipfs/id/1.0.0"]));
     network.process_identify_event(received(
         &node_key,
-        &["/meshsub/1.3.0", "/rayls-network/0.0.0", "/ipfs/id/1.0.0"],
+        &["/meshsub/1.3.0", "/rayls-network/0.0.0", stop, "/ipfs/id/1.0.0"],
     ));
 
-    assert!(!in_kad(&mut network, relay), "a peer without a gossip protocol must leave kad");
-    assert!(in_kad(&mut network, node), "a peer with a gossip protocol must stay in kad");
+    assert!(!in_kad(&mut network, relay), "a relay must leave kad");
+    assert!(!in_kad(&mut network, relay_with_gossip), "the hop protocol alone must decide");
+    assert!(!in_kad(&mut network, stranger), "a peer without a gossip protocol must leave kad");
+    assert!(in_kad(&mut network, node), "a node of ours must stay in kad");
+
+    // the claim is not evidence: none of them became a relay for the peer manager
+    for peer in [relay, relay_with_gossip, stranger, node] {
+        assert!(
+            !network.swarm.behaviour().peer_manager.is_relay(&peer),
+            "identify must not grant relay status"
+        );
+    }
 
     Ok(())
 }
