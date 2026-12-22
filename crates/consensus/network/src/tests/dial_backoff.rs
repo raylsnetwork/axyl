@@ -29,10 +29,10 @@ fn failure_backs_off_until_retry() {
     let now = Instant::now();
 
     assert!(!backoff.is_backing_off(&peer_id, now));
-    let outcome = backoff.record_failure(peer_id, DialFailureKind::Unreachable, now);
+    let outcome = backoff.record_failure(peer_id, now);
     assert_eq!(outcome.failures, 1);
     assert_eq!(outcome.backoff, DIAL_BACKOFF_BASE);
-    assert_eq!(outcome.routing, RoutingRemoval::Keep, "one failure does not remove the peer");
+    assert!(!outcome.remove_peer, "one failure does not remove the peer");
 
     assert!(backoff.is_backing_off(&peer_id, now));
     assert!(backoff.is_backing_off(&peer_id, now + DIAL_BACKOFF_BASE - Duration::from_millis(1)));
@@ -50,42 +50,15 @@ fn unreachable_peer_is_removed_from_the_threshold_on() {
 
     let mut removals = Vec::new();
     for _ in 0..ROUTING_REMOVAL_FAILURES + 2 {
-        let outcome = backoff.record_failure(peer_id, DialFailureKind::Unreachable, now);
-        removals.push(outcome.routing);
+        let outcome = backoff.record_failure(peer_id, now);
+        removals.push(outcome.remove_peer);
         now += outcome.backoff;
     }
 
-    let expected: Vec<RoutingRemoval> = (1..=ROUTING_REMOVAL_FAILURES + 2)
-        .map(|failures| {
-            if failures >= ROUTING_REMOVAL_FAILURES {
-                RoutingRemoval::Peer
-            } else {
-                RoutingRemoval::Keep
-            }
-        })
+    let expected: Vec<bool> = (1..=ROUTING_REMOVAL_FAILURES + 2)
+        .map(|failures| failures >= ROUTING_REMOVAL_FAILURES)
         .collect();
     assert_eq!(removals, expected);
-}
-
-/// A wrong peer id removes the address it was reached at below the threshold, and the whole peer
-/// from the threshold on.
-#[test]
-fn wrong_peer_id_removes_the_address_then_the_peer() {
-    let mut backoff = DialBackoff::default();
-    let peer_id = PeerId::random();
-    let now = Instant::now();
-
-    let outcome = backoff.record_failure(peer_id, DialFailureKind::WrongPeerId, now);
-    assert_eq!(outcome.failures, 1);
-    assert_eq!(outcome.routing, RoutingRemoval::Address);
-    assert!(backoff.is_backing_off(&peer_id, now), "a wrong peer id backs off as well");
-
-    for _ in 1..ROUTING_REMOVAL_FAILURES - 1 {
-        backoff.record_failure(peer_id, DialFailureKind::WrongPeerId, now);
-    }
-    let outcome = backoff.record_failure(peer_id, DialFailureKind::WrongPeerId, now);
-    assert_eq!(outcome.failures, ROUTING_REMOVAL_FAILURES);
-    assert_eq!(outcome.routing, RoutingRemoval::Peer, "the threshold removes the whole peer");
 }
 
 /// An established connection clears the count: the next failure starts over at the base.
@@ -95,13 +68,13 @@ fn clear_starts_over() {
     let peer_id = PeerId::random();
     let now = Instant::now();
 
-    backoff.record_failure(peer_id, DialFailureKind::Unreachable, now);
-    backoff.record_failure(peer_id, DialFailureKind::Unreachable, now);
+    backoff.record_failure(peer_id, now);
+    backoff.record_failure(peer_id, now);
     assert!(backoff.clear(&peer_id));
     assert!(!backoff.is_backing_off(&peer_id, now));
     assert!(!backoff.clear(&peer_id), "nothing left to clear");
 
-    let outcome = backoff.record_failure(peer_id, DialFailureKind::Unreachable, now);
+    let outcome = backoff.record_failure(peer_id, now);
     assert_eq!(outcome.failures, 1);
     assert_eq!(outcome.backoff, DIAL_BACKOFF_BASE);
 }
@@ -113,7 +86,7 @@ fn prune_forgets_idle_peers() {
     let mut backoff = DialBackoff::default();
     let peer_id = PeerId::random();
     let now = Instant::now();
-    backoff.record_failure(peer_id, DialFailureKind::Unreachable, now);
+    backoff.record_failure(peer_id, now);
     let retry_at = now + DIAL_BACKOFF_BASE;
 
     backoff.prune(retry_at + FORGET_AFTER - Duration::from_millis(1));
@@ -123,6 +96,30 @@ fn prune_forgets_idle_peers() {
     assert_eq!(backoff.len(), 0, "forgotten past the forget window");
 }
 
+/// When the tracked set is full, peers already past the forget window are dropped before any
+/// peer that is still backing off.
+#[test]
+fn full_set_drops_forgotten_peers_first() {
+    let mut backoff = DialBackoff::default();
+    let start = Instant::now();
+    let stale = PeerId::random();
+    backoff.record_failure(stale, start);
+
+    // the others fail much later, still backing off when the set fills up
+    let later = start + DIAL_BACKOFF_BASE + FORGET_AFTER;
+    let live: Vec<PeerId> = (1..MAX_TRACKED_PEERS).map(|_| PeerId::random()).collect();
+    for peer_id in &live {
+        backoff.record_failure(*peer_id, later);
+    }
+    assert_eq!(backoff.len(), MAX_TRACKED_PEERS);
+
+    let newest = PeerId::random();
+    backoff.record_failure(newest, later);
+    assert_eq!(backoff.len(), MAX_TRACKED_PEERS, "only the stale peer made room");
+    assert!(live.iter().all(|peer_id| backoff.is_backing_off(peer_id, later)), "no live peer lost");
+    assert!(backoff.is_backing_off(&newest, later));
+}
+
 /// The tracked set is bounded: past the limit, the peer whose back-off ends first goes, never the
 /// peer just recorded.
 #[test]
@@ -130,19 +127,15 @@ fn tracked_peers_are_bounded() {
     let mut backoff = DialBackoff::default();
     let start = Instant::now();
     let first = PeerId::random();
-    backoff.record_failure(first, DialFailureKind::Unreachable, start);
+    backoff.record_failure(first, start);
     for i in 1..MAX_TRACKED_PEERS {
-        backoff.record_failure(
-            PeerId::random(),
-            DialFailureKind::Unreachable,
-            start + Duration::from_millis(i as u64),
-        );
+        backoff.record_failure(PeerId::random(), start + Duration::from_millis(i as u64));
     }
     assert_eq!(backoff.len(), MAX_TRACKED_PEERS);
 
     let last = PeerId::random();
     let late = start + Duration::from_secs(1);
-    backoff.record_failure(last, DialFailureKind::Unreachable, late);
+    backoff.record_failure(last, late);
     assert_eq!(backoff.len(), MAX_TRACKED_PEERS);
     assert!(!backoff.is_backing_off(&first, start), "the earliest back-off was dropped");
     assert!(backoff.is_backing_off(&last, late), "the peer just recorded is kept");

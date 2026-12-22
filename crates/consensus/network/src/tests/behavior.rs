@@ -232,9 +232,8 @@ async fn unreachable_peer_is_removed_from_routing_at_the_threshold() {
     }
 }
 
-/// A dial that reached another peer removes the address it was reached at, not the whole peer:
-/// the swarm checks the peer id on whichever address connects first, so another of the peer's
-/// addresses may be good.
+/// A dial that reached another peer removes the address it was made to, and nothing else: the
+/// handshake proves only that this address does not lead to the peer.
 #[tokio::test]
 async fn wrong_peer_id_removes_the_address_from_routing() {
     let mut manager = peer_manager();
@@ -242,7 +241,30 @@ async fn wrong_peer_id_removes_the_address_from_routing() {
     let addr = create_multiaddr(None);
     manager.on_dial_failure(Some(peer_id), &wrong_peer(&addr));
     assert_eq!(routing_removals(&mut manager, peer_id), vec![Some(addr)]);
-    assert!(manager.dial_backed_off(&peer_id, Instant::now()));
+    assert!(!manager.dial_backed_off(&peer_id, Instant::now()), "nothing counted against it");
+    assert_eq!(manager.dial_backoff_len(), 0);
+}
+
+/// Wrong peer ids never add up to the whole-peer removal: any node can name its own address for a
+/// peer in its answers and win the race, so only dials that found nobody count.
+#[tokio::test]
+async fn wrong_peer_ids_do_not_count_toward_removal() {
+    let mut manager = peer_manager();
+    let peer_id = PeerId::random();
+    let addr = create_multiaddr(None);
+    let threshold = crate::peers::dial_backoff::ROUTING_REMOVAL_FAILURES;
+
+    for _ in 1..threshold {
+        manager.on_dial_failure(Some(peer_id), &unreachable(&addr));
+    }
+    for _ in 0..threshold * 2 {
+        manager.on_dial_failure(Some(peer_id), &wrong_peer(&create_multiaddr(None)));
+    }
+    let removals = routing_removals(&mut manager, peer_id);
+    assert!(removals.iter().all(Option::is_some), "only addresses were removed: {removals:?}");
+
+    manager.on_dial_failure(Some(peer_id), &unreachable(&addr));
+    assert_eq!(routing_removals(&mut manager, peer_id), vec![None], "removed at the threshold");
 }
 
 /// A connection in either direction proves the peer reachable and ends its back-off.

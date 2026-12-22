@@ -268,8 +268,11 @@ where
                 self.swarm.behaviour_mut().kademlia.get_closest_peers(peer_id);
             }
             PeerEvent::RemoveFromRouting { peer_id, address } => {
-                // a connection that came up meanwhile re-added the peer with a working address
-                if self.swarm.is_connected(&peer_id) {
+                // a connection that came up meanwhile re-added the peer with a working address,
+                // so the whole-peer removal is moot. A wrong address is removed anyway: it leads to
+                // another peer whether or not this one reconnected, and the connection's own
+                // address stays.
+                if address.is_none() && self.swarm.is_connected(&peer_id) {
                     debug!(target: "network-kad", ?peer_id, "peer reconnected - keeping it in the routing table");
                 } else {
                     let kademlia = &mut self.swarm.behaviour_mut().kademlia;

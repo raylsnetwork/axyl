@@ -8,12 +8,17 @@
 //! node runs. If a different node later listens on the same address, the dial reaches it and fails
 //! with a wrong peer id, which kad does not count against the address at all.
 //!
-//! [`DialBackoff`] bounds that. Each failed dial starts a back-off that doubles with every
-//! consecutive failure, up to [`DIAL_BACKOFF_MAX`]. While it runs, dials to the peer are refused
-//! before anything is sent. A remote that answered with another peer id has the address it was
-//! reached at removed from the kad routing table at once; after [`ROUTING_REMOVAL_FAILURES`]
-//! consecutive failures the whole peer is removed. An established connection, in either
-//! direction, clears the peer's state, and the connection puts it back into the table.
+//! [`DialBackoff`] bounds that. Each dial that found nobody starts a back-off that doubles with
+//! every consecutive failure, up to [`DIAL_BACKOFF_MAX`]. While it runs, dials to the peer are
+//! refused before anything is sent. After [`ROUTING_REMOVAL_FAILURES`] consecutive failures the
+//! peer is removed from the kad routing table. An established connection, in either direction,
+//! clears the peer's state, and the connection puts it back into the table.
+//!
+//! A dial that reached another peer is not tracked here. The handshake proves only that the
+//! address it was made to does not lead to the peer, and that address may not even be one the
+//! peer gave: kad also dials addresses other nodes named for it in their answers. So such a dial
+//! removes that one address from the kad routing table and counts nothing against the peer (see
+//! [`FailedDial::WrongPeer`]).
 //!
 //! Which peers are exempt is decided by the peer manager, not here.
 
@@ -42,16 +47,25 @@ pub(crate) const ROUTING_REMOVAL_FAILURES: u32 = 3;
 /// dialing builds up its failures instead of starting over between two bootstraps.
 pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(30 * 60);
 
-/// Most peers tracked at once. Past this, the peer whose back-off ends first is dropped.
+/// Most peers tracked at once. Past this, the peers already due to be forgotten go first, then the
+/// peer whose back-off ends first.
 const MAX_TRACKED_PEERS: usize = 1024;
 
-/// How a dial failed, as far as the back-off is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DialFailureKind {
-    /// No connection: unreachable, refused, or the handshake timed out.
+/// A dial that reached the network and failed there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FailedDial {
+    /// No connection: unreachable, refused, or the handshake timed out. Counts against the peer.
     Unreachable,
-    /// A connection was made, but the remote proved to be another peer.
-    WrongPeerId,
+    /// A connection was made, but the handshake proved the remote to be another peer.
+    ///
+    /// Proves only that `address` does not lead to the peer, nothing about the peer itself:
+    /// the address may have come from another node's answer, and a node can name its own address
+    /// for any peer. So the address is removed from the routing table and nothing is counted
+    /// against the peer.
+    WrongPeer {
+        /// The address the other peer answered at.
+        address: libp2p::Multiaddr,
+    },
 }
 
 /// The failed dials of one peer.
@@ -63,20 +77,6 @@ struct FailureState {
     retry_at: Instant,
 }
 
-/// What to remove from the kad routing table after a failed dial.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RoutingRemoval {
-    /// Nothing: too few failures yet.
-    Keep,
-    /// The address the dial reached another peer at. The peer goes with it if it was its last.
-    ///
-    /// Only that address: the swarm dials a peer's addresses at once and checks the peer id on
-    /// the first one that connects, so a good address may have lost the race.
-    Address,
-    /// The whole peer: its dials failed [`ROUTING_REMOVAL_FAILURES`] times in a row.
-    Peer,
-}
-
 /// What the peer manager does after a failed dial is recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FailureOutcome {
@@ -84,8 +84,9 @@ pub(crate) struct FailureOutcome {
     pub(crate) failures: u32,
     /// How long dials to the peer are refused from now.
     pub(crate) backoff: Duration,
-    /// What to remove from the kad routing table.
-    pub(crate) routing: RoutingRemoval,
+    /// Remove the peer from the kad routing table: its dials failed
+    /// [`ROUTING_REMOVAL_FAILURES`] times in a row or more.
+    pub(crate) remove_peer: bool,
 }
 
 /// Consecutive failed dials per peer and the back-off they impose.
@@ -96,18 +97,12 @@ pub(crate) struct DialBackoff {
 }
 
 impl DialBackoff {
-    /// Record a failed dial to `peer_id` at `now`.
+    /// Record a dial to `peer_id` that found nobody, at `now`.
     ///
-    /// From [`ROUTING_REMOVAL_FAILURES`] failures on, every failure asks for the whole peer to be
-    /// removed: an earlier removal may have taken only one of its addresses, and once the peer is
-    /// gone the removal is a no-op. Below that, a wrong peer id removes the address it was
-    /// reached at: that address belongs to someone else, however few times that was seen.
-    pub(crate) fn record_failure(
-        &mut self,
-        peer_id: PeerId,
-        kind: DialFailureKind,
-        now: Instant,
-    ) -> FailureOutcome {
+    /// From [`ROUTING_REMOVAL_FAILURES`] failures on, every failure asks for the peer to be
+    /// removed: once it is gone the removal is a no-op, and repeating it covers a peer that came
+    /// back into the table without a connection in between.
+    pub(crate) fn record_failure(&mut self, peer_id: PeerId, now: Instant) -> FailureOutcome {
         let state =
             self.peers.entry(peer_id).or_insert(FailureState { failures: 0, retry_at: now });
         state.failures = state.failures.saturating_add(1);
@@ -116,17 +111,15 @@ impl DialBackoff {
         let failures = state.failures;
 
         if self.peers.len() > MAX_TRACKED_PEERS {
-            self.drop_earliest_except(&peer_id);
+            // entries past the forget window are dead state the heartbeat has not pruned yet:
+            // drop them before a peer that is still backing off
+            self.prune(now);
+            if self.peers.len() > MAX_TRACKED_PEERS {
+                self.drop_earliest_except(&peer_id);
+            }
         }
 
-        let routing = if failures >= ROUTING_REMOVAL_FAILURES {
-            RoutingRemoval::Peer
-        } else if kind == DialFailureKind::WrongPeerId {
-            RoutingRemoval::Address
-        } else {
-            RoutingRemoval::Keep
-        };
-        FailureOutcome { failures, backoff, routing }
+        FailureOutcome { failures, backoff, remove_peer: failures >= ROUTING_REMOVAL_FAILURES }
     }
 
     /// Whether dials to `peer_id` are refused at `now`.

@@ -3,7 +3,7 @@
 use super::{
     all_peers::AllPeers,
     cache::BannedPeerCache,
-    dial_backoff::{DialBackoff, DialFailureKind, RoutingRemoval, ROUTING_REMOVAL_FAILURES},
+    dial_backoff::{DialBackoff, FailedDial, ROUTING_REMOVAL_FAILURES},
     status::{DisconnectReason, NewConnectionStatus},
     types::{
         ConnectionDirection, ConnectionLimitExceeded, ConnectionType, DialRequest, PeerAction,
@@ -392,37 +392,25 @@ impl PeerManager {
 
     /// Record a dial to `peer_id` that reached the network and failed at `now`.
     ///
-    /// Starts or extends the peer's back-off. A remote that proved to be another peer has
-    /// `wrong_address`, where it was reached, removed from the kad routing table; from the
-    /// failure threshold on, the whole peer is removed from it. Exempt peers are not tracked.
+    /// A dial that found nobody starts or extends the peer's back-off, and from the failure
+    /// threshold on removes the peer from the kad routing table. A dial that reached another peer
+    /// removes only the address it was made to and counts nothing against the peer: see
+    /// [`FailedDial::WrongPeer`]. Exempt peers are left alone.
     ///
     /// The discovery candidates need nothing here: a peer in back-off is not eligible for
     /// discovery (see [`Self::eligible_for_discovery`]), so it leaves them at its first failure.
     pub(super) fn record_dial_failure(
         &mut self,
         peer_id: PeerId,
-        kind: DialFailureKind,
-        wrong_address: Option<Multiaddr>,
+        failed: FailedDial,
         now: Instant,
     ) {
         if self.exempt_from_dial_backoff(&peer_id) {
             return;
         }
-        let outcome = self.dial_backoff.record_failure(peer_id, kind, now);
-        debug!(
-            target: "peer-manager",
-            ?peer_id,
-            ?kind,
-            failures = outcome.failures,
-            backoff = ?outcome.backoff,
-            "dial failed - backing off"
-        );
-        match outcome.routing {
-            RoutingRemoval::Keep => {}
-            RoutingRemoval::Address => {
-                // `Address` is only produced for a wrong peer id, which always carries the address
-                let Some(address) = wrong_address else { return };
-                info!(
+        match failed {
+            FailedDial::WrongPeer { address } => {
+                debug!(
                     target: "peer-manager",
                     ?peer_id,
                     ?address,
@@ -430,19 +418,28 @@ impl PeerManager {
                 );
                 self.push_event(PeerEvent::RemoveFromRouting { peer_id, address: Some(address) });
             }
-            RoutingRemoval::Peer => {
-                // logged once at the threshold; later failures repeat a removal that is a no-op
-                // unless an address was left behind
-                if outcome.failures == ROUTING_REMOVAL_FAILURES {
-                    info!(
-                        target: "peer-manager",
-                        ?peer_id,
-                        ?kind,
-                        failures = outcome.failures,
-                        "removing unreachable peer from the kad routing table"
-                    );
+            FailedDial::Unreachable => {
+                let outcome = self.dial_backoff.record_failure(peer_id, now);
+                debug!(
+                    target: "peer-manager",
+                    ?peer_id,
+                    failures = outcome.failures,
+                    backoff = ?outcome.backoff,
+                    "dial failed - backing off"
+                );
+                if outcome.remove_peer {
+                    // logged once at the threshold; later failures repeat a removal that is a
+                    // no-op unless the peer came back into the table without a connection
+                    if outcome.failures == ROUTING_REMOVAL_FAILURES {
+                        info!(
+                            target: "peer-manager",
+                            ?peer_id,
+                            failures = outcome.failures,
+                            "removing unreachable peer from the kad routing table"
+                        );
+                    }
+                    self.push_event(PeerEvent::RemoveFromRouting { peer_id, address: None });
                 }
-                self.push_event(PeerEvent::RemoveFromRouting { peer_id, address: None });
             }
         }
     }

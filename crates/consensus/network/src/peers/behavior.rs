@@ -1,6 +1,6 @@
 //! Implement the libp2p network behavior to manage peers in the swarm.
 
-use super::{dial_backoff::DialFailureKind, manager::PeerManager, types::DialRequest, PeerEvent};
+use super::{dial_backoff::FailedDial, manager::PeerManager, types::DialRequest, PeerEvent};
 use crate::peers::types::ConnectionType;
 use libp2p::{
     core::{multiaddr::Protocol, transport::PortUse, ConnectedPoint, Endpoint},
@@ -21,9 +21,9 @@ use tracing::{debug, error, info, trace};
 
 /// Why an outbound dial was refused: the peer's recent dials failed and its back-off still runs.
 ///
-/// The cause of the `ConnectionDenied`, so the refusal can be told apart from the others. Like
-/// every refusal it is not counted as another failure of the peer (see
-/// [`PeerManager::counted_dial_failure`]).
+/// The cause of the `ConnectionDenied`: it names the back-off in the dial error logged for the
+/// refusal, and lets tests tell it from the other refusals. Nothing branches on it: like every
+/// refusal it is not counted as a failure of the peer (see [`PeerManager::counted_dial_failure`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DialBackoffActive;
 
@@ -348,8 +348,7 @@ impl PeerManager {
         // TODO: Issue #254 update metrics
     }
 
-    /// The kind of a dial failure that reached the network and failed there, if it is one, with
-    /// the address a wrong peer answered at.
+    /// The dial failure as recorded against the peer, if it reached the network and failed there.
     ///
     /// A transport error (unreachable, refused, a handshake that timed out) or a remote that proved
     /// to be another peer. A refusal before anything was sent, a dial condition that skipped the
@@ -363,7 +362,7 @@ impl PeerManager {
         &self,
         error: &DialError,
         now: Instant,
-    ) -> Option<(DialFailureKind, Option<Multiaddr>)> {
+    ) -> Option<FailedDial> {
         match error {
             DialError::Transport(attempts) => {
                 let relays_backed_off = !attempts.is_empty()
@@ -371,10 +370,10 @@ impl PeerManager {
                         crate::types::circuit_relay_peer_id(addr)
                             .is_some_and(|relay| self.dial_backed_off(&relay, now))
                     });
-                (!relays_backed_off).then_some((DialFailureKind::Unreachable, None))
+                (!relays_backed_off).then_some(FailedDial::Unreachable)
             }
             DialError::WrongPeerId { address, .. } => {
-                Some((DialFailureKind::WrongPeerId, Some(address.clone())))
+                Some(FailedDial::WrongPeer { address: address.clone() })
             }
             _ => None,
         }
@@ -391,8 +390,8 @@ impl PeerManager {
                 // back-off's own included, do not. A failed extra dial to a peer that is already
                 // connected says nothing about reaching it, hence the check above.
                 let now = Instant::now();
-                if let Some((kind, wrong_address)) = self.counted_dial_failure(error, now) {
-                    self.record_dial_failure(peer_id, kind, wrong_address, now);
+                if let Some(failed) = self.counted_dial_failure(error, now) {
+                    self.record_dial_failure(peer_id, failed, now);
                 }
                 self.register_disconnected(&peer_id);
             }
