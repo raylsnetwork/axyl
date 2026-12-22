@@ -237,6 +237,8 @@ fn outbound_failure_penalty(error: &OutboundFailure) -> Option<Penalty> {
         // the disconnect threshold, five the ban) for requests they never asked to receive. The
         // rotation already moves on to the next peer, so the cost of not scoring is one wasted
         // request per rotation.
+        //
+        // Streams open with `V1Lazy`, so our own requests mostly report this case as `Io` below.
         OutboundFailure::UnsupportedProtocols => None,
         // Covers local substream exhaustion ("max sub-streams reached"), resets, read errors and
         // undecodable responses alike; see the function doc for why none of them is scored here.

@@ -21,8 +21,9 @@ use libp2p::{
     gossipsub::{Message as GossipMessage, PublishError, TopicHash},
     kad::{self, store::RecordStore, ProviderRecord, RecordKey},
     multiaddr::Protocol,
+    request_response::{OutboundFailure, ProtocolSupport},
     swarm::SwarmEvent,
-    Multiaddr, PeerId,
+    Multiaddr, PeerId, StreamProtocol,
 };
 use rayls_execution_evm::test_utils::fixture_batch_with_transactions;
 use rayls_infrastructure_config::{ConsensusConfig, NetworkConfig, GOSSIP_TOPIC_TXN};
@@ -171,7 +172,18 @@ where
     // custom network config with short heartbeat interval for peer manager
     let mut network_config = NetworkConfig::default();
     network_config.peer_config_mut().heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
+    create_test_types_with_config(admission, network_config)
+}
 
+/// Like [create_test_types_with_admission], with both peers built from `network_config`.
+fn create_test_types_with_config<Req, Res>(
+    admission: Vec<(AdmissionClass, ClassValues)>,
+    network_config: NetworkConfig,
+) -> TestTypes<Req, Res>
+where
+    Req: RLMessage,
+    Res: RLMessage,
+{
     let all_nodes =
         CommitteeFixture::builder(MemDatabase::default).with_network_config(network_config).build();
     let mut authorities = all_nodes.authorities();
@@ -899,6 +911,86 @@ async fn test_outbound_failure_malicious_request() -> eyre::Result<()> {
     // TODO: the honest peer should penalize the malicious requester for the undecodable request.
     // See Issue #250. Not asserted here: an inbound `Io` is also not scored today because it is
     // ambiguous with this node's own failure to write a response.
+
+    Ok(())
+}
+
+/// Streams open with `V1Lazy` (#482): the request goes out together with the protocol name, so
+/// a peer that does not speak the req/res protocol is only found on the first read. The request
+/// must still fail fast with an `Io` error, the target must not be scored for it, no request
+/// may reach the target's application, and the connection must stay usable.
+#[tokio::test]
+async fn test_request_to_peer_without_the_protocol_fails_fast() -> eyre::Result<()> {
+    // peer1 speaks the default req/res protocol
+    let TestTypes { peer1, .. } = create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let NetworkPeer { config: config_1, network_handle: requester, network, .. } = peer1;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+
+    // peer2 only speaks another req/res protocol name
+    let mut other_config = NetworkConfig::default();
+    other_config.peer_config_mut().heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
+    other_config.libp2p_config_mut().supported_req_res_protocols =
+        vec![(StreamProtocol::new("/rayls-network/other/0.0.0"), ProtocolSupport::Full)];
+    let TestTypes { peer2, .. } = create_test_types_with_config::<
+        TestWorkerRequest,
+        TestWorkerResponse,
+    >(roomy_admission(), other_config);
+    let NetworkPeer {
+        config: config_2,
+        network_handle: target,
+        network_events: mut target_events,
+        network,
+        ..
+    } = peer2;
+    tokio::spawn(async move {
+        network.run().await.expect("network run failed!");
+    });
+
+    requester.start_listening(config_1.primary_address()).await?;
+    target.start_listening(config_2.primary_address()).await?;
+
+    let target_peer_id = target.local_peer_id().await?;
+    let target_bls = config_2.key_config().primary_public_key();
+    requester
+        .add_explicit_peer(target_bls, config_2.primary_networkkey(), config_2.primary_address())
+        .await?;
+    requester.dial_by_bls(target_bls).await?;
+
+    // sleep for heartbeat
+    tokio::time::sleep(Duration::from_secs(TEST_HEARTBEAT_INTERVAL)).await;
+    let score_before = requester.peer_score(target_peer_id).await?.unwrap();
+    let requester_peer_id = requester.local_peer_id().await?;
+    let target_score_before = target.peer_score(requester_peer_id).await?.unwrap();
+
+    // two requests in a row: the first failure must not break the connection for the second
+    for _ in 0..2 {
+        let request = TestWorkerRequest::MissingBatches(vec![]);
+        let response = requester.send_request(request, target_bls).await?;
+        let res = timeout(Duration::from_secs(2), response).await?.expect("reply channel open");
+        assert_matches!(res, Err(NetworkError::Outbound(OutboundFailure::Io(_))));
+    }
+
+    // Allow time for any penalty to be applied
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let score_after = requester.peer_score(target_peer_id).await?.unwrap();
+    assert_eq!(score_before, score_after, "the target must not be scored for our request");
+    assert_eq!(
+        target_score_before,
+        target.peer_score(requester_peer_id).await?.unwrap(),
+        "the target must not score the requester for a lazy proposal it rejected"
+    );
+    assert_eq!(requester.connected_peer_count().await?, 1, "the connection must stay open");
+
+    // the request bytes were sent, but the target must not hand them to its application
+    while let Ok(event) = target_events.try_recv() {
+        assert!(
+            !matches!(event, NetworkEvent::Request { .. }),
+            "a peer without the protocol must not see the request"
+        );
+    }
 
     Ok(())
 }
@@ -2542,6 +2634,84 @@ async fn test_px_disconnect_failure_clears_outbound_request() -> eyre::Result<()
         !network.outbound_requests.contains_key(&(peer_id, request_id)),
         "px outbound failure must clear the tracked ack, not orphan it"
     );
+
+    Ok(())
+}
+
+/// Streams open with `V1Lazy` (#482), so gossipsub no longer reports a peer without a gossip
+/// protocol. The protocol list from identify does that job: a peer that lists the relay hop
+/// protocol, or no `/meshsub/` name, is taken out of kad. A node of ours stays. The claim gives
+/// no relay status.
+#[tokio::test]
+async fn test_identify_keeps_relays_and_peers_without_gossip_out_of_kad() -> eyre::Result<()> {
+    use libp2p::{identify, identity::Keypair, swarm::ConnectionId, StreamProtocol};
+
+    let TestTypes { peer1, .. } = create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let mut network = peer1.network;
+
+    let in_kad = |network: &mut ConsensusNetwork<_, _, _, _>, peer: PeerId| {
+        network
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .any(|bucket| bucket.iter().any(|entry| *entry.node.key.preimage() == peer))
+    };
+    let received = |key: &Keypair, protocols: &[&'static str]| identify::Event::Received {
+        connection_id: ConnectionId::new_unchecked(0),
+        peer_id: key.public().to_peer_id(),
+        info: identify::Info {
+            public_key: key.public(),
+            protocol_version: "test".to_string(),
+            agent_version: "test".to_string(),
+            listen_addrs: vec![],
+            protocols: protocols.iter().map(|p| StreamProtocol::new(p)).collect(),
+            observed_addr: "/ip4/127.0.0.1/udp/1/quic-v1".parse().expect("multiaddr"),
+            signed_peer_record: None,
+        },
+    };
+
+    // a relay server: hop protocol and identify, no gossip
+    let relay_key = Keypair::generate_ed25519();
+    let relay = relay_key.public().to_peer_id();
+    // says it is a relay and also lists gossip: the hop protocol alone decides
+    let relay_with_gossip_key = Keypair::generate_ed25519();
+    let relay_with_gossip = relay_with_gossip_key.public().to_peer_id();
+    // neither a relay nor a node of ours
+    let stranger_key = Keypair::generate_ed25519();
+    let stranger = stranger_key.public().to_peer_id();
+    // a node of ours: gossip, and the relay client's stop protocol (not hop)
+    let node_key = Keypair::generate_ed25519();
+    let node = node_key.public().to_peer_id();
+
+    for peer in [relay, relay_with_gossip, stranger, node] {
+        let addr: Multiaddr = "/ip4/127.0.0.1/udp/9000/quic-v1".parse()?;
+        network.swarm.behaviour_mut().kademlia.add_address(&peer, addr);
+        assert!(in_kad(&mut network, peer), "precondition: peer is in kad");
+    }
+
+    let hop = "/libp2p/circuit/relay/0.2.0/hop";
+    let stop = "/libp2p/circuit/relay/0.2.0/stop";
+    network.process_identify_event(received(&relay_key, &[hop, "/ipfs/id/1.0.0"]));
+    network.process_identify_event(received(&relay_with_gossip_key, &[hop, "/meshsub/1.3.0"]));
+    network.process_identify_event(received(&stranger_key, &["/ipfs/id/1.0.0"]));
+    network.process_identify_event(received(
+        &node_key,
+        &["/meshsub/1.3.0", "/rayls-network/0.0.0", stop, "/ipfs/id/1.0.0"],
+    ));
+
+    assert!(!in_kad(&mut network, relay), "a relay must leave kad");
+    assert!(!in_kad(&mut network, relay_with_gossip), "the hop protocol alone must decide");
+    assert!(!in_kad(&mut network, stranger), "a peer without a gossip protocol must leave kad");
+    assert!(in_kad(&mut network, node), "a node of ours must stay in kad");
+
+    // the claim is not evidence: none of them became a relay for the peer manager
+    for peer in [relay, relay_with_gossip, stranger, node] {
+        assert!(
+            !network.swarm.behaviour().peer_manager.is_relay(&peer),
+            "identify must not grant relay status"
+        );
+    }
 
     Ok(())
 }

@@ -4,6 +4,7 @@ use crate::{
 };
 use libp2p::{
     gossipsub::{self},
+    identify::{self},
     kad::{self},
     relay::{self},
     request_response::{self, Codec},
@@ -48,6 +49,13 @@ where
     /// address) and to dial other peers through that relay. Peers are reached over the relay
     /// whenever their advertised address is a `/…/p2p-circuit/…` multiaddr.
     pub(crate) relay_client: relay::client::Behaviour,
+    /// Tells each peer which protocols we speak, and learns theirs.
+    ///
+    /// Streams open with `V1Lazy` (#482), so gossipsub no longer finds out that a peer has no
+    /// gossip protocol: its stream is write-only and never reads the peer's "no". The protocol
+    /// list from identify takes over that job, and also tells a relay server apart directly
+    /// (see `process_identify_event`).
+    pub(crate) identify: identify::Behaviour,
 }
 
 impl<C, DB> RLBehavior<C, DB>
@@ -62,9 +70,10 @@ where
         kademlia: kad::Behaviour<KadStore<DB>>,
         peer_config: &PeerConfig,
         relay_client: relay::client::Behaviour,
+        identify: identify::Behaviour,
         local_peer_id: PeerId,
     ) -> Self {
         let peer_manager = PeerManager::new(peer_config, local_peer_id);
-        Self { peer_manager, gossipsub, req_res, kademlia, relay_client }
+        Self { peer_manager, gossipsub, req_res, kademlia, relay_client, identify }
     }
 }

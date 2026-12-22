@@ -1,11 +1,14 @@
 use crate::{
     codec::RLMessage,
-    consensus::types::GossipAcceptance,
+    consensus::types::{GossipAcceptance, GOSSIP_PROTOCOL_PREFIX},
     peers::Penalty,
     types::{NetworkEvent, NetworkResult},
     ConsensusNetwork,
 };
-use libp2p::gossipsub::{Event as GossipEvent, Message as GossipMessage};
+use libp2p::{
+    gossipsub::{Event as GossipEvent, Message as GossipMessage},
+    identify, relay, PeerId,
+};
 use rayls_infrastructure_config::GOSSIP_TOPIC_TXN;
 use rayls_infrastructure_types::{Database, RaylsSender};
 use tracing::{debug, error, info, trace, warn};
@@ -132,25 +135,10 @@ where
                 );
             }
             GossipEvent::GossipsubNotSupported { peer_id } => {
-                // `GossipsubNotSupported` is authoritative: gossipsub negotiated with this peer and
-                // it runs none of our gossip protocols. Fatally banning it (the original behavior)
-                // severed every circuit routed through a relay, stranding relayed nodes -- so we
-                // must not ban. This arm MUST stay penalty-free: relays are not exempt from
-                // penalties (scoring is behaviour-based, see `PeerManager::process_penalty`), and
-                // "does not speak gossipsub" is the one signal an honest relay emits by nature --
-                // the only one it must never be scored for. Conversely, "no gossipsub" is NOT proof
-                // of being a relay: from a bare peer id a relay is indistinguishable from a
-                // misconfigured or hostile peer, so this signal confers no privilege either. The
-                // peer remains subject to every other penalty and to pruning. Keep it out of the
-                // DHT so it is never propagated as a peer. A committee validator reaching here is a
-                // real protocol/version fault -- surface it loudly rather than reclassifying it.
-                if self.swarm.behaviour().peer_manager.should_skip_gossip_penalty(&peer_id) {
-                    // stop treating it as a DHT peer (mirrors the kad cleanup the ban path did)
-                    self.swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
-                    info!(target: "network", ?peer_id, "peer does not support gossipsub - skipping gossip penalty and keeping it out of kad (other penalties and pruning still apply)");
-                } else {
-                    warn!(target: "network", ?peer_id, "committee member does not support gossipsub - possible protocol/version mismatch");
-                }
+                // Dead while streams open with `V1Lazy` (#482): gossipsub sends its last protocol
+                // name lazily on a write-only stream and never reads the peer's "no". What a
+                // peer speaks is read from identify (see `process_identify_event`).
+                trace!(target: "network", ?peer_id, "gossipsub not supported event - ignored, identify decides");
             }
             GossipEvent::SlowPeer { peer_id, failed_messages } => {
                 trace!(target: "network", topics=?self.authorized_publishers.keys(), ?peer_id, ?failed_messages, "gossipsub event - slow peer");
@@ -160,6 +148,57 @@ where
         }
 
         Ok(())
+    }
+
+    /// Process an identify event.
+    ///
+    /// The protocol list a peer sends is its own claim, so it is only used for things a liar
+    /// gains nothing from. A peer is kept out of kad when it
+    /// - lists the relay hop protocol (it says it is a relay server), or
+    /// - lists none of our gossip protocols (not a relay and not a node of ours).
+    ///
+    /// The claim never makes a peer a relay for the peer manager. Relay status and what comes
+    /// with it (no pruning, skipped by request fan-out) stay evidence-based: this node's own
+    /// configuration or a live circuit through the peer.
+    pub(super) fn process_identify_event(&mut self, event: identify::Event) {
+        match event {
+            identify::Event::Received { peer_id, info, .. } => {
+                let says_relay = info.protocols.contains(&relay::HOP_PROTOCOL_NAME);
+                let speaks_gossip =
+                    info.protocols.iter().any(|p| p.as_ref().starts_with(GOSSIP_PROTOCOL_PREFIX));
+                trace!(target: "network", ?peer_id, says_relay, speaks_gossip, protocols = ?info.protocols, "identify received");
+                if says_relay {
+                    self.keep_out_of_kad(peer_id, "reports the relay hop protocol");
+                } else if !speaks_gossip {
+                    self.keep_out_of_kad(peer_id, "reports no gossip protocol");
+                }
+            }
+            identify::Event::Error { peer_id, error, .. } => {
+                // a peer without identify (an older node, some relays): nothing is learned
+                trace!(target: "network", ?peer_id, ?error, "identify failed");
+            }
+            identify::Event::Sent { .. } | identify::Event::Pushed { .. } => {}
+        }
+    }
+
+    /// Take a peer that is a relay, or that runs none of our gossip protocols, out of kad.
+    ///
+    /// Fatally banning it (the original behavior) severed every circuit routed through a relay,
+    /// stranding relayed nodes -- so we must not ban. This MUST stay penalty-free: relays are not
+    /// exempt from penalties (scoring is behaviour-based, see `PeerManager::process_penalty`),
+    /// and having no gossip is what an honest relay looks like by nature -- the one thing it must
+    /// never be scored for. It confers no privilege either: the peer remains subject to every
+    /// other penalty and to pruning. Keep it out of the DHT so it is never propagated as a peer.
+    /// A committee validator reaching here is a real protocol/version fault -- surface it loudly
+    /// rather than reclassifying it.
+    fn keep_out_of_kad(&mut self, peer_id: PeerId, reason: &'static str) {
+        if self.swarm.behaviour().peer_manager.should_skip_gossip_penalty(&peer_id) {
+            // stop treating it as a DHT peer (mirrors the kad cleanup the ban path did)
+            self.swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+            info!(target: "network", ?peer_id, reason, "peer kept out of kad, no penalty (other penalties and pruning still apply)");
+        } else {
+            warn!(target: "network", ?peer_id, reason, "committee member looks like a relay or a peer without gossip - possible protocol/version mismatch");
+        }
     }
 
     /// Specific logic to accept gossip messages.
