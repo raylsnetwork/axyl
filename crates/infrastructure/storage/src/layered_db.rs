@@ -961,8 +961,8 @@ fn evict_and_log(
 
 /// The background writer loop.
 ///
-/// A write/commit failure, or a transaction protocol violation, POISONS the DB: the failure is
-/// latched (first failure wins), the optional node fatal-error channel is signaled, and from then
+/// A write/commit failure, or a transaction protocol violation, POISONS the DB: the optional node
+/// fatal-error channel is signaled, the failure is latched (first failure wins), and from then
 /// on this loop never touches the database again — it discards every `StartTxn`/`CommitTxn`/
 /// `Insert`/`Remove`/`Clear` message, rejects each `CaughtUp` barrier with the stored error, and
 /// waits for `Shutdown`. Producers independently fail fast on the same latch, so the node winds
@@ -987,12 +987,11 @@ fn db_run<DB: Database>(
 
     let mut eviction_heap: EvictionHeap = BinaryHeap::new();
     let mut committed_ops: Vec<DeferredOp<DB>> = Vec::with_capacity(1000);
-    // Latch the first fatal failure, then signal the node's fatal-error channel (when wired) so
-    // the wind-down starts immediately; both `send` results are advisory and ignored.
+    // Signal the node's fatal-error channel (when wired), then latch the first fatal failure, so
+    // a caller that sees the poison also sees the signal; both results are advisory and ignored.
     // The watch preserves the first error (root cause): a later `WriteFailed` from cold archival
     // must not overwrite the original writer failure that `core.rs` logs.
     let trip = |msg: String| {
-        let _ = fatal.set(msg.clone());
         if let Some(signal) = fatal_signal.get() {
             let _ = signal.send_if_modified(|cur| {
                 if cur.is_none() {
@@ -1003,6 +1002,7 @@ fn db_run<DB: Database>(
                 }
             });
         }
+        let _ = fatal.set(msg);
     };
     if let Err(e) = db.compact() {
         tracing::error!(target: "layered_db_runner", "DB ERROR compacting DB on startup (background): {e}");
