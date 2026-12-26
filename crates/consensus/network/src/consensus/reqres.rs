@@ -2,7 +2,7 @@ use crate::{
     admission::BusyLimit,
     codec::{HeldResponse, RLMessage},
     peers::Penalty,
-    types::{NetworkEvent, NetworkResult, NexthopFmt},
+    types::{CappedDebug, NetworkEvent, NetworkResult, NexthopFmt},
     ConsensusNetwork, PeerExchangeMap, ResponseChannel,
 };
 use libp2p::request_response::{
@@ -32,10 +32,10 @@ where
                 let via = NexthopFmt(self.connection_paths.get(&connection_id).copied());
                 match message {
                     request_response::Message::Request { request_id, request, channel } => {
-                        debug!(target: "network", peer_id = %peer, ?via, ?request, "request received");
+                        debug!(target: "network", peer_id = %peer, ?via, request = ?CappedDebug(&request), "request received");
                         // intercept peer exchange messages
                         if let Some(peers) = request.peer_exchange_msg() {
-                            debug!(target: "network", ?peers, "processing peer exchange");
+                            debug!(target: "network", peers = ?CappedDebug(&peers), "processing peer exchange");
                             self.swarm.behaviour_mut().peer_manager.process_peer_exchange(peers);
                             // send empty ack and ignore errors
                             let ack: Res = PeerExchangeMap::default().into();
@@ -187,7 +187,7 @@ where
                     .map(|ack| ack.send(Err(error.into())));
             }
             ReqResEvent::InboundFailure { peer, request_id, error, connection_id: _ } => {
-                debug!(target: "network", ?peer, ?error, pending=?self.inbound_requests, "Inbound failure for req/res");
+                debug!(target: "network", ?peer, ?error, pending = self.inbound_requests.len(), "Inbound failure for req/res");
                 if let Some(penalty) = inbound_failure_penalty(&error) {
                     warn!(target: "network", ?peer, ?request_id, ?error, ?penalty, "penalizing inbound failure");
                     self.swarm.behaviour_mut().peer_manager.process_penalty(peer, penalty);
