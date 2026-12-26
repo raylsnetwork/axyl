@@ -140,6 +140,9 @@ impl RaylsHardFork {
             ScheduledFork::new(Self::EpochCloseSeedV2, ForkCondition::Block(15_572_000)),
             ScheduledFork::new(Self::CertificateFetchEpochV2, ForkCondition::Block(15_572_000)),
             ScheduledFork::new(Self::Erc20PrecompileDirectCall, ForkCondition::Block(15_572_000)),
+            // TODO(mainnet): set the activation block of CertifiedTipV1 and
+            // JournalResetAfterFailedTx before this branch is merged into main.
+            //
             // Never until SRE schedules an activation block, any one after every node runs a
             // release that serves its certified tip.
             ScheduledFork::new(Self::CertifiedTipV1, ForkCondition::Never),

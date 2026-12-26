@@ -89,6 +89,7 @@ mod schedule {
             (RaylsNetwork::Mainnet, RaylsHardFork::Tokenomics),
             (RaylsNetwork::Mainnet, RaylsHardFork::Uups),
             (RaylsNetwork::Mainnet, RaylsHardFork::HybridRewards),
+            // TODO(mainnet): remove these two once their mainnet activation block is set.
             (RaylsNetwork::Mainnet, RaylsHardFork::CertifiedTipV1),
             (RaylsNetwork::Mainnet, RaylsHardFork::JournalResetAfterFailedTx),
             (RaylsNetwork::Local, RaylsHardFork::UsdrSupplyCorrection),
@@ -201,6 +202,7 @@ mod schedule {
                 (RaylsHardFork::EpochCloseSeedV2, ForkCondition::Block(15_572_000)),
                 (RaylsHardFork::CertificateFetchEpochV2, ForkCondition::Block(15_572_000)),
                 (RaylsHardFork::Erc20PrecompileDirectCall, ForkCondition::Block(15_572_000)),
+                // TODO(mainnet): replace with the mainnet activation block.
                 (RaylsHardFork::CertifiedTipV1, ForkCondition::Never),
                 (RaylsHardFork::JournalResetAfterFailedTx, ForkCondition::Never),
             ],
